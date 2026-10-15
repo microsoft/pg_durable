@@ -37,8 +37,8 @@ percent-encoding = "2.3"
 postgres-protocol = "0.6"
 
 # duroxide integration
-duroxide = "=0.1.30"
-# DONOTLAND: replace this temporary continue_as_new_completed_at pin with a crates.io release.
+duroxide = "0.1.32"
+# DONOTLAND: requires the timestamp and batch-pruning fixes; replace with a crates.io release.
 duroxide-pg = { git = "https://github.com/microsoft/duroxide-pg", branch = "thomcc/continue_as_new_completed_at" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
