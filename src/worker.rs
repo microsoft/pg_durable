@@ -148,6 +148,11 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
     // initialization (migrations, provider construction, dispatcher startup).
     const STALE_RUNTIME_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+    // Keep one budget across runtime replacement within this worker process.
+    let http_capacity = Arc::new(tokio::sync::Semaphore::new(
+        crate::MAX_HTTP_CONCURRENCY.get() as usize,
+    ));
+
     let pg_conn_str = postgres_connection_string();
     log!(
         "pg_durable: background worker connected to PostgreSQL at {}",
@@ -232,24 +237,29 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             }
         };
 
-        let (duroxide_runtime, duroxide_store) =
-            match initialize_duroxide_runtime(&pg_conn_str, &mgmt_pool, epoch_oid, &http_policy)
-                .await
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    log!(
-                        "pg_durable: worker initialization failed (will retry in {}s): {}",
-                        readiness_retry_interval.as_secs(),
-                        error
-                    );
-                    if !sleep_or_shutdown(readiness_retry_interval).await {
-                        break;
-                    }
-                    readiness_retry_interval = next_initialization_retry(readiness_retry_interval);
-                    continue;
+        let (duroxide_runtime, duroxide_store) = match initialize_duroxide_runtime(
+            &pg_conn_str,
+            &mgmt_pool,
+            epoch_oid,
+            &http_policy,
+            &http_capacity,
+        )
+        .await
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                log!(
+                    "pg_durable: worker initialization failed (will retry in {}s): {}",
+                    readiness_retry_interval.as_secs(),
+                    error
+                );
+                if !sleep_or_shutdown(readiness_retry_interval).await {
+                    break;
                 }
-            };
+                readiness_retry_interval = next_initialization_retry(readiness_retry_interval);
+                continue;
+            }
+        };
         readiness_retry_interval = INIT_RETRY_INTERVAL;
 
         // Test-only pause that widens the window between runtime initialization
@@ -816,6 +826,7 @@ async fn initialize_duroxide_runtime(
     mgmt_pool: &sqlx::PgPool,
     epoch_oid: i64,
     http_policy: &Arc<HttpPolicy>,
+    http_capacity: &Arc<tokio::sync::Semaphore>,
 ) -> Result<(Arc<runtime::Runtime>, Arc<PostgresProvider>), String> {
     log!("pg_durable: initializing duroxide runtime...");
 
@@ -877,13 +888,22 @@ async fn initialize_duroxide_runtime(
         Arc::new(mgmt_pool.clone()),
         user_semaphore.clone(),
         http_policy.clone(),
+        http_capacity.clone(),
     );
     let orchestrations = create_orchestration_registry();
 
     let store_for_client = store.clone();
 
-    let duroxide_runtime =
-        runtime::Runtime::start_with_store(store, activities, orchestrations).await;
+    let duroxide_runtime = runtime::Runtime::start_with_options(
+        store,
+        activities,
+        orchestrations,
+        runtime::RuntimeOptions {
+            worker_concurrency: crate::MAX_ACTIVITY_CONCURRENCY.get() as usize,
+            ..Default::default()
+        },
+    )
+    .await;
 
     log!("pg_durable: duroxide runtime started");
     Ok((duroxide_runtime, store_for_client))
