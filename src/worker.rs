@@ -172,7 +172,7 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
     let heartbeat_interval = get_heartbeat_interval();
 
     // Keep one budget across runtime replacement within this worker process.
-    let http_capacity = Arc::new(tokio::sync::Semaphore::new(
+    let http_capacity = Arc::new(crate::policies::HttpAdmission::new(
         crate::MAX_HTTP_CONCURRENCY.get() as usize,
     ));
 
@@ -875,7 +875,7 @@ async fn initialize_duroxide_runtime(
     mgmt_pool: &sqlx::PgPool,
     epoch_oid: i64,
     http_policy: &Arc<HttpPolicy>,
-    http_capacity: &Arc<tokio::sync::Semaphore>,
+    http_capacity: &Arc<crate::policies::HttpAdmission>,
 ) -> Result<(Arc<runtime::Runtime>, Arc<PostgresProvider>), String> {
     log!("pg_durable: initializing duroxide runtime...");
 
@@ -2070,11 +2070,9 @@ async fn teardown_runtime(
         const POOL_CLOSE_GRACE: Duration = Duration::from_millis(100);
         let _ = tokio::time::timeout(POOL_CLOSE_GRACE, duroxide_store.pool().close()).await;
 
-        // Some(0) is load-bearing on two duroxide internals: a non-zero timeout
-        // is an unconditional sleep rather than a deadline, and the zero branch
-        // returns without setting duroxide's cooperative shutdown_flag. Leaving
-        // that flag unset is only safe because proc_exit() follows immediately.
-        // Re-verify both when upgrading duroxide.
+        // Skip graceful draining while PostgreSQL is terminating backends.
+        // Duroxide signals cancellation and joins its task cleanup even with
+        // a zero grace period.
         duroxide_runtime.shutdown(Some(0)).await;
     } else {
         // Live process: the runtime is being restarted after an extension drop
