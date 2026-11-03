@@ -54,6 +54,10 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   spelling. Lowercase `'public'` targets all roles with helper definitions
   from 0.2.4 onward. See [Hardening Upgraded Installs](USER_GUIDE.md#hardening-upgraded-installs)
   for 0.2.2 and 0.2.3.
+- The merged activity-admission runtime normally resolves activity metadata
+  without rereading execution history on each deferral. Metadata-read failures
+  are handled as infrastructure failures before invoking the activity. The
+  PostgreSQL deferred-queue ordering fix remains a separate provider dependency.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
