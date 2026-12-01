@@ -37,8 +37,8 @@ percent-encoding = "2.3"
 postgres-protocol = "0.6"
 
 # duroxide integration
-duroxide = "=0.1.32"
-duroxide-pg = "=0.1.38"
+duroxide = "=0.2.0"
+duroxide-pg = "=0.2.0"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 # For ExecuteSQL activity (connecting back to PostgreSQL)
@@ -74,12 +74,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 pgrx-tests = "=0.16.1"
-
-# Temporary integration pins: merged admission support and its pending PostgreSQL companion.
-# DONOTLAND: this provider pin requires disposable databases; see docs/upgrade-testing.md.
-[patch.crates-io]
-duroxide = { git = "https://github.com/microsoft/duroxide", rev = "36b789d802f98963241a59ee7706e3ce029d583f" }
-duroxide-pg = { git = "https://github.com/microsoft/duroxide-pg", rev = "9ae067b34abc4c1f1f1436329973fe37731edb2a" }
 
 [profile.dev]
 panic = "unwind"
