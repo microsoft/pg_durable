@@ -712,9 +712,9 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "duroxide"
-version = "0.1.32"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75573b31ca6fd3918acbe9af7c0ed32d3b181675cd9b01d9e09f2b8436c3d192"
+checksum = "231794852c1e34a7b924f6fe82509b4778c134c95ec6101d606195c82e628d68"
 dependencies = [
  "async-trait",
  "futures",
@@ -731,8 +731,9 @@ dependencies = [
 
 [[package]]
 name = "duroxide-pg"
-version = "0.1.38"
-source = "git+https://github.com/microsoft/duroxide-pg?rev=79870890d1a4a14eb840ec1d31d0b6dff0716c0a#79870890d1a4a14eb840ec1d31d0b6dff0716c0a"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4fc0e8c9e4da9f9a400867be31e4df8c16bfadfa120e7863d22ebc34353523d"
 dependencies = [
  "anyhow",
  "async-trait",

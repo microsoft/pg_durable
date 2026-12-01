@@ -3183,7 +3183,7 @@ The main connection categories are:
 |----------|---------|-----|---------|
 | **Management pool** | Control metadata, origin lookup and registration | `pg_durable.max_management_connections` | 6 |
 | **Origin routes** | Satellite metadata connections, shared by activities and maintenance | `pg_durable.max_origin_connections` | 12 |
-| **Duroxide pool** | Orchestration state, LISTEN/NOTIFY for work dispatch | `pg_durable.max_duroxide_connections` | 10 |
+| **Duroxide pool** | Orchestration state and polling the work queues | `pg_durable.max_duroxide_connections` | 10 |
 | **User-execution** | SQL execution and HTTP credential catalog reads, authenticated as the submitting user | `pg_durable.max_user_connections` | 10 |
 | **New-start loopback** | Extra launch sessions in the caller's database, capped per database | `pg_durable.max_new_transaction_starts` | 2 |
 
@@ -3209,8 +3209,8 @@ pg_durable.max_management_connections = 6
 # Range: 2..1000. Each active route reserves 1 metadata slot.
 pg_durable.max_origin_connections = 12
 
-# Duroxide provider pool: orchestration state + LISTEN/NOTIFY
-# Minimum: 2 (1 reserved for listener). Worker refuses to start if < 2.
+# Duroxide provider pool. pg_durable uses short polling, with no listener slot.
+# The worker requires at least 2 connections.
 pg_durable.max_duroxide_connections = 10
 
 # Maximum concurrent SQL execution and HTTP catalog connections

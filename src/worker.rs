@@ -165,8 +165,7 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
 
     if duroxide_conns < 2 {
         log!(
-            "pg_durable: max_duroxide_connections={} is below minimum 2 \
-             (listener requires at least 1 slot). Worker refusing to start.",
+            "pg_durable: max_duroxide_connections={} is below minimum 2. Worker refusing to start.",
             duroxide_conns
         );
         return;
@@ -1904,8 +1903,8 @@ async fn teardown_runtime(
         const POOL_CLOSE_GRACE: Duration = Duration::from_millis(100);
         let _ = tokio::time::timeout(POOL_CLOSE_GRACE, duroxide_store.pool().close()).await;
 
-        // In duroxide 0.1.32, zero signals cancellation, aborts owned tasks, and
-        // waits for their cancellation cleanup without a drain grace period.
+        // Zero grace aborts owned tasks without waiting for in-flight work to
+        // drain; shutdown still waits for cancellation cleanup.
         duroxide_runtime.shutdown(Some(0)).await;
     } else {
         // Live process: the runtime is being restarted after an extension drop

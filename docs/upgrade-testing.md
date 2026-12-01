@@ -374,9 +374,16 @@ what the upgrade script handles, and any backward compatibility considerations.
   silently skipped or treated as a missing terminal event.
   This dependency pair also includes `0023` (partial indexes), `0025` (fetch
   leases), `0026` (renewal and acknowledgement lease locking), and `0028`
-  (cursor-based pruning and consistent instance-lock ordering). Readiness schema
-  version `4` supersedes main's version `3` submission ledger and prevents
-  backends from treating a pre-migration worker marker as ready.
+  (cursor-based pruning and consistent instance-lock ordering). The worker
+  publishes readiness version `4` only after all bundled migrations complete.
+- **Queue migrations in the released provider:** `0029` orders ready worker
+  items by visibility time, then ID. It creates an index on
+  `worker_queue(visible_at, id)` and blocks writes to that queue until commit.
+  For large queues, a [concurrent prebuild](https://github.com/microsoft/duroxide-pg/blob/v0.2.0/migrations/README.md#worker-queue-progress-migration-0029)
+  avoids building the index while writes are blocked, but not the migration's
+  lock. `0030` installs disabled notification triggers. pg_durable does not
+  opt into long polling; both migrations still apply, in order, even without
+  the HTTP policy changes in #429.
 - **Drained upgrade:** pause delete/prune jobs and stop and drain every provider
   caller, including workers, clients, maintenance jobs, and direct SQL callers.
   Wait for in-flight calls and transactions to finish; stopping only workers
@@ -398,7 +405,7 @@ what the upgrade script handles, and any backward compatibility considerations.
   using a maintenance connection does not remove this row-lock contention.
   If an improperly drained upgrade left NULL timestamps behind, drain all
   callers first and use the provider's
-  [documented data-only repair](https://github.com/microsoft/duroxide-pg/blob/79870890d1a4a14eb840ec1d31d0b6dff0716c0a/migrations/README.md#repairing-missing-continued-execution-timestamps).
+  [documented data-only repair](https://github.com/microsoft/duroxide-pg/blob/v0.2.0/migrations/README.md#repairing-missing-continued-execution-timestamps).
   Do not delete migration-ledger rows or re-run whole migrations to repair data.
 - **Bounded maintenance:** each slice scans at most 1,000 execution keys, including
   protected rows. The provider owns deletion predicates and atomically prunes
@@ -423,29 +430,19 @@ what the upgrade script handles, and any backward compatibility considerations.
   schema contract. Run these regressions when changing the provider dependency.
 - **Replay:** no orchestration code, durable-operation inputs, or continuation
   payloads change. Pruning preserves the current and running executions.
-- **Dependency pair:** the provider accepts duroxide `^0.1.32`; pg_durable chooses
-  the exact `=0.1.32` pin so replay-sensitive dependency updates remain deliberate.
-  The combined release with #429 needs later duroxide changes, so select exact,
-  compatible released runtime/provider pins for both PRs rather than treating
-  `0.1.32` as an upstream requirement. In the currently pinned runtime, shutdown
-  cancels and joins owned tasks; zero means immediate cancellation rather than
-  a drain grace period. Validate the real previous-binary lifecycle and worker
-  shutdown when updating this pair.
-- **Release blocker:** the provider is pinned to immutable commit
-  `79870890d1a4a14eb840ec1d31d0b6dff0716c0a` of
-  [microsoft/duroxide-pg#32](https://github.com/microsoft/duroxide-pg/pull/32).
-  Released provider `0.1.38` does not contain migrations `0027`/`0028`.
-  Replace the `DONOTLAND` git pin with an exact compatible released version and
-  refresh both dependency resolutions together before landing. No local Cargo
-  override is needed to build or test the current pinned commit.
-- **Pre-release databases:** revisions of microsoft/duroxide-pg#32 changed migration
-  `0027`/`0028` bodies without changing their numbers. A store that already
-  recorded those migrations from an earlier pin will not install the revised
-  functions just by loading this binary. Use fresh disposable provider schemas
-  for development validation. Preserving such a store requires a deliberate
-  forward migration; changing the readiness marker or deleting ledger entries
-  is not a substitute. The data-only repair above does not replace functions.
-  Check migration identity again when replacing the pre-release pin.
+- **Dependency pair:** pg_durable pins both `duroxide` and `duroxide-pg` to
+  `=0.2.0` from crates.io. The provider requires the `0.2.x` runtime; exact pins
+  keep replay and migration updates deliberate. The runtime now retries
+  transient activity acknowledgement failures. Validate the real previous-binary
+  lifecycle and worker shutdown when updating the pair.
+- **Pre-release databases:** the published `0027` and `0028` SQL is byte-identical
+  to the last development pin (`79870890`). A schema migrated by that pin already
+  has the correct prefix; startup applies `0029` and `0030`. Earlier drafts of
+  [microsoft/duroxide-pg#32](https://github.com/microsoft/duroxide-pg/pull/32)
+  used the same migration numbers for different function bodies. The ledger
+  tracks versions, not SQL contents. Recreate disposable stores made with those
+  drafts; preserving one requires an explicit forward migration. Do not edit
+  the ledger or readiness marker. The data-only repair does not replace functions.
 
 #### `df.start()` admission quotas (#139)
 
