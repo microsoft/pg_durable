@@ -19,11 +19,11 @@ Rust dependencies declared in Cargo.toml:
   License: MIT OR Apache-2.0
   Source: https://github.com/zslayton/cron
 
-- duroxide 0.1.29
+- duroxide 0.2.0
   License: MIT
   Source: https://github.com/microsoft/duroxide
 
-- duroxide-pg 0.1.34
+- duroxide-pg 0.2.0
   License: MIT
   Source: https://github.com/microsoft/duroxide-pg
 
