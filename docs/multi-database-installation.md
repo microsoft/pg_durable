@@ -520,7 +520,7 @@ still need separate integration evidence.
 | Sent HTTP | Prevent pre-send work after shutdown; accepted requests may still complete remotely and require application idempotency. |
 | Churn/scale | Repeated replacement epochs must not accumulate tasks/connections/permits or double execution limits. Exercise more origins than connection slots with unavailable peers. |
 
-The 0.1.32-based Duroxide runtime now owns dispatcher, handler, and renewal tasks;
+The Duroxide runtime owns dispatcher, handler, and renewal tasks;
 `Runtime::shutdown` cancels and joins them even with `Some(0)`. A positive timeout
 is a grace period, not an unconditional sleep or a hard return deadline.
 pg_durable also interrupts startup I/O on PostgreSQL shutdown. The locked

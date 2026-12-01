@@ -2,7 +2,7 @@
 
 **Purpose:** Track duroxide-pg issues/limitations that require workarounds in pg_durable.
 
-**Last Updated:** 2026-11-03
+**Last Updated:** 2026-12-01
 
 **GitHub Query:** [All pg_durable issues in duroxide-pg](https://github.com/microsoft/duroxide-pg/issues?q=is%3Aissue+label%3Apg_durable)
 
@@ -34,13 +34,19 @@
 
 ## Active Blockers
 
-### HTTP admission: provider fix integrated, upstream release pending
+No open provider release blockers.
+
+---
+
+## Resolved Blockers
+
+### HTTP admission: deferred work no longer overtakes already-ready activities
 
 | Field | Value |
 |-------|-------|
 | **Companion PR** | [microsoft/duroxide-pg#51](https://github.com/microsoft/duroxide-pg/pull/51) |
-| **Status** | PR open; integrated for testing at `9ae067b34abc4c1f1f1436329973fe37731edb2a` (0.1.38-based) |
-| **Runtime support** | [microsoft/duroxide#74](https://github.com/microsoft/duroxide/pull/74), merged and pinned at `36b789d802f98963241a59ee7706e3ce029d583f` |
+| **Fixed in** | [duroxide-pg 0.2.0](https://crates.io/crates/duroxide-pg/0.2.0) |
+| **Runtime support** | [duroxide 0.2.0](https://crates.io/crates/duroxide/0.2.0) ([microsoft/duroxide#74](https://github.com/microsoft/duroxide/pull/74)) |
 
 The previous provider fetched visible worker items by their original queue ID.
 HTTP admission deferrals retained that ID, so a sufficiently large saturated
@@ -48,33 +54,14 @@ backlog could repeatedly overtake later SQL, graph-load, or status activities
 despite spare activity slots. Longer bounded retry delays only raised the
 threshold.
 
-The pinned companion change orders eligible items by visibility time and then
-ID, preserving sessions and tags. Provider migration `0029` also adds a supporting
-index; worker readiness version `4` is published after migration. The
-[backlog regression](../tests/e2e/sql/93_http_admission_progress.sql) queues 500
-ordinary/multipart HTTP nodes under a role without HTTP permission and verifies
-that independent SQL completes while the HTTP slot remains held. The backlog
-is submitted while authorized and its privileges are revoked afterward, so the
-test also verifies the execution-time check independently of submission checks.
+Migration `0029` orders eligible items by visibility time and then queue ID.
+The [backlog regression](../tests/e2e/sql/93_http_admission_progress.sql)
+verifies that independent SQL completes while one request holds the sole HTTP
+slot and 500 ordinary/multipart activities wait. This is a progress guarantee,
+not per-tenant resource isolation or a latency bound.
 
-The Git pin is an integration dependency, not a released provider version.
-It omits pending migrations `0027`/`0028`, so its ledger is not an upgradeable
-prefix of the combined provider stack. **Use disposable databases only.**
-Replace it with an approved combined/released revision before retaining a
-database. Do not copy its SQL into the extension or edit historical migrations.
-See [pre-release provider guidance](upgrade-testing.md#pre-release-provider-databases)
-and [upgrade guidance](upgrade-testing.md#http-concurrency-policies) for the
-ledger incompatibility, migration locking, and rollback constraints.
-
-The merged runtime already avoids a full-history read for normal activity
-metadata. Execution-specific history remains a fallback when metadata is
-unavailable or belongs to a different execution, and each fetch still processes
-the request input. The metadata and queue-ordering fixes address different costs;
-neither provides per-tenant resource isolation or a latency guarantee.
-
----
-
-## Resolved Blockers
+For rollout requirements and the incompatible ledger from the former PR-only
+provider pin, see the [upgrade notes](upgrade-testing.md#pre-release-provider-databases).
 
 ### [RESOLVED] Schema Versioning for duroxide-pg Provider
 
@@ -118,5 +105,6 @@ When updating the duroxide dependency, run through this checklist:
 
 | pg_durable | duroxide | duroxide-pg | Notes |
 |------------|----------|-----------------|-------|
-| 0.1.1 | 0.1.11 | 0.1.9 | Current - schema versioning fix |
+| 0.2.10 (unreleased) | 0.2.0 | 0.2.0 | HTTP admission and visibility-ordered worker queue |
+| 0.1.1 | 0.1.11 | 0.1.9 | Schema versioning fix |
 | 0.1.0 | 0.1.6 | 0.1.6 | Legacy |

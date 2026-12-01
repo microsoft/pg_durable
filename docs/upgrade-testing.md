@@ -360,28 +360,18 @@ what the upgrade script handles, and any backward compatibility considerations.
 
 #### Pre-release provider databases
 
-**Do not use the current development pin with a database or workflow history
-that must be preserved.** The immutable duroxide-pg pin
-`9ae067b34abc4c1f1f1436329973fe37731edb2a` contains migration `0029` but not the
-pending `0027`/`0028` migrations from
-[microsoft/duroxide-pg#32](https://github.com/microsoft/duroxide-pg/pull/32).
-It records a ledger ending in `0026, 0029`. The combined stack expects
-`0026, 0027, 0028, 0029` (and later `0030`), and its ordered-prefix validation
-rejects the earlier ledger rather than applying the missing migrations out of
-order.
+This warning applies to stores migrated by the former PR-only duroxide-pg pin
+`9ae067b3`, **not** to fresh installations or upgrades from released pg_durable
+versions. That worker applied `0029` without `0027` and `0028`, even if the
+extension SQL update was never run. The resulting ledger ending in `0026, 0029`
+is not an ordered prefix of the 0.2.0 release and the provider rejects it.
 
-This affects any control provider schema initialized or migrated by this binary,
-even without `ALTER EXTENSION UPDATE`. Use fresh disposable databases for
-development validation. Before keeping a database, replace the `DONOTLAND` pin
-with a portable combined provider revision or compatible release containing the
-complete migration prefix, and validate upgrades against it.
-
-Existing development stores from this pin must be recreated for combined-stack
-testing. Preserving one requires a deliberate upstream forward-migration plan.
-Do not delete or renumber migration ledger rows, apply missing migrations out of
-order, or change the worker readiness marker as a repair. Neither the readiness
-marker nor an extension SQL update changes provider migration history. Also
-verify migration body identity when replacing any pre-release pin.
+Recreate **disposable** development stores with that gap. If the data must be
+preserved, restore a backup from before the prerelease migration or obtain an
+explicit forward-migration plan. Do not edit the ledger, apply missing migrations
+out of order, or change the readiness marker to bypass validation. For other
+experimental pins, matching version numbers alone do not prove compatibility:
+some drafts used the same number for different SQL.
 
 #### HTTP concurrency policies
 
@@ -405,42 +395,38 @@ verify migration body identity when replacing any pre-release pin.
   and enforced outside orchestration replay. There are no new durable operations,
   timer events, or permit records. Child instances and loop generations retain
   their root engine namespace and lexical scope IDs.
-- **Runtime:** Duroxide is pinned to the merged, 0.1.32-based admission commit
-  `36b789d802f98963241a59ee7706e3ce029d583f`
-  ([microsoft/duroxide#74](https://github.com/microsoft/duroxide/pull/74)).
-  Duroxide-pg is pinned to the pending, 0.1.38-based PostgreSQL companion
-  `9ae067b34abc4c1f1f1436329973fe37731edb2a`
-  ([microsoft/duroxide-pg#51](https://github.com/microsoft/duroxide-pg/pull/51)).
-  These immutable pins prepare the integration for testing before release.
-  The runtime also brings versioned race/signal fixes and task-owned shutdown
-  cleanup; startup publication is interruptible so PostgreSQL shutdown does
-  not wait on its own terminating connections.
-  Activity admission keeps its existing callback signature; positive retry
-  delays are clamped to 1 ms through 24 hours (our 100 ms delay is unchanged).
-  Metadata normally uses `get_instance_info`, with execution-specific history
-  fallback when unavailable or stale. Failed fallback reads abandon the fetch
-  with its attempt counted rather than invoking a handler with placeholder
-  metadata. Event and work-item formats are unchanged.
-- **Provider migration/readiness:** Worker readiness advances from `3` to `4`;
-  new backend sessions wait for the worker to apply the bundled migrations.
-  Relative to provider 0.1.34, these include partial secondary indexes (`0023`),
-  claim-time orchestration leases (`0025`), serialized orchestration lock
-  mutations (`0026`), and visibility-ordered worker fetch (`0029`).
-  The provider embeds and applies its SQL through worker-only `ApplyAll`; no
-  extension upgrade SQL or copied provider DDL is needed for these changes.
-  This applies equally with old supported extension schemas.
-- **Rollout:** Migration `0029` builds `idx_worker_ready_order` on
-  `worker_queue(visible_at, id)`. Its non-concurrent index creation blocks queue
-  operations until the migration transaction commits, and lock acquisition has
-  no automatic deadline. For large queues, use the provider's
-  [concurrent prebuild guidance](https://github.com/microsoft/duroxide-pg/blob/9ae067b34abc4c1f1f1436329973fe37731edb2a/migrations/README.md#worker-queue-progress-migration-0029);
-  this shortens the build but does not eliminate the migration's lock.
-  Intervening provider migrations also change indexes and lock handling.
-  Older binaries reject newer migration versions on startup, so do not roll
-  back only the binary after applying these migrations.
+- **Runtime and provider:** pg_durable uses the released
+  [duroxide 0.2.0](https://github.com/microsoft/duroxide/releases/tag/v0.2.0)
+  and [duroxide-pg 0.2.0](https://github.com/microsoft/duroxide-pg/releases/tag/v0.2.0)
+  crates. The runtime supports nonblocking admission without changing persisted
+  event or work-item formats. The worker's `ApplyAll` installs provider SQL in the
+  control database at startup, independently of `ALTER EXTENSION UPDATE`.
+  Backends remain `VerifyOnly`. They require worker readiness `5`: the old
+  development marker `4` did not certify the full released migration set.
+- **Drain before upgrading.** For migrations `0027`/`0028`, pause deletion and
+  pruning, stop **all** old provider callers (workers, clients, maintenance and
+  direct SQL callers), and let in-flight calls and transactions finish. Start
+  the upgraded control worker first. Do not resume provider traffic until it has
+  finished migrating and is ready. This is a drain of provider operations, not a
+  requirement to cancel suspended durable workflows. Older provider binaries
+  reject newer migration versions; do not roll back only the binary.
+- **Migration costs:** Relative to provider 0.1.34, the release includes index
+  and lease changes (`0023`, `0025`, `0026`) followed by `0027`–`0030` in order.
+  `0027` backfills `ContinuedAsNew` completion timestamps from history, which can
+  generate substantial WAL. `0028` adds batched execution pruning. Check retention
+  cutoffs before resuming age-based pruning: old generations may now qualify.
+  See the provider's [drain and backfill guidance](https://github.com/microsoft/duroxide-pg/blob/v0.2.0/migrations/README.md#upgrading-safely).
+- **Queue ordering and notifications:** `0029` builds `idx_worker_ready_order`
+  on `worker_queue(visible_at, id)` and blocks queue writes until commit. A
+  [concurrent prebuild](https://github.com/microsoft/duroxide-pg/blob/v0.2.0/migrations/README.md#worker-queue-progress-migration-0029)
+  avoids the index build during migration, not the lock. The provider bounds
+  lock waits and retries contention; that does not bound the index build time.
+  `0030` installs **disabled** notification triggers. pg_durable does not opt in
+  to long polling or activate those triggers.
 - **Validation:** Run the N-1 lifecycle and schema suite, shutdown and epoch-race
-  tests, and HTTP tests 90-93. The backlog regression holds HTTP capacity while
-  500 unprivileged HTTP activities contend with independent SQL. The HTTP restart
+  tests, and HTTP tests 90–94. The backlog regression holds HTTP capacity while
+  500 HTTP activities contend with independent SQL after their submitter's
+  privileges are revoked. The HTTP restart
   test covers an interrupted request and persisted policy metadata; the N-1
   lifecycle covers historical graph control-flow families, not historical scoped
   HTTP configurations (the previous release had no policy helper).
