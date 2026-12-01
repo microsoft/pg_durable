@@ -759,25 +759,23 @@ BEGIN
 END;
 $fn$;
 
--- Validate that the worker role is a superuser.
--- The background worker must bypass RLS to manage all users' instances/nodes.
--- If the worker role is not a superuser, workflows will silently fail because
--- RLS will filter out rows the worker needs to read/update.
+-- Without RLS bypass, the worker cannot manage other users' metadata.
 DO $$
 DECLARE
-    wrole TEXT;
-    is_super BOOLEAN;
+    wrole pg_catalog.text;
+    bypasses_rls pg_catalog.bool;
 BEGIN
     wrole := pg_catalog.current_setting('pg_durable.worker_role', true);
     IF wrole IS NULL OR wrole OPERATOR(pg_catalog.=) '' THEN
         wrole := 'postgres';
     END IF;
 
-    SELECT rolsuper INTO is_super FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) wrole;
-    IF is_super IS NULL THEN
-        RAISE WARNING 'pg_durable: worker role "%" does not exist. The background worker will not be able to process workflows. Create the role as a superuser before using pg_durable.', wrole;
-    ELSIF NOT is_super THEN
-        RAISE WARNING 'pg_durable: worker role "%" is not a superuser. The background worker must be a superuser to bypass RLS and manage all users'' instances. Grant superuser or BYPASSRLS to this role.', wrole;
+    SELECT rolsuper OR rolbypassrls INTO bypasses_rls
+    FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) wrole;
+    IF bypasses_rls IS NULL THEN
+        RAISE WARNING 'pg_durable: worker role "%" does not exist. Processing cannot start until the role is created with LOGIN, RLS bypass, and the required object permissions.', wrole;
+    ELSIF NOT bypasses_rls THEN
+        RAISE WARNING 'pg_durable: worker role "%" cannot bypass row-level security. Configure BYPASSRLS and the required object permissions, or use a superuser worker.', wrole;
     END IF;
 END $$;
 

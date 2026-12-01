@@ -25,8 +25,8 @@ use crate::ssrf::{DomainAllowlist, HttpPolicy};
 use crate::types::{
     get_max_duroxide_connections, get_max_management_connections, get_max_user_connections,
     get_reconcile_interval, get_retention_days, postgres_connection_string,
-    postgres_connection_string_with_application_name, resolve_duroxide_schema_pool,
-    worker_provider_config, WORKER_MANAGEMENT_APPLICATION_NAME, WORKER_POLL_APPLICATION_NAME,
+    resolve_duroxide_schema_pool, worker_provider_config, WORKER_MANAGEMENT_APPLICATION_NAME,
+    WORKER_POLL_APPLICATION_NAME,
 };
 
 // Retention policy for terminal ('completed'/'failed'/'cancelled') instances.
@@ -149,10 +149,6 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
     const STALE_RUNTIME_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
     let pg_conn_str = postgres_connection_string();
-    let management_conn_str =
-        postgres_connection_string_with_application_name(WORKER_MANAGEMENT_APPLICATION_NAME);
-    let poll_conn_str =
-        postgres_connection_string_with_application_name(WORKER_POLL_APPLICATION_NAME);
     log!(
         "pg_durable: background worker connected to PostgreSQL at {}",
         pg_conn_str,
@@ -186,75 +182,23 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
         user_conns
     );
 
-    // Management pool: consolidates former polling and activity pools into one.
-    // Used for graph loading and status updates. Sized by the max_management_connections GUC.
-    // Retry in a loop so the worker survives the target database not yet existing
-    // (e.g. pg_regress creates `contrib_regression` after PostgreSQL starts).
-    //
-    // The connect() call uses acquire_timeout so a slow or shutting-down
-    // PostgreSQL does not block indefinitely on the first attempt.
-    let mgmt_pool = loop {
-        if is_shutdown_requested() {
-            log!("pg_durable: shutdown requested before management pool created, exiting");
-            return;
-        }
-        match sqlx::postgres::PgPoolOptions::new()
-            .max_connections(mgmt_conns)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect(&management_conn_str)
-            .await
-        {
-            Ok(pool) => break pool,
-            Err(e) => {
-                log!(
-                    "pg_durable: failed to create management pool (will retry in 5s): {}",
-                    e
-                );
-                // Sleep interruptibly so shutdown does not wait a full 5s.
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    _ = wait_for_shutdown() => {
-                        log!("pg_durable: shutdown requested during management pool retry, exiting");
-                        return;
-                    }
-                }
-            }
-        }
+    let Some(mgmt_pool) =
+        connect_worker_pool(&pg_conn_str, WORKER_MANAGEMENT_APPLICATION_NAME, mgmt_conns).await
+    else {
+        return;
     };
 
     // Dedicated polling pool: a separate 1-connection pool used exclusively for
     // extension-existence checks and epoch sentinel heartbeats. This isolation
     // prevents activity work (graph loading, status updates) from starving the
     // health-check loop and causing spurious runtime shutdowns under high load.
-    let poll_pool = loop {
-        if is_shutdown_requested() {
-            log!("pg_durable: shutdown requested before poll pool created, exiting");
-            return;
-        }
-        match sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect(&poll_conn_str)
-            .await
-        {
-            Ok(pool) => break pool,
-            Err(e) => {
-                log!(
-                    "pg_durable: failed to create poll pool (will retry in 5s): {}",
-                    e
-                );
-                // Sleep interruptibly so shutdown does not wait a full 5s.
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    _ = wait_for_shutdown() => {
-                        log!("pg_durable: shutdown requested during poll pool retry, exiting");
-                        return;
-                    }
-                }
-            }
-        }
+    let Some(poll_pool) = connect_worker_pool(&pg_conn_str, WORKER_POLL_APPLICATION_NAME, 1).await
+    else {
+        mgmt_pool.close().await;
+        return;
     };
 
+    let mut readiness_retry_interval = INIT_RETRY_INTERVAL;
     loop {
         if is_shutdown_requested() {
             log!("pg_durable: shutdown requested, exiting");
@@ -288,29 +232,25 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             }
         };
 
-        // Resolve the duroxide provider schema for this epoch. The extension may
-        // have been dropped and recreated with a different schema version (e.g.
-        // a fresh `_duroxide` install vs. a legacy `duroxide` install), so we
-        // must re-resolve after every CREATE EXTENSION rather than once at startup.
-        let duroxide_schema = resolve_duroxide_schema_pool(&mgmt_pool).await;
-        log!(
-            "pg_durable: using duroxide provider schema '{}' for this epoch",
-            duroxide_schema
-        );
-
-        let Some((duroxide_runtime, duroxide_store)) = initialize_duroxide_runtime(
-            &pg_conn_str,
-            INIT_RETRY_INTERVAL,
-            &mgmt_pool,
-            &duroxide_schema,
-            epoch_oid,
-            &http_policy,
-        )
-        .await
-        else {
-            // Shutdown or the installation changed while initializing.
-            continue;
-        };
+        let (duroxide_runtime, duroxide_store) =
+            match initialize_duroxide_runtime(&pg_conn_str, &mgmt_pool, epoch_oid, &http_policy)
+                .await
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    log!(
+                        "pg_durable: worker initialization failed (will retry in {}s): {}",
+                        readiness_retry_interval.as_secs(),
+                        error
+                    );
+                    if !sleep_or_shutdown(readiness_retry_interval).await {
+                        break;
+                    }
+                    readiness_retry_interval = next_initialization_retry(readiness_retry_interval);
+                    continue;
+                }
+            };
+        readiness_retry_interval = INIT_RETRY_INTERVAL;
 
         // Test-only pause that widens the window between runtime initialization
         // and epoch revalidation so a regression test can drop/recreate the
@@ -468,6 +408,38 @@ async fn sleep_or_shutdown(duration: Duration) -> bool {
         _ = tokio::time::sleep(duration) => true,
         _ = wait_for_shutdown() => false,
     }
+}
+
+fn next_initialization_retry(current: Duration) -> Duration {
+    current.saturating_mul(2).min(Duration::from_secs(60))
+}
+
+async fn connect_worker_pool(
+    database_url: &str,
+    application_name: &str,
+    max_connections: u32,
+) -> Option<sqlx::PgPool> {
+    let url = crate::types::connection_url_with_application_name(database_url, application_name);
+    let mut delay = Duration::from_secs(1);
+    while !is_shutdown_requested() {
+        match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(max_connections)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(&url)
+            .await
+        {
+            Ok(pool) => return Some(pool),
+            Err(error) => log!(
+                "pg_durable: failed to create {application_name} pool (will retry in {}s): {error}",
+                delay.as_secs()
+            ),
+        }
+        if !sleep_or_shutdown(delay).await {
+            break;
+        }
+        delay = next_initialization_retry(delay);
+    }
+    None
 }
 
 /// Test-only hook: when the `PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS` environment
@@ -644,7 +616,10 @@ END $$"#,
 /// schema namespace entry itself) is still registered as an extension member.
 /// Used to short-circuit `release_extension_owned_duroxide_objects` on the
 /// common path (fresh 0.2.0 installs and all restarts after the first upgrade).
-async fn has_extension_owned_duroxide_objects(pool: &sqlx::PgPool, schema_name: &str) -> bool {
+async fn has_extension_owned_duroxide_objects(
+    pool: &sqlx::PgPool,
+    schema_name: &str,
+) -> Result<bool, sqlx::Error> {
     let result: Result<(bool,), sqlx::Error> = sqlx::query_as(
         "SELECT EXISTS (
             SELECT 1
@@ -673,17 +648,175 @@ async fn has_extension_owned_duroxide_objects(pool: &sqlx::PgPool, schema_name: 
     .bind(schema_name)
     .fetch_one(pool)
     .await;
-    result.map(|(b,)| b).unwrap_or(false)
+    result.map(|(owned,)| owned)
+}
+
+/// Return whether the session is a superuser after checking its login, identity and access.
+async fn validate_worker_identity(
+    conn: &mut sqlx::PgConnection,
+    expected: &str,
+) -> Result<bool, String> {
+    let (name, can_login, superuser, bypass_rls, can_connect): (String, bool, bool, bool, bool) =
+        sqlx::query_as(
+            "SELECT rolname, rolcanlogin, rolsuper, rolbypassrls,
+                    pg_catalog.has_database_privilege(CURRENT_USER, pg_catalog.current_database(), 'CONNECT')
+             FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) CURRENT_USER
+             AND rolname OPERATOR(pg_catalog.=) SESSION_USER",
+        )
+        .fetch_one(conn)
+        .await
+        .map_err(|error| format!("Worker identity check failed: {error}"))?;
+    if name != expected {
+        return Err(format!(
+            "Worker session uses role {name:?}, expected {expected:?}"
+        ));
+    }
+    if !can_login {
+        return Err(format!("Worker role {name:?} requires LOGIN"));
+    }
+    if !superuser && !bypass_rls {
+        return Err(format!(
+            "Worker role {name:?} requires BYPASSRLS or SUPERUSER"
+        ));
+    }
+    if !can_connect {
+        return Err(format!(
+            "Worker role {name:?} requires CONNECT on its database"
+        ));
+    }
+    Ok(superuser)
+}
+
+pub(crate) async fn validate_worker_privileges(
+    conn: &mut sqlx::PgConnection,
+    control: bool,
+) -> Result<(), String> {
+    // Avoid a table/column ACL scan on every origin connection when the
+    // operator uses the default superuser, which bypasses those checks.
+    if validate_worker_identity(conn, &crate::types::get_worker_role()).await? {
+        return Ok(());
+    }
+    let query_error = |error| format!("Worker privilege check failed: {error}");
+    let usage: bool =
+        sqlx::query_scalar("SELECT pg_catalog.has_schema_privilege(CURRENT_USER, 'df', 'USAGE')")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(query_error)?;
+    if !usage {
+        return Err("Worker role requires USAGE on schema df".to_string());
+    }
+    let missing: Option<String> = sqlx::query_scalar(
+        "SELECT pg_catalog.format('%s on %s', privilege, relation)
+         FROM (VALUES
+             ('df.instances', 'SELECT'), ('df.instances', 'DELETE'),
+             ('df.nodes', 'SELECT'), ('df.nodes', 'DELETE'),
+             ('df._worker_epoch', 'SELECT'), ('df._worker_epoch', 'INSERT'),
+             ('df._worker_epoch', 'UPDATE'), ('df._worker_epoch', 'DELETE'),
+             ('df._installation', 'SELECT')
+         ) AS required(relation, privilege)
+         WHERE ($1 OR relation OPERATOR(pg_catalog.<>) 'df._worker_epoch')
+           AND (relation OPERATOR(pg_catalog.<>) 'df._installation'
+                OR pg_catalog.to_regclass(relation) IS NOT NULL)
+           AND NOT COALESCE(pg_catalog.has_table_privilege(
+               CURRENT_USER, pg_catalog.to_regclass(relation), privilege), false)
+         LIMIT 1",
+    )
+    .bind(control)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(query_error)?;
+    if let Some(missing) = missing {
+        return Err(format!("Worker role requires {missing}"));
+    }
+    // Only status_details is optional: it was added in 0.2.4.
+    let missing: Option<String> = sqlx::query_scalar(
+        "SELECT pg_catalog.format('UPDATE (%I) on %s', required.column_name, required.relation)
+         FROM (VALUES
+             ('df.instances', 'status'), ('df.instances', 'updated_at'),
+             ('df.instances', 'completed_at'), ('df.nodes', 'status'),
+             ('df.nodes', 'result'), ('df.nodes', 'status_details'), ('df.nodes', 'updated_at')
+         ) AS required(relation, column_name)
+         LEFT JOIN pg_catalog.pg_attribute AS attribute
+           ON attribute.attrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(required.relation)
+          AND attribute.attname OPERATOR(pg_catalog.=) required.column_name
+          AND NOT attribute.attisdropped
+         WHERE (attribute.attnum IS NULL AND required.column_name OPERATOR(pg_catalog.<>) 'status_details')
+            OR NOT pg_catalog.has_column_privilege(
+             CURRENT_USER, attribute.attrelid, attribute.attnum, 'UPDATE')
+         LIMIT 1",
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(query_error)?;
+    if let Some(missing) = missing {
+        return Err(format!("Worker role requires {missing}"));
+    }
+    Ok(())
+}
+
+async fn validate_provider_privileges(
+    pool: &sqlx::PgPool,
+    schema_name: &str,
+) -> Result<(), String> {
+    let query_error = |error| format!("Worker privilege check failed: {error}");
+    let can_create: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.has_database_privilege(CURRENT_USER, pg_catalog.current_database(), 'CREATE')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(query_error)?;
+    if !can_create {
+        return Err("Worker role requires CREATE on the control database".to_string());
+    }
+    let owns_schema: Option<bool> = sqlx::query_scalar(
+        "SELECT pg_catalog.pg_has_role(CURRENT_USER, nspowner, 'USAGE')
+         FROM pg_catalog.pg_namespace WHERE nspname OPERATOR(pg_catalog.=) $1",
+    )
+    .bind(schema_name)
+    .fetch_optional(pool)
+    .await
+    .map_err(query_error)?;
+    if owns_schema != Some(true) {
+        return Err(format!(
+            "Worker role requires ownership of provider schema {schema_name:?}"
+        ));
+    }
+    let missing_owner: Option<String> = sqlx::query_scalar(
+        "SELECT object_name FROM (
+             SELECT pg_catalog.format('%I.%I', namespace.nspname, relation.relname) AS object_name,
+                    relation.relowner AS owner
+             FROM pg_catalog.pg_class AS relation
+             JOIN pg_catalog.pg_namespace AS namespace
+               ON namespace.oid OPERATOR(pg_catalog.=) relation.relnamespace
+             WHERE namespace.nspname OPERATOR(pg_catalog.=) $1
+             UNION ALL
+             SELECT function.oid::pg_catalog.regprocedure::pg_catalog.text, function.proowner
+             FROM pg_catalog.pg_proc AS function
+             JOIN pg_catalog.pg_namespace AS namespace
+               ON namespace.oid OPERATOR(pg_catalog.=) function.pronamespace
+             WHERE namespace.nspname OPERATOR(pg_catalog.=) $1
+         ) AS provider_objects
+         WHERE NOT pg_catalog.pg_has_role(CURRENT_USER, owner, 'USAGE')
+         LIMIT 1",
+    )
+    .bind(schema_name)
+    .fetch_optional(pool)
+    .await
+    .map_err(query_error)?;
+    if let Some(object) = missing_owner {
+        return Err(format!(
+            "Worker role requires ownership of provider object {object}"
+        ));
+    }
+    Ok(())
 }
 
 async fn initialize_duroxide_runtime(
     pg_conn_str: &str,
-    retry_interval: Duration,
     mgmt_pool: &sqlx::PgPool,
-    schema_name: &str,
     epoch_oid: i64,
     http_policy: &Arc<HttpPolicy>,
-) -> Option<(Arc<runtime::Runtime>, Arc<PostgresProvider>)> {
+) -> Result<(Arc<runtime::Runtime>, Arc<PostgresProvider>), String> {
     log!("pg_durable: initializing duroxide runtime...");
 
     // Control duroxide provider pool size via env var (the only mechanism
@@ -704,100 +837,56 @@ async fn initialize_duroxide_runtime(
     let user_semaphore = Arc::new(tokio::sync::Semaphore::new(
         get_max_user_connections() as usize
     ));
-
-    loop {
-        if is_shutdown_requested() {
-            log!("pg_durable: shutdown requested during initialization");
-            return None;
-        }
-
-        if !check_extension_exists(mgmt_pool).await {
-            log!("pg_durable: extension no longer exists; returning to wait state");
-            return None;
-        }
-
-        if !check_duroxide_schema_owned(mgmt_pool, schema_name).await {
-            log!(
-                "pg_durable: duroxide schema missing or not extension-owned \
-                 (CREATE EXTENSION may still be in progress) — will retry"
-            );
-            tokio::select! {
-                _ = tokio::time::sleep(retry_interval) => {}
-                _ = wait_for_shutdown() => { return None; }
-            }
-            continue;
-        }
-
-        // Release any duroxide objects still owned by the extension so migration
-        // scripts (which use DROP/CREATE FUNCTION) can run freely.  This is a
-        // no-op on fresh installs; on upgrades from ≤0.1.1 it de-registers the
-        // embedded DDL from the extension before ApplyAll runs.
-        // The existence check avoids executing the five-loop DO block on every
-        // clean restart once the upgrade has already been applied.
-        if has_extension_owned_duroxide_objects(mgmt_pool, schema_name).await {
-            if let Err(e) = release_extension_owned_duroxide_objects(mgmt_pool, schema_name).await {
-                log!(
-                    "pg_durable: failed to release extension-owned duroxide objects (will retry): {}",
-                    e
-                );
-                tokio::select! {
-                    _ = tokio::time::sleep(retry_interval) => {}
-                    _ = wait_for_shutdown() => { return None; }
-                }
-                continue;
-            }
-        }
-
-        let store = match PostgresProvider::new_with_config(worker_provider_config(
-            pg_conn_str,
-            schema_name,
-        ))
-        .await
-        {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                log!(
-                    "pg_durable: failed to create PostgreSQL store (will retry): {}",
-                    e
-                );
-                tokio::select! {
-                    _ = tokio::time::sleep(retry_interval) => {}
-                    _ = wait_for_shutdown() => { return None; }
-                }
-                continue;
-            }
-        };
-
-        // Resumed workflow SQL can call df.start(), which requires both the
-        // submission ledger and current readiness before dispatch begins.
-        if let Err(error) = write_worker_ready(mgmt_pool, schema_name, epoch_oid).await {
-            log!(
-                "pg_durable: failed to write worker readiness record: {}",
-                error
-            );
-            store.pool().close().await;
-            sleep_or_shutdown(retry_interval).await;
-            return None;
-        }
-
-        // Reuse the management pool for activities (graph loading, status updates).
-        // The former dedicated activity pool with its df.in_workflow hook is no
-        // longer needed — connect_as_user() sets that flag independently.
-        let activities = create_activity_registry(
-            Arc::new(mgmt_pool.clone()),
-            user_semaphore.clone(),
-            http_policy.clone(),
-        );
-        let orchestrations = create_orchestration_registry();
-
-        let store_for_client = store.clone();
-
-        let duroxide_runtime =
-            runtime::Runtime::start_with_store(store, activities, orchestrations).await;
-
-        log!("pg_durable: duroxide runtime started");
-        return Some((duroxide_runtime, store_for_client));
+    {
+        let mut conn = mgmt_pool.acquire().await.map_err(|e| e.to_string())?;
+        validate_worker_privileges(&mut conn, true).await?;
     }
+    let schema = resolve_duroxide_schema_pool(mgmt_pool)
+        .await
+        .map_err(|e| format!("cannot resolve the control provider schema: {e}"))?;
+    if !check_duroxide_schema_owned(mgmt_pool, &schema).await {
+        return Err(format!(
+            "provider schema {schema:?} is missing or not an extension member"
+        ));
+    }
+    validate_provider_privileges(mgmt_pool, &schema).await?;
+    if has_extension_owned_duroxide_objects(mgmt_pool, &schema)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        release_extension_owned_duroxide_objects(mgmt_pool, &schema).await.map_err(|e|
+            format!("cannot release legacy provider extension members; initialize with the extension installer before changing worker roles: {e}"))?;
+    }
+    let store = Arc::new(
+        PostgresProvider::new_with_config(worker_provider_config(pg_conn_str, &schema))
+            .await
+            .map_err(|e| format!("failed to create PostgreSQL store: {e}"))?,
+    );
+
+    // Resumed workflow SQL can call df.start(), which requires both the
+    // submission ledger and current readiness before dispatch begins.
+    if let Err(error) = write_worker_ready(mgmt_pool, &schema, epoch_oid).await {
+        store.pool().close().await;
+        return Err(format!("failed to write worker readiness record: {error}"));
+    }
+
+    // Reuse the management pool for activities (graph loading, status updates).
+    // The former dedicated activity pool with its df.in_workflow hook is no
+    // longer needed — connect_as_user() sets that flag independently.
+    let activities = create_activity_registry(
+        Arc::new(mgmt_pool.clone()),
+        user_semaphore.clone(),
+        http_policy.clone(),
+    );
+    let orchestrations = create_orchestration_registry();
+
+    let store_for_client = store.clone();
+
+    let duroxide_runtime =
+        runtime::Runtime::start_with_store(store, activities, orchestrations).await;
+
+    log!("pg_durable: duroxide runtime started");
+    Ok((duroxide_runtime, store_for_client))
 }
 
 /// Write the epoch sentinel after a successful runtime init.
@@ -927,7 +1016,7 @@ pub(crate) async fn register_origin(
     pool: &sqlx::PgPool,
     origin: &Origin,
 ) -> Result<(), sqlx::Error> {
-    let schema = resolve_duroxide_schema_pool(pool).await;
+    let schema = resolve_duroxide_schema_pool(pool).await?;
     let schema = format!("\"{}\"", schema.replace('"', "\"\""));
     register_origin_in_schema(pool, &schema, origin).await
 }
@@ -957,19 +1046,38 @@ async fn register_origin_in_schema(
 /// Check whether our epoch sentinel still exists.
 ///
 /// Returns `true` when the sentinel row is intact (keep running),
-/// `false` when it is missing or the query fails (extension dropped
-/// or drop+recreated).
+/// `false` when the identity is unusable, the row is missing, or the query fails.
 async fn check_epoch_sentinel(pool: &sqlx::PgPool, epoch_id: &str) -> bool {
+    let mut conn = match pool.acquire().await {
+        Ok(conn) => conn,
+        Err(error) => {
+            log!("pg_durable: cannot acquire heartbeat connection: {error}");
+            return false;
+        }
+    };
+    if let Err(error) = validate_worker_identity(&mut conn, &crate::types::get_worker_role()).await
+    {
+        log!("pg_durable: worker identity is no longer usable: {error}");
+        return false;
+    }
     let result = sqlx::query(
         "UPDATE df._worker_epoch SET last_seen_at = pg_catalog.now() WHERE epoch_id OPERATOR(pg_catalog.=) $1::pg_catalog.uuid RETURNING epoch_id",
     )
     .bind(epoch_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await;
 
-    // Query error (table/schema gone) ⇒ treat as "dropped"
-    // None ⇒ row missing (drop+recreated)
-    matches!(result, Ok(Some(_)))
+    match result {
+        Ok(Some(_)) => true,
+        Ok(None) => {
+            log!("pg_durable: epoch sentinel gone — extension dropped or recreated");
+            false
+        }
+        Err(error) => {
+            log!("pg_durable: epoch sentinel check failed: {error}");
+            false
+        }
+    }
 }
 
 /// Expired terminal instances: those beyond the newest `max_keep` (a hard cap
@@ -1183,14 +1291,20 @@ async fn run_until_extension_dropped_or_shutdown(
                     None => check_extension_exists(poll_pool).await,
                 };
                 if !still_valid {
-                    log!("pg_durable: epoch sentinel gone — extension dropped or recreated");
+                    log!("pg_durable: worker health check failed; stopping runtime");
                     break;
                 }
             }
             _ = &mut reconcile_check, if reconcile_enabled => {
                 let maintenance = async {
                 let retention_days = get_retention_days();
-                let schema = resolve_duroxide_schema_pool(maintenance_pool).await;
+                let schema = match resolve_duroxide_schema_pool(maintenance_pool).await {
+                    Ok(schema) => schema,
+                    Err(error) => {
+                        log!("pg_durable: cannot resolve provider schema for reconciliation: {error}");
+                        return false;
+                    }
+                };
                 let schema = format!("\"{}\"", schema.replace('"', "\"\""));
 
                 // Engine-first: retire the engine record before the df row, so a
@@ -1288,7 +1402,7 @@ async fn run_until_extension_dropped_or_shutdown(
                                 None => check_extension_exists(poll_pool).await,
                             };
                             if !still_valid {
-                                log!("pg_durable: control extension removed during maintenance");
+                                log!("pg_durable: worker health check failed during maintenance");
                                 break 'processing;
                             }
                         }
@@ -1767,12 +1881,14 @@ async fn origin_is_removed(pool: &sqlx::PgPool, origin: &Origin) -> Result<bool,
         return Ok(true);
     };
     let _permit = crate::origin::acquire_connections(1).await?;
-    let options = sqlx::postgres::PgConnectOptions::from_str(
-        &postgres_connection_string_with_application_name(WORKER_MANAGEMENT_APPLICATION_NAME),
-    )
-    .map_err(|error| error.to_string())?
-    .database(&database)
-    .options([("search_path", "pg_catalog,pg_temp")]);
+    let options = sqlx::postgres::PgConnectOptions::from_str(&postgres_connection_string())
+        .map_err(|error| error.to_string())?
+        .application_name(WORKER_MANAGEMENT_APPLICATION_NAME)
+        .database(&database)
+        .options([
+            ("search_path", "pg_catalog,pg_temp"),
+            ("lock_timeout", "1500ms"),
+        ]);
     let mut probe = tokio::time::timeout(
         Duration::from_secs(5),
         sqlx::PgConnection::connect_with(&options),
@@ -2295,6 +2411,19 @@ mod tests {
     use super::*;
     use crate::origin::Origin;
 
+    #[test]
+    fn initialization_retry_limit_test() {
+        let mut delay = Duration::from_secs(1);
+        for expected in [1, 2, 4, 8, 16, 32, 60, 60] {
+            assert_eq!(delay, Duration::from_secs(expected));
+            delay = next_initialization_retry(delay);
+        }
+        assert_eq!(
+            next_initialization_retry(Duration::MAX),
+            Duration::from_secs(60)
+        );
+    }
+
     #[pg_test]
     fn worker_schema_qualification_ignores_search_path() {
         let admin = Spi::get_one::<String>("SELECT current_user::text")
@@ -2409,13 +2538,14 @@ mod tests {
                 assert!(check_extension_exists(&pool).await);
                 let epoch = capture_extension_epoch(&pool).await.unwrap().unwrap();
                 assert!(!extension_epoch_replaced(&pool, epoch).await);
-                assert_eq!(resolve_duroxide_schema_pool(&pool).await, "_duroxide");
+                assert_eq!(resolve_duroxide_schema_pool(&pool).await.unwrap(), "_duroxide");
                 assert!(
                     check_duroxide_schema_owned(&pool, "worker_qualification_objects").await
                 );
                 assert!(
                     has_extension_owned_duroxide_objects(&pool, "worker_qualification_objects")
                         .await
+                        .unwrap()
                 );
                 release_extension_owned_duroxide_objects(&pool, "worker_qualification_objects")
                     .await
@@ -2423,6 +2553,7 @@ mod tests {
                 assert!(
                     !has_extension_owned_duroxide_objects(&pool, "worker_qualification_objects")
                         .await
+                        .unwrap()
                 );
                 write_worker_ready(&pool, "worker_qualification_objects", epoch)
                     .await
@@ -2756,15 +2887,21 @@ mod tests {
             let quoted_database = format!("\"{}\"", database.replace('"', "\"\""));
             let quoted_worker = format!("\"{}\"", crate::types::get_worker_role().replace('"', "\"\""));
             // pgrx may initialize its private cluster with the OS user, without
-            // the configured worker login. Supply only test metadata read rights.
+            // the configured worker login. Supply the origin metadata contract
+            // without making the test worker a superuser.
+            //
             let worker_exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1)",
             ).bind(crate::types::get_worker_role()).fetch_one(&mut connection).await.unwrap();
             if !worker_exists {
                 sqlx::raw_sql(&format!(
-                    "CREATE ROLE {quoted_worker} LOGIN;
+                    "CREATE ROLE {quoted_worker} LOGIN BYPASSRLS NOINHERIT;
+                     GRANT CONNECT ON DATABASE {quoted_database} TO {quoted_worker};
                      GRANT USAGE ON SCHEMA df, origin_path_trap TO {quoted_worker};
-                     GRANT SELECT ON ALL TABLES IN SCHEMA df, origin_path_trap TO {quoted_worker}"
+                     GRANT SELECT ON ALL TABLES IN SCHEMA df, origin_path_trap TO {quoted_worker};
+                     GRANT DELETE ON df.instances, df.nodes TO {quoted_worker};
+                     GRANT UPDATE (status, updated_at, completed_at) ON df.instances TO {quoted_worker};
+                     GRANT UPDATE (status, result, status_details, updated_at) ON df.nodes TO {quoted_worker}"
                 )).execute(&mut connection).await.unwrap();
             }
             let control = Arc::new(sqlx::postgres::PgPoolOptions::new().max_connections(1)
@@ -2777,8 +2914,13 @@ mod tests {
                 format!("ALTER ROLE {quoted_worker} IN DATABASE {quoted_database} SET search_path = origin_path_trap, pg_catalog"),
             ] {
                 sqlx::query(&setting).execute(&mut connection).await.unwrap();
-                let mut unsafe_connection = crate::types::connect_as_user(
-                    &crate::types::get_worker_role(), Some(&database),
+                // This probe intentionally observes unmodified login defaults,
+                // without using the reserved worker as a workflow executor.
+                let mut unsafe_connection = sqlx::PgConnection::connect_with(
+                    &sqlx::postgres::PgConnectOptions::new()
+                        .username(&crate::types::get_worker_role())
+                        .host(&crate::types::get_host()).port(crate::types::get_port())
+                        .database(&database)
                 ).await.unwrap();
                 let marker = sqlx::query("SELECT '1'::oid = '1'::oid")
                     .fetch_one(&mut unsafe_connection).await.unwrap_err();
@@ -2834,8 +2976,7 @@ mod tests {
             sqlx::query("DROP SCHEMA origin_path_trap CASCADE").execute(&mut connection).await.unwrap();
             if !worker_exists {
                 sqlx::raw_sql(&format!(
-                    "REVOKE ALL ON SCHEMA df FROM {quoted_worker};
-                     REVOKE ALL ON ALL TABLES IN SCHEMA df FROM {quoted_worker};
+                    "DROP OWNED BY {quoted_worker};
                      DROP ROLE {quoted_worker}"
                 )).execute(&mut connection).await.unwrap();
             }
