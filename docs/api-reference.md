@@ -1056,8 +1056,9 @@ domains and execution-time behavior.
 
 Control database for the single runtime/provider store (default `postgres`,
 Postmaster context, restart required). Explicitly install pg_durable here before
-satellites. Satellite installs use SQLx with the worker credential to verify control
-readiness version `2` or later; extension version strings need not be identical.
+satellites. Satellite installs use SQLx with the worker credential to verify
+that the control worker has applied the provider migrations required by the
+installed binary; extension version strings need not be identical.
 This setting is not the default SQL target for satellite starts; their origin is.
 
 ### pg_durable.worker_role

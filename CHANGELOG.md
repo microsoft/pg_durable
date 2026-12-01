@@ -6,13 +6,13 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ## [Unreleased]
 
-> **Pre-release databases:** The temporary duroxide-pg pin includes migration
-> `0029` without the pending `0027`/`0028` migrations. Its recorded migration
-> ledger is not a prefix of the combined provider stack, so those stores cannot
-> upgrade to that stack in place. Use this branch only with disposable databases,
-> including when testing a binary-only upgrade. Before retaining a database,
-> replace the pin with a compatible combined/released provider. See
-> [pre-release provider guidance](docs/upgrade-testing.md#pre-release-provider-databases).
+> **Upgrade:** `duroxide` and `duroxide-pg` now use the `0.2.0` crates.io
+> releases. Before restarting with the new binary, drain all provider callers,
+> including clients and retention jobs, and allow time and WAL space for the
+> continue-as-new timestamp backfill. Long polling remains off. See the
+> [provider rollout instructions](docs/upgrade-testing.md#http-concurrency-policies).
+> Development stores that already recorded `0029` without `0027`/`0028`
+> still [cannot upgrade in place](docs/upgrade-testing.md#pre-release-provider-databases).
 
 ### Added
 
@@ -34,13 +34,13 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   failure does not permanently poison HTTP admission across all databases.
 - PostgreSQL shutdown interrupts runtime startup and readiness-publication I/O
   rather than waiting on connections to the stopping server.
-- The merged activity-admission runtime normally resolves activity metadata
+- The activity-admission runtime normally resolves activity metadata
   without rereading execution history on each deferral. Metadata-read failures
   are handled as infrastructure failures before invoking the activity.
-- The pinned PostgreSQL provider orders worker items by visibility time and then
+- The PostgreSQL provider orders worker items by visibility time and then
   queue ID, so a saturated deferred HTTP backlog yields to already-ready SQL,
-  graph-loading, and status work. Worker readiness version `4` gates the bundled
-  provider migrations, including the queue-ordering index.
+  graph-loading, and status work. Worker readiness version `5` gates the complete
+  provider migration set through `0030`.
 
 ### Security
 
