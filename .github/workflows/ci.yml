@@ -191,13 +191,15 @@ jobs:
 
   test:
     name: Clippy & Tests (PG${{ matrix.pg_version }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     needs: [azure_example_smoke, make_install_smoke, format, fixed_matrix, prepare]
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
+        # pgrx 0.16.1 generates incomplete PG17 bindings on the 26.04 image.
+        os: [ubuntu-24.04]
         pg_version: ${{ fromJson(needs.prepare.outputs.pg_versions) }}
     # PG18 failures are non-blocking while compatibility is being established
     continue-on-error: ${{ matrix.pg_version == 18 }}
@@ -242,7 +244,7 @@ jobs:
           path: |
             ~/.cargo/.crates2.json
             ~/.cargo/bin/cargo-pgrx
-          key: ${{ runner.os }}-cargo-pgrx-0.16.1-v1
+          key: ${{ matrix.os }}-cargo-pgrx-0.16.1-v1
 
       - name: Cache Cargo dependency sources
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -263,7 +265,7 @@ jobs:
           path: |
             ~/.pgrx/config.toml
             ~/.pgrx/${{ matrix.pg_version }}.*
-          key: ${{ runner.os }}-pgrx-pg${{ matrix.pg_version }}
+          key: ${{ matrix.os }}-pgrx-pg${{ matrix.pg_version }}
 
       # Always remove stale data directories to prevent flaky tests
       # from leftover state. The data dir is cheap to recreate (~1s).
