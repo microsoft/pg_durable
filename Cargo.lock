@@ -712,12 +712,13 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "duroxide"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "231794852c1e34a7b924f6fe82509b4778c134c95ec6101d606195c82e628d68"
+checksum = "af9acf22082cd0a22b54b54e9c7a61a8073859251210460f53476930978629c2"
 dependencies = [
  "async-trait",
  "futures",
+ "futures-util",
  "metrics",
  "semver",
  "serde",
