@@ -430,10 +430,11 @@ what the upgrade script handles, and any backward compatibility considerations.
   schema contract. Run these regressions when changing the provider dependency.
 - **Replay:** no orchestration code, durable-operation inputs, or continuation
   payloads change. Pruning preserves the current and running executions.
-- **Dependency pair:** pg_durable pins both `duroxide` and `duroxide-pg` to
-  `=0.2.0` from crates.io. The provider requires the `0.2.x` runtime; exact pins
-  keep replay and migration updates deliberate. The runtime now retries
-  transient activity acknowledgement failures. Validate the real previous-binary
+- **Dependency pair:** pg_durable pins `duroxide` to `=0.2.1` and `duroxide-pg` to
+  `=0.2.0` from crates.io. The provider accepts the `0.2.x` runtime. Internal
+  lifecycle faults can stop the runtime in 0.2.1; ordinary application failures
+  remain local to the operation. This patch adds no PostgreSQL migrations.
+  Validate the real previous-binary
   lifecycle and worker shutdown when updating the pair.
 - **Pre-release databases:** the published `0027` and `0028` SQL is byte-identical
   to the last development pin (`79870890`). A schema migrated by that pin already

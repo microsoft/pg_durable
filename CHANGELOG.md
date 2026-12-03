@@ -8,10 +8,10 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Changed
 
-- **Dependencies:** pg_durable now uses the `0.2.0` crates.io releases of
-  `duroxide` and `duroxide-pg`, both pinned exactly. The provider includes
-  batched pruning and a new worker-queue index; notification-driven polling
-  remains disabled by default.
+- **Dependencies:** pg_durable now pins `duroxide` to `0.2.1` and `duroxide-pg`
+  to `0.2.0` from crates.io. The runtime fixes a race between graceful and
+  forced shutdown. The provider includes batched pruning and a new worker-queue
+  index; notification-driven polling remains disabled by default.
 - **Historical execution retention (#415):** reconciliation now removes completed,
   non-current execution generations and their history after
   `pg_durable.retention_days`, including generations of still-running workflows

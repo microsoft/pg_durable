@@ -37,7 +37,7 @@ percent-encoding = "2.3"
 postgres-protocol = "0.6"
 
 # duroxide integration
-duroxide = "=0.2.0"
+duroxide = "=0.2.1"
 duroxide-pg = "=0.2.0"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
