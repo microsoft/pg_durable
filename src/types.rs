@@ -27,17 +27,49 @@ pub(crate) const BACKEND_MONITORING_APPLICATION_NAME: &str = "pg_durable:backend
 pub(crate) const BACKEND_NEW_TRANSACTION_APPLICATION_NAME: &str =
     "pg_durable:backend:new-transaction";
 
+const WORKER_SESSION_OPTIONS: &[(&str, &str)] = &[
+    ("search_path", "pg_catalog,pg_temp"),
+    ("role", "none"),
+    ("row_security", "off"),
+    ("default_transaction_read_only", "off"),
+    ("default_transaction_isolation", r"read\ committed"),
+    ("default_tablespace", ""),
+    ("statement_timeout", "0"),
+    // The provider treats lock timeouts as permanent failures, not retries.
+    ("lock_timeout", "0"),
+    #[cfg(not(feature = "pg13"))]
+    ("idle_session_timeout", "0"),
+    ("idle_in_transaction_session_timeout", "0"),
+    #[cfg(any(feature = "pg17", feature = "pg18"))]
+    ("transaction_timeout", "0"),
+];
+
 // ============================================================================
 // Configuration Functions
 // ============================================================================
 
 /// Get the worker role from the `pg_durable.worker_role` GUC.
-/// Falls back to `"postgres"` if the GUC is not set.
+/// Falls back to `"postgres"` if the GUC is unset or empty.
 pub fn get_worker_role() -> String {
     crate::WORKER_ROLE
         .get()
         .map(|cs: CString| cs.to_string_lossy().into_owned())
+        .filter(|role| !role.is_empty())
         .unwrap_or_else(|| "postgres".to_string())
+}
+
+pub(crate) fn reject_worker_execution_role(
+    role_name: &str,
+    is_superuser: bool,
+) -> Result<(), String> {
+    // Preserve the explicit superuser-instance opt-in, but never let the
+    // non-superuser worker become a workflow execution identity.
+    if !is_superuser && role_name == get_worker_role() {
+        return Err(format!(
+            "pg_durable worker role {role_name:?} cannot submit or execute workflows"
+        ));
+    }
+    Ok(())
 }
 
 /// Get the database from the `pg_durable.database` GUC.
@@ -208,11 +240,20 @@ pub fn postgres_connection_string() -> String {
     let user = get_worker_role();
     let database = get_database();
 
-    build_connection_url(&user, &host, port, &database)
+    worker_connection_url(&build_connection_url(&user, &host, port, &database))
 }
 
-pub(crate) fn postgres_connection_string_with_application_name(application_name: &str) -> String {
-    connection_url_with_application_name(&postgres_connection_string(), application_name)
+fn worker_connection_url(database_url: &str) -> String {
+    // Startup options outrank database/role defaults. row_security=off raises
+    // an error instead of silently hiding metadata if BYPASSRLS is revoked.
+    let options = WORKER_SESSION_OPTIONS
+        .iter()
+        .map(|(name, value)| format!("-c {name}={value}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let separator = if database_url.contains('?') { '&' } else { '?' };
+    let encoded = utf8_percent_encode(&options, NON_ALPHANUMERIC);
+    format!("{database_url}{separator}options={encoded}")
 }
 
 pub(crate) fn connection_url_with_application_name(
@@ -247,6 +288,8 @@ fn host_is_url_safe(host: &str) -> bool {
 /// metacharacters stays inert and fails to resolve instead of injecting a
 /// different host or extra connection parameters.
 fn build_connection_url(user: &str, host: &str, port: i32, database: &str) -> String {
+    let user = utf8_percent_encode(user, NON_ALPHANUMERIC);
+    let database = utf8_percent_encode(database, NON_ALPHANUMERIC);
     if host_is_url_safe(host) {
         format!("postgres://{user}@{host}:{port}/{database}")
     } else {
@@ -350,14 +393,26 @@ async fn connect_as_user_with_application_name(
             )
         })?;
 
-    // Mark this connection as running inside a workflow.
-    // Currently used to prevent variable mutations (setvar/unsetvar/clearvars)
-    // during execution. Could also be checked in df.start() to prevent
-    // recursive workflow invocation in a future improvement.
-    sqlx::query("SET df.in_workflow = 'true'")
-        .execute(&mut conn)
-        .await
-        .map_err(|e| format!("SET df.in_workflow failed: {}", e))?;
+    // Old histories may already carry the worker's name. Check the actual
+    // session before handing it to user SQL; don't override user GUCs here.
+    let worker = get_worker_role();
+    let marked = sqlx::query(
+        "SELECT pg_catalog.set_config('df.in_workflow', 'true', false)
+         WHERE NOT EXISTS (
+             SELECT FROM pg_catalog.pg_roles
+             WHERE rolname OPERATOR(pg_catalog.=) $1 AND NOT rolsuper
+               AND (rolname OPERATOR(pg_catalog.=) SESSION_USER
+                    OR rolname OPERATOR(pg_catalog.=) CURRENT_USER))",
+    )
+    .bind(&worker)
+    .fetch_optional(&mut conn)
+    .await
+    .map_err(|e| format!("SET df.in_workflow failed: {}", e))?;
+    if marked.is_none() {
+        return Err(format!(
+            "pg_durable worker role {worker:?} cannot submit or execute workflows"
+        ));
+    }
 
     Ok(conn)
 }
@@ -567,7 +622,7 @@ pub(crate) async fn read_backend_control_state(
 /// The BGW resolves this once per epoch (after the extension is detected) rather
 /// than caching for the process lifetime, because drop+recreate can switch the
 /// provider schema within a single worker lifetime.
-pub async fn resolve_duroxide_schema_pool(pool: &sqlx::PgPool) -> String {
+pub async fn resolve_duroxide_schema_pool(pool: &sqlx::PgPool) -> Result<String, sqlx::Error> {
     let helper_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_proc p \
          JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace \
@@ -576,20 +631,18 @@ pub async fn resolve_duroxide_schema_pool(pool: &sqlx::PgPool) -> String {
            AND p.pronargs OPERATOR(pg_catalog.=) 0)",
     )
     .fetch_one(pool)
-    .await
-    .unwrap_or(false);
+    .await?;
 
     if !helper_exists {
-        return LEGACY_DUROXIDE_SCHEMA.to_string();
+        return Ok(LEGACY_DUROXIDE_SCHEMA.to_string());
     }
 
-    match sqlx::query_scalar::<_, String>("SELECT df.duroxide_schema()")
+    let schema = sqlx::query_scalar::<_, String>("SELECT df.duroxide_schema()")
         .fetch_one(pool)
-        .await
-    {
-        Ok(s) if !s.is_empty() => s,
-        _ => LEGACY_DUROXIDE_SCHEMA.to_string(),
-    }
+        .await?;
+    backend_schema_name(&schema)
+        .map(str::to_owned)
+        .map_err(sqlx::Error::Protocol)
 }
 
 /// Create a `ProviderConfig` for backend (request/response) operations.
@@ -2803,6 +2856,44 @@ mod tests {
     }
 
     #[test]
+    fn worker_url_preserves_role_and_database_names() {
+        let url = worker_connection_url(&build_connection_url(
+            "Worker @ops",
+            "/tmp",
+            5432,
+            "control?db/name",
+        ));
+        let options = sqlx::postgres::PgConnectOptions::from_str(&url).unwrap();
+        assert_eq!(options.get_username(), "Worker @ops");
+        assert_eq!(options.get_database(), Some("control?db/name"));
+        assert!(options.get_options().unwrap().contains("-c role=none"));
+    }
+
+    #[test]
+    fn worker_connection_options_test() {
+        let url = worker_connection_url("postgres://worker@localhost/app?sslmode=disable");
+        let options = sqlx::postgres::PgConnectOptions::from_str(&url).unwrap();
+        let settings = options.get_options().unwrap();
+        for (name, value) in WORKER_SESSION_OPTIONS {
+            assert!(settings.contains(&format!("-c {name}={value}")));
+        }
+        assert!(settings.contains("-c lock_timeout=0"));
+        assert!(!settings.contains("-c lock_timeout=1500ms"));
+        assert_eq!(options.get_username(), "worker");
+        assert_eq!(options.get_database(), Some("app"));
+        assert!(matches!(
+            options.get_ssl_mode(),
+            sqlx::postgres::PgSslMode::Disable
+        ));
+
+        let backend = backend_control_connection_options(&url).unwrap();
+        assert!(backend
+            .get_options()
+            .unwrap()
+            .ends_with("-c statement_timeout=1500ms -c lock_timeout=1500ms"));
+    }
+
+    #[test]
     fn application_names_are_valid_postgresql_names() {
         for application_name in [
             WORKER_MANAGEMENT_APPLICATION_NAME,
@@ -2825,12 +2916,18 @@ mod tests {
         let opts =
             sqlx::postgres::PgConnectOptions::from_str(&url).expect("provider URL should parse");
         assert_eq!(opts.get_application_name(), Some(expected));
+        let settings = opts.get_options().unwrap();
+        assert!(settings.contains("-c lock_timeout=0"));
+        assert!(!settings.contains("-c lock_timeout=1500ms"));
     }
 
     #[test]
     fn backend_provider_uses_backend_application_name() {
         assert_provider_application_name(
-            backend_provider_config("postgres://worker@localhost/app", "_duroxide"),
+            backend_provider_config(
+                &worker_connection_url("postgres://worker@localhost/app"),
+                "_duroxide",
+            ),
             BACKEND_DUROXIDE_APPLICATION_NAME,
         );
     }
@@ -2838,7 +2935,10 @@ mod tests {
     #[test]
     fn worker_provider_uses_worker_application_name() {
         assert_provider_application_name(
-            worker_provider_config("postgres://worker@localhost/app", "_duroxide"),
+            worker_provider_config(
+                &worker_connection_url("postgres://worker@localhost/app"),
+                "_duroxide",
+            ),
             WORKER_DUROXIDE_APPLICATION_NAME,
         );
     }

@@ -1006,11 +1006,12 @@ This setting is not the default SQL target for satellite starts; their origin is
 ### pg_durable.worker_role
 
 Connection role for worker management, origin routing, and provider operations
-(default `postgres`, a superuser; Postmaster context, restart required). A custom
-role needs `CONNECT` and required `df` metadata rights in each origin, plus
-access for origin-local HTTP privilege lookup. `BYPASSRLS` grants no database,
-schema, table, or function privileges by itself. SQL nodes still authenticate as
-the captured submitting role in the execution database.
+(default `postgres`, also used for an empty setting; Postmaster context, restart
+required). A non-superuser worker needs `LOGIN BYPASSRLS`, `CONNECT` and `df`
+metadata grants in each origin, plus database `CREATE` and provider ownership
+in control. See [Dedicated worker role](../USER_GUIDE.md#dedicated-worker-role)
+for the grants and conversion procedure. SQL nodes still authenticate as
+the captured submitting role, never as the dedicated non-superuser worker.
 
 ### pg_durable.max_origin_connections
 

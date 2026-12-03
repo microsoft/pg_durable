@@ -333,10 +333,10 @@ TESTS_RUN=0
 
 run_test() {
     local test_name="$1"
-    local test_func="$2"
+    shift
     TESTS_RUN=$((TESTS_RUN + 1))
     echo -n "  $test_name ... "
-    if eval "$test_func"; then
+    if "$@"; then
         echo -e "${GREEN}PASSED${NC}"
         PASSED=$((PASSED + 1))
     else
@@ -1434,7 +1434,7 @@ test_b2_endpoint_catalog_after_upgrade() {
 
 test_previous_binary_lifecycle() {
     python3 "$SCRIPT_DIR/upgrade_lifecycle.py" --pg-config "$PG_CONFIG" \
-        --previous-version "$PREV_VERSION"
+        --previous-version "$PREV_VERSION" "$@"
 }
 
 if [ "$HAS_COMPAT_PREV" = true ]; then
@@ -1447,6 +1447,8 @@ if [ "$HAS_COMPAT_PREV" = true ]; then
     run_test "B2: HTTP OIDs, grants and dependent views survive upgrade" test_b2_http_api_after_upgrade
     run_test "B2: Endpoint FDW, validator and delegated catalog DDL work after upgrade" test_b2_endpoint_catalog_after_upgrade
     run_test "B1/B2: Real previous-binary instances survive both upgrade stages" test_previous_binary_lifecycle
+    run_test "B1/B2: Previous-binary instances survive worker role conversion" \
+        test_previous_binary_lifecycle --non-superuser-worker
 fi
 
 # ============================================================================

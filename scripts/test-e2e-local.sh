@@ -1122,6 +1122,15 @@ for run in $(seq 1 "$REPEAT_COUNT"); do
         run_phase "$phase"
     done
 
+    if [ -z "$TEST_FILTER" ] && contains_value "standard" "${ACTIVE_PHASES[@]}"; then
+        echo -e "${CYAN}=== non-superuser worker lifecycle ===${NC}"
+        if python3 "$SCRIPT_DIR/worker_role_lifecycle.py" --pg-config "$PG_CONFIG"; then
+            TOTAL_PASSED=$((TOTAL_PASSED + 1))
+        else
+            TOTAL_FAILED=$((TOTAL_FAILED + 1))
+        fi
+    fi
+
     if [ "$REPEAT_COUNT" -gt 1 ]; then
         echo ""
     fi

@@ -98,6 +98,12 @@ previous compatible release. Unlike the reconstructed-schema tests above, this
 test builds and runs the tagged **previous binary** to produce real instances,
 results and durable histories before installing the candidate.
 
+The harness exercises both the default superuser and conversion to a dedicated
+non-superuser worker. In the conversion run (`--non-superuser-worker`), it
+provisions the old installation, restarts with the new identity **before**
+`ALTER EXTENSION UPDATE`, waits for a new worker epoch, and resumes the same
+histories. After the schema upgrade it reapplies the metadata grants.
+
 The same database is retained through three phases:
 
 | Phase | Binary | Extension schema | Assertions |
@@ -109,7 +115,8 @@ The same database is retained through three phases:
 The additional `seq-binary-b2` instance preserves the original lifecycle's
 new-binary/old-schema to new-binary/new-schema scenario. Together with the
 N-1 family instances, it verifies that histories created both before and after
-the binary swap survive the schema upgrade. The final phase validates 18 instances.
+the binary swap survive the schema upgrade. Including the SQL quoting cases,
+the final phase validates 21 instances in each worker configuration.
 
 #### Behavior-family coverage
 
