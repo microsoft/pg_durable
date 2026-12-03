@@ -358,6 +358,82 @@ what the upgrade script handles, and any backward compatibility considerations.
 
 ### v0.2.9 → v0.2.10 (unreleased)
 
+#### Pre-release provider databases
+
+This warning applies to stores migrated by the former PR-only duroxide-pg pin
+`9ae067b3`, **not** to fresh installations or upgrades from released pg_durable
+versions. That worker applied `0029` without `0027` and `0028`, even if the
+extension SQL update was never run. The resulting ledger ending in `0026, 0029`
+is not an ordered prefix of the 0.2.0 release and the provider rejects it.
+
+Recreate **disposable** development stores with that gap. If the data must be
+preserved, restore a backup from before the prerelease migration or obtain an
+explicit forward-migration plan. Do not edit the ledger, apply missing migrations
+out of order, or change the readiness marker to bypass validation. For other
+experimental pins, matching version numbers alone do not prove compatibility:
+some drafts used the same number for different SQL.
+
+#### HTTP concurrency policies
+
+- **DDL:** Adds `df.with_policy(fut text, policy jsonb) RETURNS text`, with
+  `STRICT` null handling and the `with_policy_wrapper` C symbol, matching fresh
+  installation. Existing function signatures and privileges do not change.
+  No node types, columns, or policy tables are added.
+- **B1:** The new binary enforces the global HTTP ceiling on every supported
+  schema. The SQL helper requires the extension update; scope descriptors use
+  the existing HTTP node configuration text, so execution needs no schema
+  detection or new columns.
+- **Submission authorization:** New starts must have the matching HTTP function
+  privileges before enqueueing, including raw JSON and untaken branches. This
+  binary-only behavior change applies to the current and legacy `df.start`
+  bindings and both transaction modes: missing privileges now raise `42501`
+  instead of returning an instance that fails later. No SQL DDL is needed.
+  Existing histories replay unchanged and activities retain their execution-time
+  checks, including after privileges are revoked.
+- **Replay:** Unconfigured graphs retain byte-identical HTTP configurations.
+  Scopes are assigned at graph materialization, carried in the immutable graph,
+  and enforced outside orchestration replay. There are no new durable operations,
+  timer events, or permit records. Child instances and loop generations retain
+  their root engine namespace and lexical scope IDs.
+- **Runtime and provider:** pg_durable uses the released
+  [duroxide 0.2.1](https://crates.io/crates/duroxide/0.2.1)
+  and [duroxide-pg 0.2.0](https://github.com/microsoft/duroxide-pg/releases/tag/v0.2.0)
+  crates. The runtime supports nonblocking admission without changing persisted
+  event or work-item formats. The 0.2.1 runtime catches panics when dropping an
+  activity future or its admission guard; internal lifecycle faults can still
+  stop the runtime. This runtime-only patch adds no PostgreSQL migrations.
+  The worker's `ApplyAll` installs provider SQL in the control database at
+  startup, independently of `ALTER EXTENSION UPDATE`.
+  Backends remain `VerifyOnly`. They require worker readiness `5`: the old
+  development marker `4` did not certify the full released migration set.
+- **Drain before upgrading.** For migrations `0027`/`0028`, pause deletion and
+  pruning, stop **all** old provider callers (workers, clients, maintenance and
+  direct SQL callers), and let in-flight calls and transactions finish. Start
+  the upgraded control worker first. Do not resume provider traffic until it has
+  finished migrating and is ready. This is a drain of provider operations, not a
+  requirement to cancel suspended durable workflows. Older provider binaries
+  reject newer migration versions; do not roll back only the binary.
+- **Migration costs:** Relative to provider 0.1.34, the release includes index
+  and lease changes (`0023`, `0025`, `0026`) followed by `0027`–`0030` in order.
+  `0027` backfills `ContinuedAsNew` completion timestamps from history, which can
+  generate substantial WAL. `0028` adds batched execution pruning. Check retention
+  cutoffs before resuming age-based pruning: old generations may now qualify.
+  See the provider's [drain and backfill guidance](https://github.com/microsoft/duroxide-pg/blob/v0.2.0/migrations/README.md#upgrading-safely).
+- **Queue ordering and notifications:** `0029` builds `idx_worker_ready_order`
+  on `worker_queue(visible_at, id)` and blocks queue writes until commit. A
+  [concurrent prebuild](https://github.com/microsoft/duroxide-pg/blob/v0.2.0/migrations/README.md#worker-queue-progress-migration-0029)
+  avoids the index build during migration, not the lock. The provider bounds
+  lock waits and retries contention; that does not bound the index build time.
+  `0030` installs **disabled** notification triggers. pg_durable does not opt in
+  to long polling or activate those triggers.
+- **Validation:** Run the N-1 lifecycle and schema suite, shutdown and epoch-race
+  tests, and HTTP tests 90–94. The backlog regression holds HTTP capacity while
+  500 HTTP activities contend with independent SQL after their submitter's
+  privileges are revoked. The HTTP restart
+  test covers an interrupted request and persisted policy metadata; the N-1
+  lifecycle covers historical graph control-flow families, not historical scoped
+  HTTP configurations (the previous release had no policy helper).
+
 #### `df.start()` admission quotas (#139)
 
 - **DDL/B1:** The upgrade adds `idx_instances_submitted_by` on
