@@ -358,6 +358,93 @@ what the upgrade script handles, and any backward compatibility considerations.
 
 ### v0.2.9 → v0.2.10 (unreleased)
 
+#### Historical execution pruning
+
+- **B1:** background reconciliation prunes completed non-current execution
+  generations using `pg_durable.retention_days`, including running workflows and
+  nested loops in every origin. The query uses existing provider tables, so no
+  extension upgrade DDL or new `df` schema detection is needed.
+- **Provider migrations:** the worker's startup `ApplyAll` applies migration `0027`
+  before starting the runtime. It timestamps `ContinuedAsNew` executions and
+  backfills older NULL timestamps from terminal history events. Unrecoverable
+  timestamps remain NULL with a warning; those generations are not age-pruned.
+  Malformed history that cannot be decoded as JSONB aborts migration `0027`
+  atomically and reports the schema, instance, execution, and event key. The
+  worker logs the initialization error and retries; malformed history is not
+  silently skipped or treated as a missing terminal event.
+  This dependency pair also includes `0023` (partial indexes), `0025` (fetch
+  leases), `0026` (renewal and acknowledgement lease locking), and `0028`
+  (cursor-based pruning and consistent instance-lock ordering). The worker
+  publishes readiness version `4` only after all bundled migrations complete.
+- **Queue migrations in the released provider:** `0029` orders ready worker
+  items by visibility time, then ID. It creates an index on
+  `worker_queue(visible_at, id)` and blocks writes to that queue until commit.
+  For large queues, a [concurrent prebuild](https://github.com/microsoft/duroxide-pg/blob/v0.2.0/migrations/README.md#worker-queue-progress-migration-0029)
+  avoids building the index while writes are blocked, but not the migration's
+  lock. `0030` installs disabled notification triggers. pg_durable does not
+  opt into long polling; both migrations still apply, in order, even without
+  the HTTP policy changes in #429.
+- **Drained upgrade:** pause delete/prune jobs and stop and drain every provider
+  caller, including workers, clients, maintenance jobs, and direct SQL callers.
+  Wait for in-flight calls and transactions to finish; stopping only workers
+  does not prevent an old client's deletion logic from removing a pending
+  continuation after backfill. A full PostgreSQL stop/start drains pg_durable's
+  old backend and worker processes. Also coordinate any external callers sharing
+  the provider schema. Restart PostgreSQL with the new extension library and
+  let its worker apply migrations before resuming provider traffic;
+  wait for readiness and restart only updated external callers. No separate
+  migration process is required for pg_durable.
+- **Backfill operations:** allow for initialization time and WAL growth on large
+  stores. Any worker-role/database statement timeout must permit the backfill to
+  finish, or startup retries it. Review retention cutoffs before restarting:
+  recovered timestamps can make many old generations eligible on the next scan.
+  Expect brief workflow turn-latency spikes during those first scans: pruning
+  holds candidate instance-row locks until each batch transaction ends, and
+  acknowledgements for the same running workflows wait on those locks. An
+  expensive batch can hold them for close to the five-second statement deadline;
+  using a maintenance connection does not remove this row-lock contention.
+  If an improperly drained upgrade left NULL timestamps behind, drain all
+  callers first and use the provider's
+  [documented data-only repair](https://github.com/microsoft/duroxide-pg/blob/v0.2.0/migrations/README.md#repairing-missing-continued-execution-timestamps).
+  Do not delete migration-ledger rows or re-run whole migrations to repair data.
+- **Bounded maintenance:** each slice scans at most 1,000 execution keys, including
+  protected rows. The provider owns deletion predicates and atomically prunes
+  that page on the maintenance connection under server-side deadlines. It first
+  checks eligibility without locking, so protected rows advance the cursor
+  without locking their instances. Deletion candidates still lock instances
+  before history and recheck eligibility after acquiring the locks, protecting
+  replacement instances and coordinating with acknowledgement and deletion.
+  Query cancellation retries the same cursor with a smaller page only after
+  rollback succeeds; the reduced limit lasts until that scan ends.
+  Lock failures and other errors, or a cancelled single-execution page, retain
+  the skip-and-retry-next-scan behavior. Runtime provider connections are not
+  borrowed.
+- **Inspection:** `df.instance_executions()` reads execution details and event
+  counts in one MVCC snapshot, so concurrent pruning does not produce spurious
+  per-generation not-found errors. Genuine query failures still raise errors.
+  The snapshot and pruning pre-scan depend on provider column names and types.
+  `execution_snapshot_matches_provider_api` checks snapshot rows against the
+  provider's public metadata API using a store created by its actual migrations
+  and populated through provider operations. The existing pruning retention and
+  failure-progress test exercises pre-scan key columns against the same migrated
+  schema contract. Run these regressions when changing the provider dependency.
+- **Replay:** no orchestration code, durable-operation inputs, or continuation
+  payloads change. Pruning preserves the current and running executions.
+- **Dependency pair:** pg_durable pins `duroxide` to `=0.2.1` and `duroxide-pg` to
+  `=0.2.0` from crates.io. The provider accepts the `0.2.x` runtime. Internal
+  lifecycle faults can stop the runtime in 0.2.1; ordinary application failures
+  remain local to the operation. This patch adds no PostgreSQL migrations.
+  Validate the real previous-binary
+  lifecycle and worker shutdown when updating the pair.
+- **Pre-release databases:** the published `0027` and `0028` SQL is byte-identical
+  to the last development pin (`79870890`). A schema migrated by that pin already
+  has the correct prefix; startup applies `0029` and `0030`. Earlier drafts of
+  [microsoft/duroxide-pg#32](https://github.com/microsoft/duroxide-pg/pull/32)
+  used the same migration numbers for different function bodies. The ledger
+  tracks versions, not SQL contents. Recreate disposable stores made with those
+  drafts; preserving one requires an explicit forward migration. Do not edit
+  the ledger or readiness marker. The data-only repair does not replace functions.
+
 #### `df.start()` admission quotas (#139)
 
 - **DDL/B1:** The upgrade adds `idx_instances_submitted_by` on
