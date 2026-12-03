@@ -396,11 +396,14 @@ some drafts used the same number for different SQL.
   timer events, or permit records. Child instances and loop generations retain
   their root engine namespace and lexical scope IDs.
 - **Runtime and provider:** pg_durable uses the released
-  [duroxide 0.2.0](https://github.com/microsoft/duroxide/releases/tag/v0.2.0)
+  [duroxide 0.2.1](https://crates.io/crates/duroxide/0.2.1)
   and [duroxide-pg 0.2.0](https://github.com/microsoft/duroxide-pg/releases/tag/v0.2.0)
   crates. The runtime supports nonblocking admission without changing persisted
-  event or work-item formats. The worker's `ApplyAll` installs provider SQL in the
-  control database at startup, independently of `ALTER EXTENSION UPDATE`.
+  event or work-item formats. The 0.2.1 runtime catches panics when dropping an
+  activity future or its admission guard; internal lifecycle faults can still
+  stop the runtime. This runtime-only patch adds no PostgreSQL migrations.
+  The worker's `ApplyAll` installs provider SQL in the control database at
+  startup, independently of `ALTER EXTENSION UPDATE`.
   Backends remain `VerifyOnly`. They require worker readiness `5`: the old
   development marker `4` did not certify the full released migration set.
 - **Drain before upgrading.** For migrations `0027`/`0028`, pause deletion and

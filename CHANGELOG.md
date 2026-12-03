@@ -6,8 +6,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ## [Unreleased]
 
-> **Upgrade:** `duroxide` and `duroxide-pg` now use the `0.2.0` crates.io
-> releases. Before restarting with the new binary, drain all provider callers,
+> **Upgrade:** pg_durable now uses `duroxide` 0.2.1 and `duroxide-pg` 0.2.0
+> from crates.io. Before restarting with the new binary, drain all provider callers,
 > including clients and retention jobs, and allow time and WAL space for the
 > continue-as-new timestamp backfill. Long polling remains off. See the
 > [provider rollout instructions](docs/upgrade-testing.md#http-concurrency-policies).
