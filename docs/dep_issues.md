@@ -2,7 +2,7 @@
 
 **Purpose:** Track duroxide-pg issues/limitations that require workarounds in pg_durable.
 
-**Last Updated:** 2026-12-01
+**Last Updated:** 2026-12-03
 
 **GitHub Query:** [All pg_durable issues in duroxide-pg](https://github.com/microsoft/duroxide-pg/issues?q=is%3Aissue+label%3Apg_durable)
 
@@ -105,6 +105,6 @@ When updating the duroxide dependency, run through this checklist:
 
 | pg_durable | duroxide | duroxide-pg | Notes |
 |------------|----------|-----------------|-------|
-| 0.2.10 (unreleased) | 0.2.0 | 0.2.0 | HTTP admission and visibility-ordered worker queue |
+| 0.2.10 (unreleased) | 0.2.1 | 0.2.0 | HTTP admission and visibility-ordered worker queue |
 | 0.1.1 | 0.1.11 | 0.1.9 | Schema versioning fix |
 | 0.1.0 | 0.1.6 | 0.1.6 | Legacy |
