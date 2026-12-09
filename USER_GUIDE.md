@@ -299,6 +299,8 @@ df.sql('SELECT 1') ~> df.sql('SELECT 2')
 | `df.await_instance(id)` | Block until instance completes (default 30s timeout) | `df.await_instance('a1b2c3d4')` |
 | `df.await_instance(id, timeout)` | Block until instance completes with explicit timeout in seconds | `df.await_instance('a1b2c3d4', 60)` |
 
+> **Note:** Do not call `df.await_instance()` on workflows that run `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX CONCURRENTLY`, or `VACUUM`. Because `df.await_instance()` holds an open transaction snapshot until it returns or times out, PostgreSQL waits for that snapshot before finishing concurrent DDL. Poll with separate short `df.status(id)` calls instead. `df.wait_for_completion()` is a deprecated alias for `df.await_instance()`.
+
 ### Operators
 
 | Operator | Name | Description | Example |
@@ -703,7 +705,7 @@ SELECT df.start(
 
 ## HTTP Requests
 
-Use `df.http()` to make HTTP requests to external APIs, webhooks, or services. HTTP requests are executed as durable activities - they survive crashes and can be retried.
+Use `df.http()` to make HTTP requests to external APIs, webhooks, or services. HTTP requests are executed as durable activities: completed results are recorded in durable history and replayed on restart without re-sending the request. Failed requests (5xx responses, timeouts, and network errors) are **not** retried automatically; handle retries explicitly in your workflow if needed (for example, with `df.loop(..., continue_on_failure => true)`).
 
 ### df.http() Function
 
@@ -1040,6 +1042,44 @@ in provisioning DDL can appear in PostgreSQL logs. Treat backup/restore and
 credential provisioning accordingly. Dropping the extension with `CASCADE`
 also removes dependent servers and mappings.
 
+#### Calling Microsoft Entra ID-only endpoints (workaround and limitations)
+
+Native `managed-identity` support is reserved and currently rejected at server
+creation. If your target Azure endpoint disables API keys
+(`disableLocalAuth = true`, such as Azure OpenAI or Azure AI Foundry), you can
+call it using `auth_scheme 'bearer'` with a short-lived Entra access token
+stored in your user mapping:
+
+```sql
+-- 1. Provision the server once (non-owners also need:
+--    GRANT USAGE ON FOREIGN DATA WRAPPER pg_durable_fdw TO <role>;)
+CREATE SERVER azure_ai_foundry
+    FOREIGN DATA WRAPPER pg_durable_fdw
+    OPTIONS (
+        base_url 'https://<resource>.openai.azure.com',
+        auth_scheme 'bearer'
+    );
+
+-- 2. Acquire a token out of band (e.g., `az account get-access-token --resource https://cognitiveservices.azure.com --query accessToken -o tsv`)
+--    and store or rotate it in your user mapping:
+CREATE USER MAPPING FOR CURRENT_USER SERVER azure_ai_foundry
+    OPTIONS (token '<entra-access-token>');
+-- On subsequent rotations:
+-- ALTER USER MAPPING FOR CURRENT_USER SERVER azure_ai_foundry
+--     OPTIONS (SET token '<refreshed-entra-access-token>');
+```
+
+When a short-lived run finishes, drop or replace the mapping (`DROP USER MAPPING
+IF EXISTS FOR CURRENT_USER SERVER azure_ai_foundry`). Note that scrubbing the
+mapping clears the live catalog entry only; it does not erase copies already
+written to WAL, backups, or replicas.
+
+Current limitations of this workaround:
+
+- **Short token lifetime (~1 hour):** Entra access tokens expire quickly, so this pattern is unsuitable for long-running workflows or schedules unless an external process refreshes the mapping before expiry.
+- **Manual / external rotation:** `pg_durable` does not refresh `bearer` tokens automatically.
+- **No in-workflow token refresh in `restricted` mode:** In `restricted` HTTP mode, IMDS (`169.254.169.254`) and `login.microsoftonline.com` are blocked by default, so workflows cannot fetch or refresh Entra tokens themselves.
+
 ### Calling an Endpoint
 
 Pass `df.endpoint(server, path)` as the destination of either HTTP constructor:
@@ -1230,8 +1270,8 @@ storage and endpoint-managed OAuth token acquisition are separate capabilities.
 
 - **2xx responses**: Success - `ok` is `true`
 - **4xx responses**: Returned to user (not a failure) - handle in workflow
-- **5xx responses**: Activity fails and may be retried
-- **Timeouts/Network errors**: Activity fails and may be retried
+- **5xx responses**: Activity fails immediately (not retried automatically; handle retries explicitly in your workflow if needed)
+- **Timeouts/Network errors**: Activity fails immediately (not retried automatically; handle retries explicitly in your workflow if needed)
 
 ### HTTP Examples
 
@@ -1265,13 +1305,18 @@ SELECT df.start(
 
 #### 3. HTTP with Custom Headers
 
+Use `headers` for non-secret metadata headers. For API keys, bearer tokens, or
+other credentials, use [Endpoint Credential Catalog](#endpoint-credential-catalog)
+(`df.endpoint()` / `df.secret()`) so credentials are not stored in `df.nodes` or
+durable execution history.
+
 ```sql
 SELECT df.start(
     df.http(
-        'https://api.example.com/secure/data',
+        df.endpoint('partner_api', '/secure/data'),
         'GET',
         NULL,
-        '{"Authorization": "Bearer token123", "X-Custom-Header": "value"}'::jsonb
+        '{"Accept": "application/json", "X-Custom-Header": "value"}'::jsonb
     ) |=> 'response'
     ~> 'SELECT ($response::jsonb->>''body'')::jsonb',
     'authenticated-request'
@@ -1553,7 +1598,8 @@ avoid exposure in that workflow's execution history.
 
 Practical guidance:
 
-- Prefer credentials that are short-lived and narrowly scoped, so history exposure is bounded.
+- **Use `pg_durable_fdw` for HTTP credentials.** Store API keys, bearer tokens, and other HTTP secrets in user mappings via [Endpoint Credential Catalog](#endpoint-credential-catalog) (`df.endpoint()` and `df.secret()`) so they are resolved at request time and never recorded in `df.nodes` or durable execution history. (User mappings still reside in plaintext in PostgreSQL catalogs, WAL, and backups—see the catalog caveats above.)
+- Prefer credentials that are short-lived and narrowly scoped, so any exposure is bounded.
 - Treat `df.vars` as configuration — hostnames, table names, batch sizes, API versions.
 - Treat a database backup as containing every credential any workflow has used.
 - Set `pg_durable.retention_days` to the shortest value your operations allow.
