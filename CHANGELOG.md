@@ -19,6 +19,19 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   recent starts, statuses, and node types. Existing installations need
   `ALTER EXTENSION pg_durable UPDATE` to add the view. Grant `SELECT` separately.
 
+### Changed
+
+- **Dependencies:** `duroxide` 0.2.1 and `duroxide-pg` 0.2.0, from 0.1.30 and
+  0.1.34.
+
+> **Upgrade:** The first start with the new binary applies `duroxide-pg`
+> migrations `0022`–`0030` before the worker resumes processing. Until it
+> finishes, calls that start or manage workflows fail with "control background
+> worker not yet initialized". Migration `0029` blocks writes to the provider's
+> worker queue while it builds an index, and `0027` backfills timestamps for
+> continue-as-new executions, so large queues or many retained loop generations
+> lengthen that first start. Older binaries reject the migrated provider schema.
+
 ### Fixed
 
 - **Periodic metrics queries:** The background worker no longer has duroxide
