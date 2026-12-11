@@ -23,10 +23,11 @@ use crate::origin::{Origin, Router};
 use crate::registry::{create_activity_registry, create_orchestration_registry};
 use crate::ssrf::{DomainAllowlist, HttpPolicy};
 use crate::types::{
-    get_max_duroxide_connections, get_max_management_connections, get_max_user_connections,
-    get_reconcile_interval, get_retention_days, postgres_connection_string,
-    postgres_connection_string_with_application_name, resolve_duroxide_schema_pool,
-    worker_provider_config, WORKER_MANAGEMENT_APPLICATION_NAME, WORKER_POLL_APPLICATION_NAME,
+    get_heartbeat_interval, get_max_duroxide_connections, get_max_management_connections,
+    get_max_user_connections, get_reconcile_interval, get_retention_days,
+    postgres_connection_string, postgres_connection_string_with_application_name,
+    resolve_duroxide_schema_pool, worker_provider_config, WORKER_MANAGEMENT_APPLICATION_NAME,
+    WORKER_POLL_APPLICATION_NAME,
 };
 
 // Retention policy for terminal ('completed'/'failed'/'cancelled') instances.
@@ -140,13 +141,12 @@ pub extern "C-unwind" fn duroxide_worker_main(_arg: pg_sys::Datum) {
 
 /// Run the duroxide runtime with proper shutdown handling
 async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
-    const WAIT_FOR_EXTENSION_POLL_INTERVAL: Duration = Duration::from_secs(5);
-    const EXTENSION_DROP_POLL_INTERVAL: Duration = Duration::from_secs(5);
     const INIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
     const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     // Paced so that a persistently mismatching epoch cannot spin on full runtime
     // initialization (migrations, provider construction, dispatcher startup).
     const STALE_RUNTIME_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+    let heartbeat_interval = get_heartbeat_interval();
 
     let pg_conn_str = postgres_connection_string();
     let management_conn_str =
@@ -261,7 +261,7 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             break;
         }
 
-        if !wait_for_extension_creation(&poll_pool, WAIT_FOR_EXTENSION_POLL_INTERVAL).await {
+        if !wait_for_extension_creation(&poll_pool, heartbeat_interval).await {
             break;
         }
 
@@ -368,7 +368,7 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             &mgmt_pool,
             duroxide_runtime,
             duroxide_store,
-            EXTENSION_DROP_POLL_INTERVAL,
+            heartbeat_interval,
             SHUTDOWN_CHECK_INTERVAL,
             epoch_id.as_deref(),
         )

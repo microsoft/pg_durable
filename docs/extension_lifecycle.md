@@ -186,15 +186,15 @@ All backend sessions (`df.*` functions) continue to use `MigrationPolicy::Verify
 
 See `src/worker.rs` for the full implementation. The main loop in `run_duroxide_runtime()` drives the state machine:
 
-1. `wait_for_extension_creation()` polls `pg_extension` via a reusable `sqlx::PgPool` (max 1 connection) every 5 seconds.
+1. `wait_for_extension_creation()` polls `pg_extension` via a reusable `sqlx::PgPool` (max 1 connection) every `pg_durable.heartbeat_interval` seconds (default 5).
 2. `capture_extension_epoch()` records `pg_extension.oid` before anything reads the extension's objects. Every step below describes that one epoch (see "Epoch identity" below).
 3. `initialize_duroxide_runtime()` first checks that the `duroxide` schema is owned by the `pg_durable` extension (via `pg_depend`). If not, it logs a warning and retries after the poll interval. It then releases extension ownership of any duroxide objects (no-op on fresh installs; needed for upgrades from ≤0.1.1). Then it creates a `PostgresProvider` using `worker_provider_config()` (from `src/types.rs`) which sets `ApplyAll`. Unknown-migration rejection is always enforced unconditionally by the provider.
 4. After the runtime starts, the BGW writes a **readiness record** (`duroxide._worker_ready`) with the current `WORKER_SCHEMA_VERSION`, then writes an **epoch sentinel** (`df._worker_epoch`) with a fresh UUID. The readiness record signals backend sessions that the duroxide schema is fully initialized; the epoch sentinel detects drop+recreate scenarios (see below). The captured OID is revalidated before this step and again after it; a mismatch tears the runtime down instead of publishing it.
-5. `run_until_extension_dropped_or_shutdown()` uses `tokio::select!` to interleave shutdown checks (every 1 second, via direct volatile read) with epoch-sentinel checks (every 5 seconds via the shared polling pool).
+5. `run_until_extension_dropped_or_shutdown()` uses `tokio::select!` to interleave shutdown checks (every 1 second, via direct volatile read) with epoch-sentinel checks (every `pg_durable.heartbeat_interval` seconds via the shared polling pool).
 
 #### Epoch sentinel: detecting drop+recreate
 
-Pure `pg_extension` polling can miss a DROP → CREATE cycle if both happen between two poll ticks (every 5 seconds). In that window the extension is always "present", so the BGW would continue running with a stale `PostgresProvider` whose cached plans reference dropped schema objects.
+Pure `pg_extension` polling can miss a DROP → CREATE cycle if both happen between two poll ticks. In that window the extension is always "present", so the BGW would continue running with a stale `PostgresProvider` whose cached plans reference dropped schema objects.
 
 The **epoch sentinel** solves this:
 
@@ -265,7 +265,7 @@ Apply the same pattern: use `new_backend_provider()` from `src/types.rs`. See `s
 
 #### Current Approach (MVP): sqlx polling
 
-This design uses `sqlx` polling (checking `pg_extension` table every 5 seconds):
+This design uses `sqlx` polling (checking `pg_extension` table every `pg_durable.heartbeat_interval` seconds, 5 by default):
 
 **Advantages:**
 - Simple to implement with pgrx

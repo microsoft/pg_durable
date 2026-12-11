@@ -123,7 +123,7 @@ The integer version is decoupled from the pg_durable release version string:
 - When a release does change the duroxide schema (new migration files or any other BGW-applied DDL), `WORKER_SCHEMA_VERSION` is incremented, and the BGW overwrites the row after completing `ApplyAll`.
 - Old binaries writing a lower version number will cause `is_worker_ready()` in the new binary to return `false` until the new BGW has run.
 
-Under normal circumstances the table is populated within a few seconds of `CREATE EXTENSION` (bounded by the BGW's extension-detection poll interval, ~5s).
+Under normal circumstances the table is populated within a few seconds of `CREATE EXTENSION` (bounded by the BGW's extension-detection poll interval, `pg_durable.heartbeat_interval`, 5 seconds by default).
 
 **Backend sessions** are unchanged: `backend_provider_config()` retains `MigrationPolicy::VerifyOnly`. Backend sessions never run DDL.
 
