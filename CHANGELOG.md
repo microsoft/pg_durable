@@ -34,6 +34,12 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **Idle polling (#445):** The background worker long-polls again, as it did
+  through v0.2.1. Since v0.2.2, each of its four queue dispatchers queried the
+  database every 100 ms, so an idle server committed about 40 transactions per
+  second. Idle dispatchers now wait for LISTEN/NOTIFY. On an otherwise idle
+  PostgreSQL 17 server with no workflows, commits fell from about 40 to about
+  0.7 per second.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

@@ -443,6 +443,13 @@ history (B2). Scenario A compares view definitions and options as well as column
   A new preloaded library loads only after a server restart, so no older-binary
   process remains while these migrations run, as `duroxide-pg` requires for
   `0027` and `0028`.
+- **Long-polling:** The worker's provider enables long-polling, which activates
+  the provider's notification triggers for the control schema. Enqueues,
+  acknowledgments, successful claims, lease renewals and session-lease writes
+  then send notifications, which PostgreSQL serializes through a server-wide
+  lock at commit. pg_durable makes these writes only on its own connections, so
+  caller transactions, including those prepared with `PREPARE TRANSACTION`, are
+  unaffected. Backends keep long-polling disabled.
 - **B2/replay:** No orchestration or durable payload changes. Duroxide 0.2
   replays executions started by 0.1.30 by default. According to the release
   notes, each replay-relevant fix in 0.1.32 is either gated on the runtime
@@ -450,6 +457,12 @@ history (B2). Scenario A compares view definitions and options as well as column
   The N-1 lifecycle in `./scripts/test-upgrade.sh` validates instances started
   by the v0.2.9 binary, which uses duroxide 0.1.30 and `duroxide-pg` 0.1.34,
   through both upgrade stages.
+- **Measured idle load:** On PostgreSQL 17.11 with no workflows, the server's
+  commits over 10 idle minutes fell from 23,968 to 398. That measurement used
+  a five-second heartbeat and included periodic gauge refreshes. The heartbeat
+  interval is now configurable (#448), and periodic gauge refreshes are
+  disabled (#449). Idle dispatchers still fetch about once every 20 seconds,
+  and the provider runs a read-only notification recovery scan once a minute.
 
 ### v0.2.8 → v0.2.9
 
