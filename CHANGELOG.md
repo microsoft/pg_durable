@@ -19,6 +19,15 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 > continue-as-new executions, so large queues or many retained loop generations
 > lengthen that first start. Older binaries reject the migrated provider schema.
 
+### Fixed
+
+- **Idle polling (#445):** The background worker long-polls again, as it did
+  through v0.2.1. Since v0.2.2, each of its four queue dispatchers queried the
+  database every 100 ms, so an idle server committed about 40 transactions per
+  second. Idle dispatchers now wait for LISTEN/NOTIFY. On an otherwise idle
+  PostgreSQL 17 server with no workflows, commits fell from about 40 to about
+  0.7 per second.
+
 ### Security
 
 - **Start admission quotas (#139):** `df.max_concurrent_per_user` (default

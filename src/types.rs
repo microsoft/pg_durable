@@ -596,6 +596,8 @@ pub async fn resolve_duroxide_schema_pool(pool: &sqlx::PgPool) -> String {
 ///
 /// - `VerifyOnly`: never create schema/tables, reject unknown migrations.
 ///   Backend sessions must not run DDL — the BGW owns schema lifecycle.
+/// - Long-polling disabled: backends never wait for work, and a listener would
+///   hold an extra connection per backend session.
 pub fn backend_provider_config(
     database_url: &str,
     schema_name: &str,
@@ -606,6 +608,7 @@ pub fn backend_provider_config(
     ));
     config.schema_name = Some(schema_name.to_string());
     config.migration_policy = duroxide_pg::MigrationPolicy::VerifyOnly;
+    config.long_poll.enabled = false;
     config
 }
 
@@ -629,6 +632,11 @@ pub async fn new_backend_provider(
 ///   inside the extension-owned provider schema. Safe because the BGW verifies
 ///   schema ownership via `pg_depend` before calling
 ///   `PostgresProvider::new_with_config`.
+/// - Long-polling: idle dispatchers wait for LISTEN/NOTIFY instead of querying
+///   the queues every `dispatcher_min_poll_interval`. With `ApplyAll`, this also
+///   activates the provider's notification triggers for the schema. The listener
+///   holds one pool connection, so the worker requires
+///   `max_duroxide_connections >= 2`.
 pub fn worker_provider_config(
     database_url: &str,
     schema_name: &str,
@@ -639,6 +647,7 @@ pub fn worker_provider_config(
     ));
     config.schema_name = Some(schema_name.to_string());
     config.migration_policy = duroxide_pg::MigrationPolicy::ApplyAll;
+    config.long_poll.enabled = true;
     config
 }
 
