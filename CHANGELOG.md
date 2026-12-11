@@ -10,6 +10,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 - **Dependencies:** `duroxide` 0.2.1 and `duroxide-pg` 0.2.0, from 0.1.30 and
   0.1.34.
+- **Runtime faults:** If duroxide stops its runtime after an internal fault, the
+  background worker now starts a new one after a one-second pause.
 
 > **Upgrade:** The first start with the new binary applies `duroxide-pg`
 > migrations `0022`–`0030` before the worker resumes processing. Until it

@@ -441,6 +441,9 @@ what the upgrade script handles, and any backward compatibility considerations.
   The N-1 lifecycle in `./scripts/test-upgrade.sh` validates instances started
   by the v0.2.9 binary, which uses duroxide 0.1.30 and `duroxide-pg` 0.1.34,
   through both upgrade stages.
+- **Runtime faults:** Duroxide 0.2.1 permanently stops a runtime after an
+  internal fault. The worker now watches the runtime's stop state and starts a
+  new runtime after a one-second pause.
 - **Measured idle load:** On PostgreSQL 17.11 with no workflows, the server's
   commits over 10 idle minutes fell from 23,968 to 398. Most of the remainder
   comes from the 5-second heartbeat (#444), duroxide's session and gauge timers
