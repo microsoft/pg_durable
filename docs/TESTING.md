@@ -272,17 +272,20 @@ express, because they need to control the postmaster itself. Both run in CI and 
 require an exclusive local cluster — stop any server you started with `--keep` first.
 
 ```bash
-# Graceful shutdown: SIGTERM latency and stale postmaster.pid (issue #308)
+# Graceful shutdown: SIGTERM latency, stale postmaster.pid (issue #308), and a
+# stop during worker initialization
 ./scripts/test-shutdown.sh
 
 # Extension epoch race: DROP/CREATE EXTENSION during worker init (issue #333)
 ./scripts/test-epoch-race.sh
 ```
 
-`test-epoch-race.sh` builds with the `test-hooks` cargo feature, which compiles in
-`PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS` — the pause that makes the race
-reproducible. That feature must never be enabled in a shipped build; the script
-enables it for its own install only.
+Both scripts build with the `test-hooks` cargo feature, which compiles in pauses at
+fixed points of worker startup: `PG_DURABLE_TEST_PAUSE_BEFORE_PROVIDER_MS` and
+`PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS`. `test-shutdown.sh` uses both to stop the
+server while the worker starts up, and `test-epoch-race.sh` uses the second to make
+the epoch race reproducible. That feature must never be enabled in a shipped build;
+each script enables it for its own install only.
 
 Both scripts accept `--pg-version` and `--verbose`.
 
