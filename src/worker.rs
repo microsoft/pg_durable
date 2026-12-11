@@ -363,7 +363,7 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             continue;
         }
 
-        run_until_extension_dropped_or_shutdown(
+        let runtime_stopped = run_until_extension_dropped_or_shutdown(
             &poll_pool,
             &mgmt_pool,
             duroxide_runtime,
@@ -373,6 +373,10 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             epoch_id.as_deref(),
         )
         .await;
+        // Paced so a runtime that keeps stopping cannot spin on initialization.
+        if runtime_stopped && !sleep_or_shutdown(STALE_RUNTIME_RETRY_INTERVAL).await {
+            break;
+        }
     }
 
     // Mark the shared pools closed and briefly poll their close futures so
@@ -1132,6 +1136,8 @@ pub(crate) async fn delete_expired_instances_transaction(
     delete_expired_instances_tx(tx, &ids).await
 }
 
+/// Process durable functions until shutdown, extension removal, or the runtime
+/// stopping on its own. Returns `true` only in the last case.
 async fn run_until_extension_dropped_or_shutdown(
     poll_pool: &sqlx::PgPool,
     maintenance_pool: &sqlx::PgPool,
@@ -1140,7 +1146,7 @@ async fn run_until_extension_dropped_or_shutdown(
     drop_poll_interval: Duration,
     shutdown_check_interval: Duration,
     epoch_id: Option<&str>,
-) {
+) -> bool {
     log!("pg_durable: processing durable functions...");
 
     let client = Client::new(duroxide_store.clone());
@@ -1168,6 +1174,12 @@ async fn run_until_extension_dropped_or_shutdown(
     let reconcile_check = tokio::time::sleep(effective_reconcile_interval);
     tokio::pin!(reconcile_check);
 
+    // The worker only asks the runtime to stop in teardown_runtime, after this
+    // loop. Any earlier stop is the runtime's own, e.g. after an internal fault,
+    // and a stopped runtime never resumes dispatching, so replace it.
+    let mut stop_observer = duroxide_runtime.stop_observer();
+    let mut runtime_stopped = false;
+
     'processing: loop {
         tokio::select! {
             _ = tokio::time::sleep(shutdown_check_interval) => {
@@ -1176,6 +1188,11 @@ async fn run_until_extension_dropped_or_shutdown(
                     log!("pg_durable: shutdown signal received");
                     break;
                 }
+            }
+            status = stop_observer.changed(runtime::RuntimeStopStatus::NotRequested) => {
+                log!("pg_durable: duroxide runtime stopped unexpectedly ({:?}); restarting it", status);
+                runtime_stopped = true;
+                break;
             }
             _ = drop_check.tick() => {
                 let still_valid = match epoch_id {
@@ -1282,6 +1299,11 @@ async fn run_until_extension_dropped_or_shutdown(
                             break;
                         },
                         _ = wait_for_shutdown() => break 'processing,
+                        status = stop_observer.changed(runtime::RuntimeStopStatus::NotRequested) => {
+                            log!("pg_durable: duroxide runtime stopped unexpectedly during maintenance ({:?}); restarting it", status);
+                            runtime_stopped = true;
+                            break 'processing;
+                        }
                         _ = drop_check.tick() => {
                             let still_valid = match epoch_id {
                                 Some(eid) => check_epoch_sentinel(poll_pool, eid).await,
@@ -1299,6 +1321,7 @@ async fn run_until_extension_dropped_or_shutdown(
     }
 
     teardown_runtime(duroxide_runtime, duroxide_store).await;
+    runtime_stopped
 }
 
 const ORIGIN_BATCH: i64 = 1;
@@ -1858,10 +1881,11 @@ async fn probe_origin_installation(
 /// call site. When shutdown was requested, PostgreSQL is terminating this
 /// process's backends, so the pool is closed before the runtime is aborted.
 /// Otherwise the process stays alive and the runtime is being replaced — after an
-/// extension drop/recreate, or after initialization ran against an epoch that has
-/// since been replaced — so connections are drained before the pool is closed. In
-/// the stale-epoch case the provider's objects may already be gone; the drain and
-/// close timeouts bound how long that costs.
+/// extension drop/recreate, after the runtime stopped itself, or after
+/// initialization ran against an epoch that has since been replaced — so
+/// connections are drained before the pool is closed. In the stale-epoch case the
+/// provider's objects may already be gone; the drain and close timeouts bound how
+/// long that costs.
 async fn teardown_runtime(
     duroxide_runtime: Arc<runtime::Runtime>,
     duroxide_store: Arc<PostgresProvider>,
@@ -1880,17 +1904,17 @@ async fn teardown_runtime(
         const POOL_CLOSE_GRACE: Duration = Duration::from_millis(100);
         let _ = tokio::time::timeout(POOL_CLOSE_GRACE, duroxide_store.pool().close()).await;
 
-        // Some(0) is load-bearing on two duroxide internals: a non-zero timeout
-        // is an unconditional sleep rather than a deadline, and the zero branch
-        // returns without setting duroxide's cooperative shutdown_flag. Leaving
-        // that flag unset is only safe because proc_exit() follows immediately.
-        // Re-verify both when upgrading duroxide.
+        // Some(0) aborts every runtime task without a grace period, then waits for
+        // the aborted tasks to finish cancelling. Nothing in that wait needs the
+        // server, and the pool is already closed. Re-verify with
+        // scripts/test-shutdown.sh when upgrading duroxide.
         duroxide_runtime.shutdown(Some(0)).await;
     } else {
-        // Live process: the runtime is being restarted after an extension drop
-        // or recreation, so connections must actually be reclaimed. Drain first,
-        // then close, and keep the timeout as a backstop against the same
-        // upstream deadlock should the server become unreachable mid-restart.
+        // Live process: the runtime is being replaced, so connections must
+        // actually be reclaimed. Give in-flight work up to 2 s to finish before
+        // the remaining tasks are aborted, then close the pool. Keep the close
+        // timeout as a backstop in case the server becomes unreachable
+        // mid-restart.
         duroxide_runtime.shutdown(Some(2_000)).await;
 
         const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);

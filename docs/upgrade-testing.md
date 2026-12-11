@@ -417,6 +417,39 @@ what the upgrade script handles, and any backward compatibility considerations.
   These pre-ledger measurements do not include the subsequent protected-ledger
   union; ledger lookups use the origin/owner-leading index.
 
+#### Duroxide 0.2 upgrade (#445)
+
+- **Dependencies:** `duroxide` 0.2.1 and `duroxide-pg` 0.2.0, from 0.1.30 and
+  0.1.34. `duroxide-pg` supports long-polling only with the 0.2 runtime.
+- **DDL/B1:** No extension DDL. On every supported extension schema, the worker
+  applies provider migrations `0022`–`0030` before publishing readiness, and
+  worker schema version `4` keeps backends from using the provider until then.
+  A new preloaded library loads only after a server restart, so no older-binary
+  process remains while these migrations run, as `duroxide-pg` requires for
+  `0027` and `0028`.
+- **Long-polling:** The worker's provider enables long-polling, which activates
+  the provider's notification triggers for the control schema. Enqueues,
+  acknowledgments, successful claims, lease renewals and session-lease writes
+  then send notifications, which PostgreSQL serializes through a server-wide
+  lock at commit. pg_durable makes these writes only on its own connections, so
+  caller transactions, including those prepared with `PREPARE TRANSACTION`, are
+  unaffected. Backends keep long-polling disabled.
+- **B2/replay:** No orchestration or durable payload changes. Duroxide 0.2
+  replays executions started by 0.1.30 by default. According to the release
+  notes, each replay-relevant fix in 0.1.32 is either gated on the runtime
+  version that started the execution or leaves recorded histories replayable.
+  The N-1 lifecycle in `./scripts/test-upgrade.sh` validates instances started
+  by the v0.2.9 binary, which uses duroxide 0.1.30 and `duroxide-pg` 0.1.34,
+  through both upgrade stages.
+- **Runtime faults:** Duroxide 0.2.1 permanently stops a runtime after an
+  internal fault. The worker now watches the runtime's stop state and starts a
+  new runtime after a one-second pause.
+- **Measured idle load:** On PostgreSQL 17.11 with no workflows, the server's
+  commits over 10 idle minutes fell from 23,968 to 398. Most of the remainder
+  comes from the 5-second heartbeat (#444), duroxide's session and gauge timers
+  (microsoft/duroxide#87, microsoft/duroxide#88), one fetch per dispatcher about
+  every 20 seconds, and one read-only notification recovery scan per minute.
+
 ### v0.2.8 → v0.2.9
 
 The post-tag changes in #379, #388, #389, #390, and #380 belong to the 0.2.9
