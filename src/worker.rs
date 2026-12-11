@@ -1880,17 +1880,17 @@ async fn teardown_runtime(
         const POOL_CLOSE_GRACE: Duration = Duration::from_millis(100);
         let _ = tokio::time::timeout(POOL_CLOSE_GRACE, duroxide_store.pool().close()).await;
 
-        // Some(0) is load-bearing on two duroxide internals: a non-zero timeout
-        // is an unconditional sleep rather than a deadline, and the zero branch
-        // returns without setting duroxide's cooperative shutdown_flag. Leaving
-        // that flag unset is only safe because proc_exit() follows immediately.
-        // Re-verify both when upgrading duroxide.
+        // Some(0) aborts every runtime task without a grace period, then waits for
+        // the aborted tasks to finish cancelling. Nothing in that wait needs the
+        // server, and the pool is already closed. Re-verify with
+        // scripts/test-shutdown.sh when upgrading duroxide.
         duroxide_runtime.shutdown(Some(0)).await;
     } else {
-        // Live process: the runtime is being restarted after an extension drop
-        // or recreation, so connections must actually be reclaimed. Drain first,
-        // then close, and keep the timeout as a backstop against the same
-        // upstream deadlock should the server become unreachable mid-restart.
+        // Live process: the runtime is being replaced, so connections must
+        // actually be reclaimed. Give in-flight work up to 2 s to finish before
+        // the remaining tasks are aborted, then close the pool. Keep the close
+        // timeout as a backstop in case the server becomes unreachable
+        // mid-restart.
         duroxide_runtime.shutdown(Some(2_000)).await;
 
         const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);

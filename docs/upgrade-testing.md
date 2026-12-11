@@ -417,6 +417,24 @@ what the upgrade script handles, and any backward compatibility considerations.
   These pre-ledger measurements do not include the subsequent protected-ledger
   union; ledger lookups use the origin/owner-leading index.
 
+#### Duroxide 0.2 upgrade (#445)
+
+- **Dependencies:** `duroxide` 0.2.1 and `duroxide-pg` 0.2.0, from 0.1.30 and
+  0.1.34. `duroxide-pg` supports long-polling only with the 0.2 runtime.
+- **DDL/B1:** No extension DDL. On every supported extension schema, the worker
+  applies provider migrations `0022`–`0030` before publishing readiness, and
+  worker schema version `4` keeps backends from using the provider until then.
+  A new preloaded library loads only after a server restart, so no older-binary
+  process remains while these migrations run, as `duroxide-pg` requires for
+  `0027` and `0028`.
+- **B2/replay:** No orchestration or durable payload changes. Duroxide 0.2
+  replays executions started by 0.1.30 by default. According to the release
+  notes, each replay-relevant fix in 0.1.32 is either gated on the runtime
+  version that started the execution or leaves recorded histories replayable.
+  The N-1 lifecycle in `./scripts/test-upgrade.sh` validates instances started
+  by the v0.2.9 binary, which uses duroxide 0.1.30 and `duroxide-pg` 0.1.34,
+  through both upgrade stages.
+
 ### v0.2.8 → v0.2.9
 
 The post-tag changes in #379, #388, #389, #390, and #380 belong to the 0.2.9
