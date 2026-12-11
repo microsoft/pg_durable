@@ -92,6 +92,19 @@ async fn wait_for_shutdown() {
     }
 }
 
+/// Runs a worker query unless PostgreSQL requests shutdown first, in which case
+/// it fails with `PoolClosed`. A shutting-down server refuses new connections,
+/// and sqlx retries them until the pool's acquire timeout, which would otherwise
+/// hold up the worker's exit.
+async fn unless_shutdown<T>(
+    query: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, sqlx::Error> {
+    tokio::select! {
+        result = query => result,
+        _ = wait_for_shutdown() => Err(sqlx::Error::PoolClosed),
+    }
+}
+
 /// Main duroxide background worker
 #[pg_guard]
 #[no_mangle]
@@ -231,30 +244,47 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             }
         };
 
-        let (duroxide_runtime, duroxide_store) =
-            match initialize_duroxide_runtime(&pg_conn_str, &mgmt_pool, epoch_oid, &http_policy)
-                .await
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    log!(
-                        "pg_durable: worker initialization failed (will retry in {}s): {}",
-                        readiness_retry_interval.as_secs(),
-                        error
-                    );
-                    if !sleep_or_shutdown(readiness_retry_interval).await {
-                        break;
-                    }
-                    readiness_retry_interval = next_initialization_retry(readiness_retry_interval);
-                    continue;
+        // Provider construction retries its connections for up to 30 s, so a fast
+        // shutdown that arrives during initialization must not wait for it.
+        // Dropping the initialization is safe: the process exits after shutdown,
+        // and PostgreSQL rolls back any transaction left unfinished.
+        let initialized = tokio::select! {
+            initialized = initialize_duroxide_runtime(
+                &pg_conn_str,
+                &mgmt_pool,
+                epoch_oid,
+                &http_policy,
+            ) => initialized,
+            _ = wait_for_shutdown() => {
+                log!("pg_durable: shutdown requested during initialization");
+                break;
+            }
+        };
+        let (duroxide_runtime, duroxide_store) = match initialized {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                log!(
+                    "pg_durable: worker initialization failed (will retry in {}s): {}",
+                    readiness_retry_interval.as_secs(),
+                    error
+                );
+                if !sleep_or_shutdown(readiness_retry_interval).await {
+                    break;
                 }
-            };
+                readiness_retry_interval = next_initialization_retry(readiness_retry_interval);
+                continue;
+            }
+        };
         readiness_retry_interval = INIT_RETRY_INTERVAL;
 
         // Test-only pause that widens the window between runtime initialization
         // and epoch revalidation so a regression test can drop/recreate the
         // extension deterministically. Compiled out unless `test-hooks` is on.
-        test_pause_before_ready().await;
+        test_pause(
+            "PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS",
+            "before epoch revalidation",
+        )
+        .await;
 
         // Revalidate the epoch AFTER initialization. If the extension was
         // dropped/recreated during init, tear down this now-stale runtime and
@@ -351,10 +381,11 @@ async fn wait_for_extension_creation(poll_pool: &sqlx::PgPool, poll_interval: Du
 }
 
 async fn check_extension_exists(pool: &sqlx::PgPool) -> bool {
-    let result: Result<(bool,), sqlx::Error> =
+    let result: Result<(bool,), sqlx::Error> = unless_shutdown(
         sqlx::query_as("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) 'pg_durable')")
-            .fetch_one(pool)
-            .await;
+            .fetch_one(pool),
+    )
+    .await;
 
     result.map(|(exists,)| exists).unwrap_or(false)
 }
@@ -366,10 +397,11 @@ async fn check_extension_exists(pool: &sqlx::PgPool) -> bool {
 /// `Ok(None)` means the extension is absent; `Err` means the epoch is unknown.
 /// Callers must keep those cases distinct — see `extension_epoch_replaced`.
 async fn capture_extension_epoch(pool: &sqlx::PgPool) -> Result<Option<i64>, sqlx::Error> {
-    let row: Option<(i64,)> =
+    let row: Option<(i64,)> = unless_shutdown(
         sqlx::query_as("SELECT oid::pg_catalog.int8 FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) 'pg_durable'")
-            .fetch_optional(pool)
-            .await?;
+            .fetch_optional(pool),
+    )
+    .await?;
 
     Ok(row.map(|(oid,)| oid))
 }
@@ -441,31 +473,34 @@ async fn connect_worker_pool(
     None
 }
 
-/// Test-only hook: when the `PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS` environment
-/// variable is set to a positive integer, sleep that many milliseconds between
-/// runtime initialization and epoch revalidation. This creates a deterministic
-/// window for `scripts/test-epoch-race.sh` to DROP/CREATE the extension
-/// mid-initialization and exercise the stale-runtime detection path.
+/// Test-only hook: when the environment variable `variable` is set to a positive
+/// integer, sleep that many milliseconds, or until shutdown is requested, at a
+/// fixed point of worker startup:
+///
+/// - `PG_DURABLE_TEST_PAUSE_BEFORE_PROVIDER_MS`, just before provider
+///   construction, lets `scripts/test-shutdown.sh` request a shutdown while the
+///   worker is initializing.
+/// - `PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS`, between runtime initialization and
+///   epoch revalidation, lets `scripts/test-epoch-race.sh` DROP/CREATE the
+///   extension mid-initialization and exercise the stale-runtime detection path,
+///   and lets `scripts/test-shutdown.sh` request a shutdown before readiness.
 ///
 /// Gated behind the `test-hooks` feature so a shipped build cannot be stalled by
 /// its process environment.
 #[cfg(feature = "test-hooks")]
-async fn test_pause_before_ready() {
-    if let Ok(val) = std::env::var("PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS") {
+async fn test_pause(variable: &str, point: &str) {
+    if let Ok(val) = std::env::var(variable) {
         if let Ok(ms) = val.parse::<u64>() {
             if ms > 0 {
-                log!(
-                    "pg_durable: TEST hook — pausing {}ms before epoch revalidation",
-                    ms
-                );
-                tokio::time::sleep(Duration::from_millis(ms)).await;
+                log!("pg_durable: TEST hook — pausing {}ms {}", ms, point);
+                sleep_or_shutdown(Duration::from_millis(ms)).await;
             }
         }
     }
 }
 
 #[cfg(not(feature = "test-hooks"))]
-async fn test_pause_before_ready() {}
+async fn test_pause(_variable: &str, _point: &str) {}
 
 /// Returns true if the `duroxide` schema exists AND is owned by the `pg_durable`
 /// extension (dependency type 'e' in pg_depend).
@@ -856,6 +891,12 @@ async fn initialize_duroxide_runtime(
         release_extension_owned_duroxide_objects(mgmt_pool, &schema).await.map_err(|e|
             format!("cannot release legacy provider extension members; initialize with the extension installer before changing worker roles: {e}"))?;
     }
+    test_pause(
+        "PG_DURABLE_TEST_PAUSE_BEFORE_PROVIDER_MS",
+        "before provider construction",
+    )
+    .await;
+
     let store = Arc::new(
         PostgresProvider::new_with_config(worker_provider_config(pg_conn_str, &schema))
             .await
@@ -903,13 +944,13 @@ async fn initialize_duroxide_runtime(
 /// Returns the generated epoch_id on success.
 async fn write_epoch_sentinel(pool: &sqlx::PgPool) -> Result<String, sqlx::Error> {
     let epoch_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("DELETE FROM df._worker_epoch")
-        .execute(pool)
-        .await?;
-    sqlx::query("INSERT INTO df._worker_epoch (epoch_id, started_at, last_seen_at) VALUES ($1::pg_catalog.uuid, pg_catalog.now(), pg_catalog.now())")
-        .bind(&epoch_id)
-        .execute(pool)
-        .await?;
+    unless_shutdown(sqlx::query("DELETE FROM df._worker_epoch").execute(pool)).await?;
+    unless_shutdown(
+        sqlx::query("INSERT INTO df._worker_epoch (epoch_id, started_at, last_seen_at) VALUES ($1::pg_catalog.uuid, pg_catalog.now(), pg_catalog.now())")
+            .bind(&epoch_id)
+            .execute(pool),
+    )
+    .await?;
     Ok(epoch_id)
 }
 
@@ -1051,6 +1092,16 @@ async fn register_origin_in_schema(
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+async fn check_worker_health(pool: &sqlx::PgPool, epoch_id: Option<&str>) -> bool {
+    match epoch_id {
+        Some(id) => tokio::select! {
+            valid = check_epoch_sentinel(pool, id) => valid,
+            _ = wait_for_shutdown() => false,
+        },
+        None => check_extension_exists(pool).await,
+    }
 }
 
 /// Check whether our epoch sentinel still exists.
@@ -1296,12 +1347,12 @@ async fn run_until_extension_dropped_or_shutdown(
                 }
             }
             _ = drop_check.tick() => {
-                let still_valid = match epoch_id {
-                    Some(eid) => check_epoch_sentinel(poll_pool, eid).await,
-                    None => check_extension_exists(poll_pool).await,
-                };
-                if !still_valid {
-                    log!("pg_durable: worker health check failed; stopping runtime");
+                if !check_worker_health(poll_pool, epoch_id).await {
+                    if is_shutdown_requested() {
+                        log!("pg_durable: shutdown signal received");
+                    } else {
+                        log!("pg_durable: worker health check failed; stopping runtime");
+                    }
                     break;
                 }
             }
@@ -1407,12 +1458,10 @@ async fn run_until_extension_dropped_or_shutdown(
                         },
                         _ = wait_for_shutdown() => break 'processing,
                         _ = drop_check.tick() => {
-                            let still_valid = match epoch_id {
-                                Some(eid) => check_epoch_sentinel(poll_pool, eid).await,
-                                None => check_extension_exists(poll_pool).await,
-                            };
-                            if !still_valid {
-                                log!("pg_durable: worker health check failed during maintenance");
+                            if !check_worker_health(poll_pool, epoch_id).await {
+                                if !is_shutdown_requested() {
+                                    log!("pg_durable: worker health check failed during maintenance");
+                                }
                                 break 'processing;
                             }
                         }

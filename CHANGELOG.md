@@ -25,6 +25,11 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
   history tables, so its cost grew with retained history.
+- **Shutdown during worker startup:** A fast shutdown that arrived while the
+  background worker was starting up could wait up to 30 seconds for the
+  provider's connection attempts, or 5 seconds for each of the worker's own
+  queries, before the server finished stopping. The worker now abandons that
+  work as soon as shutdown is requested.
 
 ### Security
 
