@@ -74,6 +74,7 @@ DEFAULT_BUILD_PHASES=(
     "connlimit-startup"
     "reconcile"
     "maintenance-backlog"
+    "heartbeat-interval"
     "http-custom-domains"
     "http-empty-domains"
 )
@@ -90,6 +91,7 @@ ALL_PHASES=(
     "connlimit-startup"
     "reconcile"
     "maintenance-backlog"
+    "heartbeat-interval"
     "http-custom-domains"
     "http-empty-domains"
     "http-disabled"
@@ -177,6 +179,9 @@ phase_label() {
         reconcile)
             echo "reconcile orphans"
             ;;
+        heartbeat-interval)
+            echo "worker heartbeat interval"
+            ;;
         http-custom-domains)
             echo "HTTP custom domain allowlist"
             ;;
@@ -226,6 +231,9 @@ phase_for_test() {
             ;;
         88_multi_database_maintenance_backlog)
             echo "maintenance-backlog"
+            ;;
+        99_heartbeat_interval)
+            echo "heartbeat-interval"
             ;;
         69_http_allowed_domains)
             echo "http-custom-domains"
@@ -382,7 +390,7 @@ set_conf_line() {
 }
 
 clear_connlimit_gucs() {
-    sed -i.bak '/^[#[:space:]]*pg_durable\.max_/d; /^[#[:space:]]*pg_durable\.execution_/d; /^[#[:space:]]*pg_durable\.new_transaction_/d; /^[#[:space:]]*pg_durable\.reconcile_/d; /^[#[:space:]]*pg_durable\.retention_/d' "$CONF_FILE"
+    sed -i.bak '/^[#[:space:]]*pg_durable\.max_/d; /^[#[:space:]]*pg_durable\.execution_/d; /^[#[:space:]]*pg_durable\.new_transaction_/d; /^[#[:space:]]*pg_durable\.reconcile_/d; /^[#[:space:]]*pg_durable\.retention_/d; /^[#[:space:]]*pg_durable\.heartbeat_/d' "$CONF_FILE"
 }
 
 ensure_data_dir() {
@@ -658,6 +666,13 @@ configure_phase() {
                 set_conf_line "pg_durable.retention_days" "0"
             fi
             ;;
+        heartbeat-interval)
+            set_conf_line "shared_preload_libraries" "'pg_durable'"
+            set_conf_line "pg_durable.worker_role" "'postgres'"
+            set_conf_line "pg_durable.database" "'postgres'"
+            set_conf_line "pg_durable.enable_superuser_instances" "on"
+            set_conf_line "pg_durable.heartbeat_interval" "1"
+            ;;
         http-custom-domains|http-disabled)
             set_conf_line "shared_preload_libraries" "'pg_durable'"
             set_conf_line "pg_durable.worker_role" "'postgres'"
@@ -759,7 +774,7 @@ prepare_phase() {
             ;;
         connlimit-startup)
             ;;
-        reconcile|maintenance-backlog)
+        reconcile|maintenance-backlog|heartbeat-interval)
             wait_for_worker_ready
             ;;
         http-custom-domains|http-empty-domains|http-disabled|http-allow-all)

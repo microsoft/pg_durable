@@ -6,6 +6,15 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ## [Unreleased]
 
+### Added
+
+- **Heartbeat interval (#444):** `pg_durable.heartbeat_interval` sets how often,
+  in seconds, the background worker updates `df._worker_epoch.last_seen_at` and
+  checks for `CREATE EXTENSION` and `DROP EXTENSION`. The default of `5` keeps
+  the current behavior. A longer interval means fewer commits and less WAL on
+  an idle server, but a coarser liveness signal and slower readiness after
+  `CREATE EXTENSION`. Requires a restart.
+
 ### Security
 
 - **Start admission quotas (#139):** `df.max_concurrent_per_user` (default

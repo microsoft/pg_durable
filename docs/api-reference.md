@@ -1128,3 +1128,23 @@ pg_durable.log_workflow_sql = off
 Turning it off keeps the submitting role and any explicit target database in the worker trace but drops the statement text. It does not suppress workflow results or error messages, which can also contain sensitive data.
 
 PostgreSQL's own statement logging is independent: settings such as `log_statement` and `log_min_duration_statement` can still log executed SQL when this GUC is off. Keep credentials out of SQL even with this setting disabled. See [What reaches the server log](../USER_GUIDE.md#what-reaches-the-server-log) and [Variables and secrets](../USER_GUIDE.md#variables-and-secrets).
+
+---
+
+### pg_durable.heartbeat_interval
+
+Sets how often, in seconds, the background worker sends a heartbeat. Each heartbeat updates `df._worker_epoch.last_seen_at` in the control database and checks whether pg_durable was dropped or re-created. Before the extension exists, the worker checks for `CREATE EXTENSION` at the same interval.
+
+| Property | Value |
+|----------|-------|
+| Type | `integer` (seconds) |
+| Default | `5` |
+| Range | `1` to `3600` |
+| Context | `POSTMASTER` (set in `postgresql.conf`; requires restart) |
+
+```ini
+# postgresql.conf
+pg_durable.heartbeat_interval = 60
+```
+
+Each heartbeat commits a write, even when no workflows are running, so a longer interval means fewer commits and less WAL on an idle server. In exchange, the liveness signal is coarser, and the worker can take up to one interval to notice `CREATE EXTENSION` or `DROP EXTENSION`. Treat the worker as alive while `last_seen_at` is less than three intervals old. See [Worker Liveness](../USER_GUIDE.md#worker-liveness).

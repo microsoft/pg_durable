@@ -308,8 +308,9 @@ if [ -f "$DATA_DIR/postgresql.conf" ]; then
     # causes the BGW to refuse to start (breaking the B1 wait-for-readiness check),
     # and the reconcile phase's aggressive reconcile_interval/retention_days would
     # remove terminal instances mid-test and make df.result() flaky. HTTP phases
-    # can leave a custom domain list or a non-default HTTP security mode.
-    sed -i.bak '/^[#[:space:]]*pg_durable\.max_/d; /^[#[:space:]]*pg_durable\.execution_/d; /^[#[:space:]]*pg_durable\.reconcile_/d; /^[#[:space:]]*pg_durable\.retention_/d; /^[#[:space:]]*pg_durable\.http_allowed_domains[[:space:]]*=/d; /^[#[:space:]]*pg_durable\.http_security[[:space:]]*=/d' "$DATA_DIR/postgresql.conf"
+    # can leave a custom domain list or a non-default HTTP security mode, and the
+    # heartbeat-interval phase a one-second heartbeat.
+    sed -i.bak '/^[#[:space:]]*pg_durable\.max_/d; /^[#[:space:]]*pg_durable\.execution_/d; /^[#[:space:]]*pg_durable\.reconcile_/d; /^[#[:space:]]*pg_durable\.retention_/d; /^[#[:space:]]*pg_durable\.heartbeat_/d; /^[#[:space:]]*pg_durable\.http_allowed_domains[[:space:]]*=/d; /^[#[:space:]]*pg_durable\.http_security[[:space:]]*=/d' "$DATA_DIR/postgresql.conf"
     echo "pg_durable.http_security = 'restricted'" >> "$DATA_DIR/postgresql.conf"
 fi
 

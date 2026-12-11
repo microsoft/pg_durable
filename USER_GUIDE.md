@@ -2522,11 +2522,26 @@ SELECT started_at, last_seen_at,
   FROM df._worker_epoch;
 ```
 
-- `time_since_last_heartbeat < 15 seconds` → worker is alive (recent heartbeat)
+- `time_since_last_heartbeat` under three heartbeat intervals (15 seconds by default) → worker is alive
 - No rows in `df._worker_epoch` → worker hasn't initialized yet
 
-The background worker updates `last_seen_at` every ~5 seconds in control. An empty
-satellite `df._worker_epoch` is normal; satellites do not have separate workers.
+The background worker updates `last_seen_at` in control every
+`pg_durable.heartbeat_interval` seconds (5 by default). An empty satellite
+`df._worker_epoch` is normal; satellites do not have separate workers.
+
+Each heartbeat commits a small write, even when no workflows are running. To
+reduce that load on an idle server, raise the interval and scale your liveness
+threshold with it:
+
+```ini
+# postgresql.conf — requires a restart
+pg_durable.heartbeat_interval = 60
+```
+
+The worker also notices `DROP EXTENSION` through its heartbeat and checks for
+`CREATE EXTENSION` at the same interval, so a longer interval can delay
+readiness after `CREATE EXTENSION` by up to one interval. Until the worker is
+ready, `df.start()` reports that it is not yet initialized.
 
 ### Automatic Reconciliation
 
@@ -3396,8 +3411,8 @@ wait for control readiness before starting new work or installing satellites.
 **Symptom**: There's a delay between `df.start()` returning and the function actually executing.
 
 **Explanation**: This is normal during:
-- **Initial extension creation**: Background worker needs 1-5 seconds to initialize
-- **After DROP/CREATE**: Background worker needs to reinitialize
+- **Initial extension creation**: The background worker checks for the extension every `pg_durable.heartbeat_interval` seconds (5 by default), then initializes
+- **After DROP/CREATE**: The background worker notices at its next heartbeat, then reinitializes
 
 **Solution**: If delays persist beyond startup:
 1. Check PostgreSQL logs for errors

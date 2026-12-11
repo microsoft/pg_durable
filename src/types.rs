@@ -109,6 +109,12 @@ pub fn get_reconcile_interval() -> Duration {
     Duration::from_secs(crate::RECONCILE_INTERVAL.get() as u64)
 }
 
+/// Interval between background worker heartbeats, which also detect
+/// CREATE EXTENSION and DROP EXTENSION.
+pub fn get_heartbeat_interval() -> Duration {
+    Duration::from_secs(crate::HEARTBEAT_INTERVAL.get() as u64)
+}
+
 /// Returns `true` when the SQL text of a workflow node may be written to the log.
 pub fn log_workflow_sql_enabled() -> bool {
     crate::LOG_WORKFLOW_SQL.get()

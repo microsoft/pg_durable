@@ -52,6 +52,8 @@ SKIP_TESTS=(
     "95_start_limits_rollback_cleanup"
     "96_start_limits_failed_metadata_cleanup"
     "88_multi_database_maintenance_backlog"
+    # Needs the "heartbeat-interval" phase (pg_durable.heartbeat_interval=1).
+    "99_heartbeat_interval"
     # Require the force-drop phase (one execution slot, reconciliation disabled).
     "78_multi_database_force_drop"
     "79_multi_database_remote_origin"
