@@ -882,8 +882,19 @@ async fn initialize_duroxide_runtime(
 
     let store_for_client = store.clone();
 
+    // pg_durable installs no metrics recorder, so nothing reads the runtime's
+    // gauges, and refreshing them would cost provider queries that count every
+    // instance, execution and history row each minute. tokio caps sleeps at
+    // about 30 years, so this interval disables the refresh in practice.
+    let options = runtime::RuntimeOptions {
+        observability: runtime::ObservabilityConfig {
+            gauge_poll_interval: Duration::MAX,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let duroxide_runtime =
-        runtime::Runtime::start_with_store(store, activities, orchestrations).await;
+        runtime::Runtime::start_with_options(store, activities, orchestrations, options).await;
 
     log!("pg_durable: duroxide runtime started");
     Ok((duroxide_runtime, store_for_client))
