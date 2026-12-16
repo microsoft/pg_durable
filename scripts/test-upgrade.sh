@@ -571,6 +571,13 @@ FROM information_schema.columns c
 WHERE c.table_schema = 'df'
 ORDER BY c.table_name, c.ordinal_position;
 
+-- A JSON view can change its entire payload without changing any columns.
+SELECT 'view', c.relname, pg_catalog.pg_get_viewdef(c.oid), c.reloptions::text
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'df' AND c.relkind = 'v'
+ORDER BY c.relname;
+
 -- Types (excluding implicit row types for tables)
 SELECT 'type' AS obj_type,
              t.typname AS type_name,
@@ -1252,6 +1259,7 @@ test_b2_data_survives_upgrade() {
 }
 
 test_b2_pre_upgrade_instance_after_upgrade() {
+    assert_sql_equals "SELECT stats #>> '{instances,retained}', stats #>> '{node_types,SQL,instances}' FROM df.usage_stats;" "2|2" &&
     assert_sql_equals "SELECT df.status('${B2_PRE_INSTANCE_ID}');" "completed" &&
     assert_sql_contains "SELECT df.result('${B2_PRE_INSTANCE_ID}');" "b2_value" &&
     assert_sql_equals "SELECT lower(status) FROM df.instance_info('${B2_PRE_INSTANCE_ID}');" "completed" &&
@@ -1303,8 +1311,9 @@ test_b2_grant_usage_after_upgrade() {
     # schema USAGE (plus the table privileges) without error.
     out=$(run_sql_capture "SELECT df.grant_usage('${probe_role}');") || { echo "$out"; return 1; }
 
-    # ... and a representative privilege was actually granted.
+    # ... and grants ordinary usage but not database-wide statistics.
     assert_sql_equals "SELECT has_function_privilege('${probe_role}', 'df.start(text, text, text, text)', 'EXECUTE');" "t" || return 1
+    assert_sql_equals "SELECT has_table_privilege('${probe_role}', 'df.usage_stats', 'SELECT');" "f" || return 1
 
     # Clean up the probe role.
     run_sql_capture "DROP OWNED BY ${probe_role}; DROP ROLE IF EXISTS ${probe_role};" >/dev/null 2>&1 || true

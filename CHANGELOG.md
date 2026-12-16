@@ -14,6 +14,10 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   the current behavior. A longer interval means fewer commits and less WAL on
   an idle server, but a coarser liveness signal and slower readiness after
   `CREATE EXTENSION`. Requires a restart.
+- [Database usage statistics](USER_GUIDE.md#database-usage-statistics):
+  `df.usage_stats` returns a local JSONB snapshot of retained workflows,
+  recent starts, statuses, and node types. Existing installations need
+  `ALTER EXTENSION pg_durable UPDATE` to add the view. Grant `SELECT` separately.
 
 ### Fixed
 

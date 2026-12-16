@@ -2487,6 +2487,37 @@ SELECT * FROM df.metrics();
 > also exposes all-engine totals. A direct `EXECUTE` grant is another explicit
 > opt-in. `df.list_instances()` remains local and RLS-scoped.
 
+### Database Usage Statistics
+
+Use `df.usage_stats` to see how many workflows this database retains, how many
+were created in the last 24 hours, and which features their graphs use. Unlike
+`df.metrics()`, this view covers **all roles in the current database only**.
+It reads local history on demand and neither stores nor sends snapshots.
+
+```sql
+-- As the administrator, grant access to an existing monitoring role.
+GRANT USAGE ON SCHEMA df TO monitor_role;
+GRANT SELECT ON df.usage_stats TO monitor_role;
+
+SELECT stats FROM df.usage_stats;
+
+-- How many retained workflows contain a loop?
+SELECT COALESCE((stats #>> '{node_types,LOOP,instances}')::bigint, 0) AS workflows_with_loops
+FROM df.usage_stats;
+```
+
+The reader needs no access to individual workflows. `df.grant_usage()` does not
+grant this view, even with `with_grant => true`. The [JSON document](docs/api-reference.md#dfusage_stats-view)
+contains counts and a format version, not names, identifiers, timestamps, or
+workflow content. Grant access only to roles trusted to see database-wide
+activity, including small counts.
+
+Counts describe **retained graphs, not executions**. A loop with two SQL steps
+counts as one instance containing two SQL nodes, however often it runs. Even an
+untaken branch contributes its nodes. Cleanup can lower counts, including the
+24-hour count, so don't sum successive snapshots. Each query scans retained
+instances and nodes.
+
 ### Quick Status Check
 
 `df.status()` and `df.result()` take an **`instance_id`** (returned by `df.start()`), **not** a label. Passing a label returns `NULL`.
