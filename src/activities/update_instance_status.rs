@@ -10,6 +10,13 @@ use std::sync::Arc;
 /// Activity name for registration and scheduling
 pub const NAME: &str = "pg_durable::activity::update-instance-status";
 
+#[derive(Debug, PartialEq, Eq)]
+enum StatusUpdate {
+    Updated,
+    AlreadyTerminal,
+    Missing,
+}
+
 /// Update the status of an instance in df.instances
 pub async fn execute(
     ctx: ActivityContext,
@@ -30,6 +37,35 @@ pub async fn execute(
         "Updating instance {instance_id} status to {status}"
     ));
 
+    let updated = update_status(&mut tx, instance_id, status)
+        .await
+        .inspect_err(|error| ctx.trace_info(error))?;
+    tx.commit()
+        .await
+        .map_err(|error| format!("Instance status commit failed: {error}"))?;
+    match updated {
+        StatusUpdate::Updated => {
+            ctx.trace_info(format!("Instance {instance_id} status updated to {status}"));
+            Ok(format!("Status updated to {status}"))
+        }
+        StatusUpdate::AlreadyTerminal => {
+            ctx.trace_info(format!("Instance {instance_id} is already terminal"));
+            Ok("Instance is already terminal".to_string())
+        }
+        StatusUpdate::Missing => {
+            ctx.trace_info(format!(
+                "Instance {instance_id} metadata is absent; no status update"
+            ));
+            Ok("Instance metadata is absent".to_string())
+        }
+    }
+}
+
+async fn update_status(
+    connection: &mut sqlx::PgConnection,
+    instance_id: &str,
+    status: &str,
+) -> Result<StatusUpdate, String> {
     // Never overwrite a terminal state ('completed', 'failed', 'cancelled') with any status.
     // This prevents a race where an in-flight activity (scheduled just before cancel was
     // processed) tries to flip the status back from 'cancelled' to 'running'/'completed'.
@@ -53,18 +89,135 @@ pub async fn execute(
         .bind(instance_id)
     };
 
-    match query.execute(&mut *tx).await {
-        Ok(_) => {
-            tx.commit()
+    let result = query
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| format!("Failed to update instance status: {error}"))?;
+    if result.rows_affected() != 0 {
+        return Ok(StatusUpdate::Updated);
+    }
+    let (rls_active, exists, existing): (bool, bool, Option<String>) = sqlx::query_as(
+        "SELECT pg_catalog.row_security_active('df.instances'::pg_catalog.regclass),
+                EXISTS (SELECT FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1),
+                (SELECT status FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1)",
+    )
+    .bind(instance_id)
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|error| format!("Instance status visibility check failed: {error}"))?;
+    if rls_active {
+        return Err(
+            "pg_durable worker cannot bypass row-level security on df.instances".to_string(),
+        );
+    }
+    // A rolled-back df.start() legitimately leaves no metadata. The
+    // engine must still finish that instance rather than retry forever.
+    if !exists {
+        return Ok(StatusUpdate::Missing);
+    }
+    match existing.as_deref() {
+        Some("completed" | "failed" | "cancelled") => Ok(StatusUpdate::AlreadyTerminal),
+        _ => Err(format!(
+            "Instance {instance_id} status update affected no row (current status: {existing:?})"
+        )),
+    }
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
+mod tests {
+    use super::*;
+    use pgrx::prelude::*;
+    use sqlx::Connection;
+
+    /// Distinguish terminal/rolled-back instances from metadata hidden by RLS.
+    #[pg_test]
+    fn instance_status_visibility_test() {
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let database = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut connection =
+                    crate::origin::metadata_test_connection(&admin, &database).await;
+                let mut tx = connection.begin().await.unwrap();
+                let id = crate::types::short_id();
+                sqlx::query(
+                    "INSERT INTO df.instances (id, root_node, submitted_by)
+                     VALUES ($1, $1, CURRENT_USER::pg_catalog.regrole)",
+                )
+                .bind(&id)
+                .execute(&mut *tx)
                 .await
-                .map_err(|error| format!("Instance status commit failed: {error}"))?;
-            ctx.trace_info(format!("Instance {instance_id} status updated to {status}"));
-            Ok(format!("Status updated to {status}"))
-        }
-        Err(e) => {
-            let err_msg = format!("Failed to update instance status: {e}");
-            ctx.trace_info(&err_msg);
-            Err(err_msg)
-        }
+                .unwrap();
+                assert_eq!(
+                    update_status(&mut tx, &id, "running").await.unwrap(),
+                    StatusUpdate::Updated
+                );
+                for terminal in ["completed", "failed", "cancelled"] {
+                    sqlx::query("UPDATE df.instances SET status=$1 WHERE id=$2")
+                        .bind(terminal)
+                        .bind(&id)
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        update_status(&mut tx, &id, "running").await.unwrap(),
+                        StatusUpdate::AlreadyTerminal
+                    );
+                    let stored: String =
+                        sqlx::query_scalar("SELECT status FROM df.instances WHERE id=$1")
+                            .bind(&id)
+                            .fetch_one(&mut *tx)
+                            .await
+                            .unwrap();
+                    assert_eq!(stored, terminal);
+                }
+                sqlx::query("UPDATE df.instances SET status=NULL WHERE id=$1")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                assert!(update_status(&mut tx, &id, "running")
+                    .await
+                    .unwrap_err()
+                    .contains("current status"));
+                sqlx::raw_sql(
+                    "CREATE ROLE pgd_status_visibility_test NOLOGIN;
+                     GRANT USAGE ON SCHEMA df TO pgd_status_visibility_test;
+                     GRANT SELECT, UPDATE ON df.instances TO pgd_status_visibility_test;
+                     SAVEPOINT visibility_check;
+                     SET LOCAL row_security = on;
+                     SET LOCAL ROLE pgd_status_visibility_test;",
+                )
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                assert!(update_status(&mut tx, &id, "running")
+                    .await
+                    .unwrap_err()
+                    .contains("row-level security"));
+                sqlx::query("ROLLBACK TO SAVEPOINT visibility_check")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                sqlx::query("DELETE FROM df.instances WHERE id=$1")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    update_status(&mut tx, &id, "completed").await.unwrap(),
+                    StatusUpdate::Missing
+                );
+                tx.rollback().await.unwrap();
+                connection.close().await.unwrap();
+            });
     }
 }

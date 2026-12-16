@@ -228,6 +228,36 @@ class ValidationTests(unittest.TestCase):
 
 
 class LifecycleTests(unittest.TestCase):
+    @patch.object(lifecycle, "run", return_value="")
+    def test_worker_role_controls_startup(self, run):
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = lifecycle.Cluster(Path(directory), Path(directory), 1)
+            cluster.worker_role = lifecycle.WORKER_ROLE
+            cluster.start()
+            arguments = run.call_args.args
+            self.assertIn(f"pg_durable.worker_role={lifecycle.WORKER_ROLE}",
+                          arguments[arguments.index("-o") + 1])
+
+    @patch.object(lifecycle, "install")
+    def test_non_superuser_conversion_precedes_binary_upgrade(self, install):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            cluster = Mock(prefix=output, schema="_duroxide")
+            cluster.sql.side_effect = lambda query, **kwargs: (
+                "t" if "FROM pg_stat_activity" in query else "999")
+            cluster.validate.return_value = []
+            events = Mock()
+            events.attach_mock(cluster, "cluster")
+            events.attach_mock(install, "install")
+            lifecycle.exercise(cluster, "0.2.9", "0.2.10", "old", "new", output,
+                               non_superuser_worker=True)
+            calls = events.mock_calls
+            self.assertLess(calls.index(unittest.mock.call.cluster.provision_worker()),
+                            calls.index(unittest.mock.call.install("new", output)))
+            self.assertEqual(cluster.provision_worker.call_count, 2)
+            cluster.wait_for_new_epoch.assert_called_once_with("999")
+            self.assertEqual(cluster.worker_role, lifecycle.WORKER_ROLE)
+
     def test_start_sequence_captures_variables_then_changes_live_values(self):
         for waiting in (True, False):
             with tempfile.TemporaryDirectory() as directory, self.subTest(waiting=waiting):

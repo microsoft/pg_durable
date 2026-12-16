@@ -20,6 +20,7 @@ import tomllib
 
 PROJECT = Path(__file__).resolve().parents[1]
 ROLE = "upgrade_lifecycle_user"
+WORKER_ROLE = "pgd_nonsuper_worker"
 
 # Behavior families, each exercised by an N-1 instance suspended inside that
 # structure and resumed under both the B1 (new binary / old schema) and B2
@@ -80,7 +81,7 @@ def build(source, output, pg_config, pg_major):
     before = lock.read_bytes()
     # Both versions emit libpg_durable.so; never share their final build artifacts.
     target = PROJECT / "target" if source == PROJECT else PROJECT / f"target/upgrade-previous-pg{pg_major}"
-    env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target), PGRX_PG_CONFIG_PATH=str(pg_config))
     features = ["--no-default-features", "--features", f"pg{pg_major}"]
     manifest = ["--manifest-path", str(source / "Cargo.toml")]
     print(f"Building {source}; log: {output / 'build.log'}", flush=True)
@@ -123,6 +124,7 @@ class Cluster:
         self.log = output / "postgres.log"
         self.timeout = timeout
         self.schema = None
+        self.worker_role = "postgres"
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             self.port = listener.getsockname()[1]
@@ -134,7 +136,7 @@ class Cluster:
     def start(self):
         options = (
             f"-p {self.port} -c listen_addresses=127.0.0.1 -c unix_socket_directories='' "
-            "-c shared_preload_libraries=pg_durable -c pg_durable.worker_role=postgres "
+            f"-c shared_preload_libraries=pg_durable -c pg_durable.worker_role={self.worker_role} "
             "-c pg_durable.database=postgres"
         )
         run(self.prefix / "bin/pg_ctl", "-D", self.data, "-l", self.log,
@@ -146,19 +148,37 @@ class Cluster:
             run(self.prefix / "bin/pg_ctl", "-D", self.data, "-m", "fast",
                 "-w", "-t", "60", "stop")
 
-    def sql(self, query, role=None):
-        if role:
-            query = 'SET ROLE "' + role.replace('"', '""') + '"; ' + query
+    def psql(self, *arguments, database="postgres"):
         return run(self.prefix / "bin/psql", "-X", "-qAt", "-h", "127.0.0.1",
-                   "-p", self.port, "-U", "postgres", "-d", "postgres",
-                   "-v", "ON_ERROR_STOP=1", "-c", query,
+                   "-p", self.port, "-U", "postgres", "-d", database,
+                   "-v", "ON_ERROR_STOP=1", *arguments,
                    env=dict(os.environ, PGCONNECT_TIMEOUT=str(max(1, math.ceil(self.timeout))),
                             PGOPTIONS=f"-c statement_timeout={max(1, math.ceil(self.timeout * 1000))}"))
+
+    def sql(self, query, role=None, database="postgres"):
+        if role:
+            query = 'SET ROLE "' + role.replace('"', '""') + '"; ' + query
+        return self.psql("-c", query, database=database)
+
+    def provision_worker(self, database="postgres"):
+        self.sql("SET LOCAL search_path = pg_catalog, pg_temp; "
+                 f"SELECT pg_catalog.set_config('pg_durable_test.worker_role', {literal(WORKER_ROLE)}, true); "
+                 + (PROJECT / "tests/e2e/worker_role.sql").read_text(),
+                 database=database)
 
     def versions(self, binary, schema):
         require_equal(self.sql("SELECT split_part(df.version(), ' ', 1);"), binary)
         require_equal(self.sql(
             "SELECT extversion FROM pg_extension WHERE extname='pg_durable';"), schema)
+
+    def wait_for_new_epoch(self, previous):
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            if self.sql("SELECT EXISTS (SELECT FROM df._worker_epoch "
+                       f"WHERE epoch_id::text <> {literal(previous)})") == "t":
+               return
+            time.sleep(0.1)
+        raise RuntimeError(f"No new worker epoch after conversion; see {self.log}")
 
     def ready(self):
         self.schema = (
@@ -327,7 +347,8 @@ def case_problems(case, completed):
     return problems
 
 
-def exercise(cluster, previous, current, old_package, new_package, output):
+def exercise(cluster, previous, current, old_package, new_package, output,
+             non_superuser_worker=False):
     completed = {}
     names = [f"{family}-b1" for family in FAMILIES] + [f"{family}-b2" for family in FAMILIES]
 
@@ -358,10 +379,21 @@ def exercise(cluster, previous, current, old_package, new_package, output):
         check("baseline", previous, previous)
 
         # B1: also create new-binary history to resume across the schema upgrade.
+        if non_superuser_worker:
+            old_epoch = cluster.sql("SELECT epoch_id::text FROM df._worker_epoch")
+            cluster.provision_worker()
+            cluster.worker_role = WORKER_ROLE
         cluster.stop()
         install(new_package, cluster.prefix)
         cluster.start()
         cluster.ready()
+        if non_superuser_worker:
+            # The old readiness row survives a binary-only upgrade.
+            cluster.wait_for_new_epoch(old_epoch)
+            require_equal(cluster.sql(
+                "SELECT count(*) > 0 AND bool_and(usename="
+                f"{literal(WORKER_ROLE)}) FROM pg_stat_activity "
+                "WHERE application_name='pg_durable:worker:management'"), "t")
         check("b1-before-resume", current, previous)
         for family in FAMILIES:
             cluster.release(f"{family}-b1")
@@ -373,6 +405,8 @@ def exercise(cluster, previous, current, old_package, new_package, output):
 
         # B2: new binary, new schema. Resume every -b2 case and start a fresh one.
         cluster.sql(f"ALTER EXTENSION pg_durable UPDATE TO {literal(current)};")
+        if non_superuser_worker:
+            cluster.provision_worker()
         check("b2-before-resume", current, current)
         for family in FAMILIES:
             cluster.release(f"{family}-b2")
@@ -389,6 +423,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-config", type=Path, required=True)
     parser.add_argument("--previous-version", required=True)
+    parser.add_argument("--non-superuser-worker", action="store_true",
+                        help="Convert to a dedicated BYPASSRLS worker before the binary upgrade")
     parser.add_argument("--output-dir", type=Path, help="New directory for builds, logs and phase results")
     parser.add_argument("--timeout", type=float, default=60)
     args = parser.parse_args()
@@ -424,12 +460,13 @@ def main():
         new_package = build(PROJECT, output / "candidate", pg_config, pg_major)
         (output / "versions.json").write_text(json.dumps({
             "previous": previous, "previous_commit": commit, "candidate": current,
+            "candidate_worker_role": WORKER_ROLE if args.non_superuser_worker else "postgres",
             "postgres": run(pg_config, "--version"),
         }, indent=2) + "\n")
         prefix = output / "postgres"
         shutil.copytree(pg_config.parent.parent, prefix)
         exercise(Cluster(prefix, output, args.timeout), previous, current,
-                 old_package, new_package, output)
+                 old_package, new_package, output, args.non_superuser_worker)
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         message = getattr(error, "stderr", None) or str(error)

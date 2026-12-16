@@ -22,7 +22,11 @@ pub(crate) enum RoutingError {
 impl RoutingError {
     fn database(operation: &str, error: sqlx::Error) -> Self {
         let message = format!("{operation}: {error}");
-        if crate::activities::load_function_graph::is_retryable_database_error(&error) {
+        // Only worker metadata routing uses this classification. Missing
+        // CONNECT/USAGE can be repaired during the graph probe's retry window.
+        if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501")
+            || crate::activities::load_function_graph::is_retryable_database_error(&error)
+        {
             Self::Retryable(message)
         } else {
             Self::Permanent(message)
@@ -330,10 +334,10 @@ pub(crate) struct Route {
 
 impl Route {
     pub async fn validate(&self) -> Result<(), String> {
-        self.validate_typed().await.map_err(String::from)
+        self.validate_typed(false).await.map_err(String::from)
     }
 
-    async fn validate_typed(&self) -> Result<(), RoutingError> {
+    async fn validate_typed(&self, check_worker_grants: bool) -> Result<(), RoutingError> {
         if let Some(origin) = self.origin.as_ref() {
             let mut tx =
                 self.pool.begin().await.map_err(|error| {
@@ -349,6 +353,13 @@ impl Route {
             lock_and_validate(&mut tx, origin)
                 .await
                 .map_err(|error| RoutingError::database("Origin admission unavailable", error))?;
+            if check_worker_grants {
+                crate::worker::validate_worker_privileges(&mut tx, false)
+                    .await
+                    .map_err(|e| {
+                        RoutingError::Retryable(format!("Origin worker preflight failed: {e}"))
+                    })?;
+            }
             tx.rollback()
                 .await
                 .map_err(|error| RoutingError::database("Origin admission close failed", error))?;
@@ -449,7 +460,7 @@ impl Router {
             origin: Some(origin.clone()),
             permit: Some(permit),
         };
-        route.validate_typed().await?;
+        route.validate_typed(true).await?;
         Ok(route)
     }
 }

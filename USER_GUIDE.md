@@ -2048,11 +2048,9 @@ All SQL nodes in the function execute against the specified database. The DSL it
 
 ### Worker Access and Lifecycle
 
-The default `pg_durable.worker_role` is the `postgres` superuser. A custom worker
-role needs `CONNECT` and the required local `df` metadata privileges in each
-origin, plus access for origin-local HTTP privilege lookup. `BYPASSRLS` alone
-grants none of these privileges. Application grants, including HTTP access, are
-also database-local. A satellite admin granted `with_grant => true` can read
+The default worker is the `postgres` superuser. Alternatively, provision a
+[dedicated non-superuser worker](#dedicated-worker-role). Application grants,
+including HTTP access, are database-local. A satellite admin granted `with_grant => true` can read
 `df.metrics()` totals for **all** users and origins in the shared engine.
 
 Dropping a satellite removes its local metadata. Identity validation and metadata
@@ -2789,11 +2787,73 @@ own statement logging. Keep credentials out of SQL even when this setting is off
 
 ### Security Best Practices
 
-1. **Worker role must be superuser** — The background worker role (`pg_durable.worker_role`) must be a superuser to bypass RLS and manage all instances
+1. **Separate the worker from application logins.** Use the [dedicated worker role](#dedicated-worker-role) to manage workflow metadata without `SUPERUSER`. Never grant its membership or provider write access to application roles.
 2. **Do not put credentials in `df.vars`** — Variables are scoped per-user via RLS, but they are stored as plaintext and are copied into durable execution history. See [Variables and secrets](#variables-and-secrets)
 3. **Use labels carefully** — Instance labels are visible only to the submitting user (RLS-filtered) and superusers
 4. **Monitor instances** — Superusers can use `df.list_instances()` to see all users' instances; regular users see only their own
 5. **Avoid unsafe `SECURITY DEFINER` wrappers around `df.start()`** — Never allow untrusted callers to supply SQL or futures to `df.start()` from a `SECURITY DEFINER` context unless definer-level execution is intentional.
+
+### Dedicated worker role
+
+`pg_durable.worker_role` defaults to `postgres`. To run the worker without
+`SUPERUSER`, use a dedicated `LOGIN BYPASSRLS` role. It needs no role
+memberships, `CREATEDB`, or `CREATEROLE`. `BYPASSRLS` lets the worker see all
+users' workflow metadata; it does not grant access to any objects.
+
+For example, for a fresh control installation in `postgres`, first create the
+role as an administrator:
+
+```sql
+CREATE ROLE durable_worker LOGIN NOSUPERUSER BYPASSRLS NOINHERIT;
+-- PostgreSQL 17+: prevent login and DDL event triggers in worker sessions.
+ALTER ROLE durable_worker SET event_triggers = off;
+```
+
+Set `pg_durable.worker_role = 'durable_worker'` in `postgresql.conf` and restart.
+Connect as the extension installer, **not** as the worker, and run:
+
+```sql
+BEGIN;
+CREATE EXTENSION pg_durable;
+GRANT CONNECT, CREATE ON DATABASE postgres TO durable_worker;
+GRANT USAGE ON SCHEMA df TO durable_worker;
+GRANT SELECT, DELETE ON df.instances, df.nodes TO durable_worker;
+GRANT UPDATE (status, updated_at, completed_at) ON df.instances TO durable_worker;
+GRANT UPDATE (status, result, status_details, updated_at) ON df.nodes TO durable_worker;
+GRANT SELECT ON df._installation TO durable_worker;
+GRANT SELECT, INSERT, UPDATE, DELETE ON df._worker_epoch TO durable_worker;
+ALTER SCHEMA _duroxide OWNER TO durable_worker;
+COMMIT;
+```
+
+The worker creates the engine tables **after** this transaction commits. The
+current provider needs database-level `CREATE` even if its schema already
+exists. On each satellite, grant `CONNECT` and the same `df` schema and
+metadata privileges, but omit database `CREATE`, the epoch-table grants, and
+the provider-schema ownership change. Explicitly grant `CONNECT` again when
+cloning a database whose `PUBLIC` connection privilege will be revoked.
+If you revoke the default `PUBLIC EXECUTE` on `df.duroxide_schema()`, also
+grant the worker `EXECUTE` on that function in control.
+
+**Converting an existing installation:** keep the existing extension and data.
+As the installer, grant the metadata privileges above (skip `_installation` or
+`status_details` on older schemas where absent). In control, transfer ownership
+of the **verified pg_durable provider namespace and its existing tables,
+sequences and functions** to the new worker, including its readiness, origins
+and submission-ledger tables when present. Fresh installs use `_duroxide`;
+upgraded installations may use `duroxide`. Do not reassign the installer's
+unrelated objects, the extension itself, or the `df` schema. Then switch the GUC
+and restart. Reapply the relevant grants when an extension update adds columns
+or tables. No `ALTER EXTENSION UPDATE` is needed just to change worker identity.
+The worker logs missing privileges and retries after a grant is repaired.
+
+Keep the worker login, its schemas, provider objects, and database DDL under
+trusted administration: control over engine state can direct work as other
+users. Configure local authentication for the worker and submitters without
+weakening remote authentication. SQL steps still connect as the submitter,
+with that user's normal settings. A configured **non-superuser** worker cannot
+submit workflows or execute their user steps. Finish or resubmit any workflows
+under that identity before converting. The existing superuser opt-in is unchanged.
 
 ### Privilege Grants
 

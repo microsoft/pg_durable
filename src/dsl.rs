@@ -1396,6 +1396,9 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
         Ok(v) => v,
         Err(e) => pgrx::error!("pg_durable: superuser check failed: {}", e),
     };
+    if let Err(error) = crate::types::reject_worker_execution_role(&current_user_name, is_super) {
+        pgrx::error!("{error}");
+    }
     if is_super && !crate::types::superuser_instances_enabled() {
         pgrx::error!(
             "pg_durable: superuser instances are disabled. \

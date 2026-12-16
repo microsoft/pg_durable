@@ -196,17 +196,11 @@ CREATE POLICY vars_user_isolation ON df.vars ...;
 
 ### Decision 6: Worker role RLS bypass
 
-The background worker must read/write all users' instances and nodes. It also needs to connect as arbitrary users for `execute_sql`, access duroxide schema tables, and perform other privileged operations.
-
-**Decision**: The worker role **must be a superuser**. ✅ Decided.
-
-Superusers bypass all permission checks in PostgreSQL, including RLS. This means:
-- No `BYPASSRLS` attribute needed (superusers bypass RLS automatically)
-- No per-table worker policies needed
-- No additional GRANTs to the worker role needed
-- Consistent with the existing trust model: the extension is installed by a superuser, and the worker is trusted code
-
-The worker role is configured via `pg_durable.worker_role` GUC (defaults to `postgres`). The extension should document that this role must be a superuser.
+The worker must read and maintain metadata for all submitters. The default
+`postgres` superuser bypasses RLS automatically. A dedicated non-superuser worker
+instead needs `BYPASSRLS` and [explicit object privileges](../USER_GUIDE.md#dedicated-worker-role).
+Neither case needs per-user RLS policy exceptions. Business SQL runs on a
+separate connection authenticated as the submitter.
 
 ### Decision 7: `df.cancel()` and `df.signal()` ownership checks
 
@@ -294,13 +288,8 @@ The `owner` column defaults to `current_user::regrole` on INSERT, so `df.setvar(
 
 ### 4.4 Worker bypass
 
-The worker role must be a superuser (see Decision 6). Superusers bypass RLS automatically — no additional configuration needed.
-
-```sql
--- No RLS bypass configuration needed.
--- The worker role (pg_durable.worker_role GUC, default: postgres) must be a superuser.
--- Superusers bypass all permission checks including RLS.
-```
+Superusers bypass RLS automatically. For a `NOSUPERUSER` worker, see
+[Dedicated worker role](../USER_GUIDE.md#dedicated-worker-role).
 
 ### 4.5 `FORCE ROW LEVEL SECURITY`
 
@@ -367,7 +356,7 @@ All decisions have been resolved. No open questions remain.
 ### Resolved decisions
 
 - **Decision 5 (vars scoping)**: Option A implemented — per-user scoping with `owner` column + RLS. ✅ Implemented in v0.2.0.
-- **Decision 6 (worker bypass)**: Worker role must be a superuser → bypasses RLS automatically. ✅
+- **Decision 6 (worker bypass)**: The worker requires `SUPERUSER` or `BYPASSRLS` with explicit privileges.
 - **Decision 7 (cancel/signal ownership)**: Explicit ownership check before duroxide client call. ✅
 - **Decision 8 (auto-grants)**: No automatic grants to PUBLIC. Admins must explicitly grant privileges to application roles after `CREATE EXTENSION`. ✅ Revised (was auto-grant to PUBLIC in v0.1.1).
 - **Monitoring functions**: Rework `df.list_instances()`, `df.instance_info()`, `df.instance_executions()`, and `df.instance_nodes()` to only show the calling user's own instances. Currently these functions fetch instance IDs from the duroxide client (which returns ALL instances via the worker's connection), then join with `df.instances` for labels. With RLS, the SPI label query is already filtered — but the duroxide client still returns other users' instance IDs, causing a mismatch. Fix: query `df.instances` via SPI first (RLS-filtered), then use only those IDs when calling the duroxide client. ✅

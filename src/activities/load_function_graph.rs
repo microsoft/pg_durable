@@ -318,21 +318,23 @@ async fn load_visible_graph(
     // Worker-side superuser guard: reject before executing any user SQL.
     // This closes the forgery path where a BYPASSRLS role inserts rows with
     // submitted_by = <superuser> directly, bypassing the df.start() check.
-    if !superuser_instances_enabled() {
-        match is_role_superuser_name(pool, &instance_submitted_by).await {
-            Ok(true) => {
-                return Err(LoadGraphError::Permanent(format!(
-                    "pg_durable blocked instance {instance_id}: submitted_by role \
+    let allow_super = superuser_instances_enabled();
+    if !allow_super || instance_submitted_by == crate::types::get_worker_role() {
+        let is_super = is_role_superuser_name(pool, &instance_submitted_by)
+            .await
+            .map_err(|e| {
+                LoadGraphError::Retryable(format!(
+                    "pg_durable: superuser check failed for instance {instance_id}: {e}"
+                ))
+            })?;
+        crate::types::reject_worker_execution_role(&instance_submitted_by, is_super)
+            .map_err(LoadGraphError::Permanent)?;
+        if is_super && !allow_super {
+            return Err(LoadGraphError::Permanent(format!(
+                "pg_durable blocked instance {instance_id}: submitted_by role \
                      \"{instance_submitted_by}\" is a superuser, but \
                      pg_durable.enable_superuser_instances is off"
-                )));
-            }
-            Ok(false) => {}
-            Err(e) => {
-                return Err(LoadGraphError::Retryable(format!(
-                    "pg_durable: superuser check failed for instance {instance_id}: {e}"
-                )));
-            }
+            )));
         }
     }
 

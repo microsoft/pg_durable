@@ -8,6 +8,13 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Security
 
+- A [dedicated non-superuser worker](USER_GUIDE.md#dedicated-worker-role) can
+  run with `LOGIN BYPASSRLS`, explicit metadata privileges, and ownership of the
+  control provider objects. The default `postgres` worker is unchanged.
+  **Upgrade:** the configured non-superuser worker is reserved for internal
+  work. Finish workflows submitted as that role before upgrading the binary
+  or switching worker identities; their user steps are rejected on resume.
+  No new extension schema is required.
 - **Start admission quotas (#139):** `df.max_concurrent_per_user` (default
   `100`) and `df.max_instances_per_user` (default `10000`) limit active and
   retained instances per submitting role and origin database. Both are

@@ -62,8 +62,8 @@ pub(crate) async fn check_http_privilege(
     } else {
         "df.http"
     };
-    let has_priv: Option<bool> = sqlx::query_scalar(
-        "SELECT COALESCE(pg_catalog.has_function_privilege(
+    let role: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT role.rolsuper, COALESCE(pg_catalog.has_function_privilege(
              role.oid, pg_catalog.to_regprocedure($2)::pg_catalog.oid, 'EXECUTE'), false)
          FROM pg_catalog.pg_roles AS role WHERE role.rolname OPERATOR(pg_catalog.=) $1",
     )
@@ -76,13 +76,16 @@ pub(crate) async fn check_http_privilege(
         .await
         .map_err(|error| format!("HTTP privilege check close failed: {error}"))?;
 
-    match has_priv {
-        Some(true) => Ok(()),
-        _ => Err(format!(
-            "Blocked: role '{submitted_by}' does not have EXECUTE privilege on {function}() for this request. \
-             Required function: {signature}. Use df.grant_usage with include_http => true to allow HTTP requests."
-        )),
+    if let Some((is_super, has_priv)) = role {
+        crate::types::reject_worker_execution_role(submitted_by, is_super)?;
+        if has_priv {
+            return Ok(());
+        }
     }
+    Err(format!(
+        "Blocked: role '{submitted_by}' does not have EXECUTE privilege on {function}() for this request. \
+         Required function: {signature}. Use df.grant_usage with include_http => true to allow HTTP requests."
+    ))
 }
 
 /// Build a reqwest Client with optional SSRF-safe DNS resolver.
