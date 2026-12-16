@@ -62,6 +62,12 @@ pub static RETENTION_DAYS: GucSetting<i32> = GucSetting::<i32>::new(30);
 /// terminal instances and reclaims orphaned engine records. `0` disables it.
 pub static RECONCILE_INTERVAL: GucSetting<i32> = GucSetting::<i32>::new(3600);
 
+/// Seconds between background worker heartbeats. Each heartbeat updates
+/// `df._worker_epoch.last_seen_at` and detects a dropped or re-created extension;
+/// before the extension exists, the worker checks for it at the same interval.
+/// Postmaster context because the worker reads it once at startup.
+pub static HEARTBEAT_INTERVAL: GucSetting<i32> = GucSetting::<i32>::new(5);
+
 /// When `false`, the worker log omits the SQL text of executed workflow nodes.
 /// The text is logged fully substituted, so a `{var}` holding a credential is
 /// written to the server log in cleartext. Unlike a query string, SQL cannot be
@@ -330,6 +336,17 @@ pub extern "C-unwind" fn _PG_init() {
         &RECONCILE_INTERVAL,
         0,
         86400,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+
+    GucRegistry::define_int_guc(
+        c"pg_durable.heartbeat_interval",
+        c"Seconds between background worker heartbeats",
+        c"Each heartbeat updates df._worker_epoch.last_seen_at and checks whether pg_durable was dropped or re-created. Before the extension exists, the worker checks for it at the same interval. Longer intervals mean fewer commits on an idle server, but a coarser liveness signal and slower responses to CREATE EXTENSION and DROP EXTENSION. Requires a server restart to change.",
+        &HEARTBEAT_INTERVAL,
+        1,
+        3600,
         GucContext::Postmaster,
         GucFlags::default(),
     );
