@@ -112,6 +112,29 @@ pub extern "C-unwind" fn duroxide_worker_main(_arg: pg_sys::Datum) {
             |err| error!("invalid value for parameter \"pg_durable.http_allowed_domains\": {err}"),
         ),
     });
+    let configured_identity_endpoint = crate::MANAGED_IDENTITY_ENDPOINT
+        .get()
+        .unwrap_or_else(|| error!("pg_durable.managed_identity_endpoint must not be NULL"));
+    let configured_client_id = crate::MANAGED_IDENTITY_CLIENT_ID.get().unwrap_or_default();
+    let client_id = crate::managed_identity::parse_client_id(
+        configured_client_id
+            .to_str()
+            .unwrap_or_else(|_| error!("pg_durable.managed_identity_client_id must be UTF-8")),
+    )
+    .unwrap_or_else(|err| {
+        error!("invalid value for parameter \"pg_durable.managed_identity_client_id\": {err}")
+    });
+    let identity_client = Arc::new(
+        crate::managed_identity::TokenClient::new(
+            configured_identity_endpoint
+                .to_str()
+                .unwrap_or_else(|_| error!("pg_durable.managed_identity_endpoint must be UTF-8")),
+            client_id,
+        )
+        .unwrap_or_else(|err| {
+            error!("invalid value for parameter \"pg_durable.managed_identity_endpoint\": {err}")
+        }),
+    );
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -125,7 +148,7 @@ pub extern "C-unwind" fn duroxide_worker_main(_arg: pg_sys::Datum) {
     };
 
     rt.block_on(async {
-        run_duroxide_runtime(http_policy).await;
+        run_duroxide_runtime(http_policy, identity_client).await;
     });
 
     // All async cleanup (pool closes, runtime shutdown) is performed inside
@@ -139,7 +162,10 @@ pub extern "C-unwind" fn duroxide_worker_main(_arg: pg_sys::Datum) {
 }
 
 /// Run the duroxide runtime with proper shutdown handling
-async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
+async fn run_duroxide_runtime(
+    http_policy: Arc<HttpPolicy>,
+    identity_client: Arc<crate::managed_identity::TokenClient>,
+) {
     const WAIT_FOR_EXTENSION_POLL_INTERVAL: Duration = Duration::from_secs(5);
     const EXTENSION_DROP_POLL_INTERVAL: Duration = Duration::from_secs(5);
     const INIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -232,24 +258,29 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             }
         };
 
-        let (duroxide_runtime, duroxide_store) =
-            match initialize_duroxide_runtime(&pg_conn_str, &mgmt_pool, epoch_oid, &http_policy)
-                .await
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    log!(
-                        "pg_durable: worker initialization failed (will retry in {}s): {}",
-                        readiness_retry_interval.as_secs(),
-                        error
-                    );
-                    if !sleep_or_shutdown(readiness_retry_interval).await {
-                        break;
-                    }
-                    readiness_retry_interval = next_initialization_retry(readiness_retry_interval);
-                    continue;
+        let (duroxide_runtime, duroxide_store) = match initialize_duroxide_runtime(
+            &pg_conn_str,
+            &mgmt_pool,
+            epoch_oid,
+            &http_policy,
+            &identity_client,
+        )
+        .await
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                log!(
+                    "pg_durable: worker initialization failed (will retry in {}s): {}",
+                    readiness_retry_interval.as_secs(),
+                    error
+                );
+                if !sleep_or_shutdown(readiness_retry_interval).await {
+                    break;
                 }
-            };
+                readiness_retry_interval = next_initialization_retry(readiness_retry_interval);
+                continue;
+            }
+        };
         readiness_retry_interval = INIT_RETRY_INTERVAL;
 
         // Test-only pause that widens the window between runtime initialization
@@ -816,6 +847,7 @@ async fn initialize_duroxide_runtime(
     mgmt_pool: &sqlx::PgPool,
     epoch_oid: i64,
     http_policy: &Arc<HttpPolicy>,
+    identity_client: &Arc<crate::managed_identity::TokenClient>,
 ) -> Result<(Arc<runtime::Runtime>, Arc<PostgresProvider>), String> {
     log!("pg_durable: initializing duroxide runtime...");
 
@@ -877,6 +909,7 @@ async fn initialize_duroxide_runtime(
         Arc::new(mgmt_pool.clone()),
         user_semaphore.clone(),
         http_policy.clone(),
+        identity_client.clone(),
     );
     let orchestrations = create_orchestration_registry();
 
