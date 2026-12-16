@@ -350,7 +350,7 @@ impl TokenClient {
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     const CLIENT_ID: &str = "11111111-1111-1111-1111-111111111111";
 
@@ -381,6 +381,27 @@ mod tests {
         format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
     }
 
+    async fn accept_request(listener: &TcpListener) -> (TcpStream, String) {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut request = String::new();
+        loop {
+            let mut line = String::new();
+            let count = tokio::time::timeout(Duration::from_secs(5), stream.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(count, 0, "connection closed before the end of the headers");
+            if line == "\r\n" {
+                return (stream.into_inner(), request);
+            }
+            request.push_str(&line);
+        }
+    }
+
     async fn mock_provider(
         responses: Vec<String>,
     ) -> (TokenClient, tokio::task::JoinHandle<Vec<String>>) {
@@ -392,26 +413,9 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
             for response in responses {
-                let (stream, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let mut stream = BufReader::new(stream);
-                let mut request = String::new();
-                loop {
-                    let mut line = String::new();
-                    let count =
-                        tokio::time::timeout(Duration::from_secs(5), stream.read_line(&mut line))
-                            .await
-                            .unwrap()
-                            .unwrap();
-                    if count == 0 || line == "\r\n" {
-                        break;
-                    }
-                    request.push_str(&line);
-                }
+                let (mut stream, request) = accept_request(&listener).await;
                 requests.push(request);
-                let _ = stream.get_mut().write_all(response.as_bytes()).await;
+                let _ = stream.write_all(response.as_bytes()).await;
             }
             requests
         });
@@ -615,8 +619,8 @@ mod tests {
         )
         .unwrap();
         let server = tokio::spawn(async move {
-            let (first, _) = listener.accept().await.unwrap();
-            let (mut second, _) = listener.accept().await.unwrap();
+            let (first, _) = accept_request(&listener).await;
+            let (mut second, _) = accept_request(&listener).await;
             second
                 .write_all(http_response(&response().to_string()).as_bytes())
                 .await
