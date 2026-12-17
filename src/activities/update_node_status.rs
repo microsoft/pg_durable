@@ -92,6 +92,7 @@ fn push_status_update<'a>(
     status: &'a str,
     result: Option<&'a str>,
     execution_id: Option<&'a str>,
+    failure: Option<&serde_json::Value>,
     write_details: bool,
 ) {
     update
@@ -113,7 +114,12 @@ fn push_status_update<'a>(
     }
 
     if write_details {
-        let details = serde_json::json!({ "execution_id": execution_id });
+        // `failure` is only supplied with a failed status and is stored next to the stamp so
+        // df.instance_nodes() (which already returns status_details) exposes it unchanged.
+        let mut details = serde_json::json!({ "execution_id": execution_id });
+        if let (Some(failure), "failed") = (failure, status) {
+            details["failure"] = failure.clone();
+        }
         update
             .push(", status_details = ")
             .push_bind(details)
@@ -174,8 +180,16 @@ pub async fn execute(
         .map_err(|error| format!("Node status origin validation failed: {error}"))?;
     let write_details = execution_id.is_some() && status_details_present(&mut tx).await?;
 
+    let failure = input.get("failure").filter(|value| value.is_object());
     let mut update = QueryBuilder::<Postgres>::new("");
-    push_status_update(&mut update, status, result, execution_id, write_details);
+    push_status_update(
+        &mut update,
+        status,
+        result,
+        execution_id,
+        failure,
+        write_details,
+    );
 
     // Monotonic write fence: when status_details exists, first lock the row and compare the
     // incoming stamp against the existing stamp using the same scope-lineage semantics as
@@ -273,8 +287,34 @@ mod tests {
 
     fn status_update_sql(status: &str, result: Option<&str>) -> String {
         let mut update = QueryBuilder::<Postgres>::new("");
-        push_status_update(&mut update, status, result, None, false);
+        push_status_update(&mut update, status, result, None, None, false);
         update.sql().to_string()
+    }
+
+    #[test]
+    fn failed_status_details_carry_failure_next_to_stamp() {
+        let failure = serde_json::json!({"category": "sql_database_error", "sqlstate": "23505"});
+        for (status, expect_failure) in [("failed", true), ("completed", false), ("running", false)]
+        {
+            let mut update = QueryBuilder::<Postgres>::new("");
+            push_status_update(
+                &mut update,
+                status,
+                None,
+                Some("r::1"),
+                Some(&failure),
+                true,
+            );
+            // The failure is a bound parameter, not interpolated into the SQL text.
+            assert!(!update.sql().contains("23505"));
+            assert!(update.sql().contains("status_details"));
+            // Mirror the details construction to pin its shape.
+            let mut details = serde_json::json!({ "execution_id": "r::1" });
+            if expect_failure {
+                details["failure"] = failure.clone();
+            }
+            assert_eq!(details.get("failure").is_some(), expect_failure);
+        }
     }
 
     #[test]

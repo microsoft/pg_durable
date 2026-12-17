@@ -6,6 +6,14 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ## [Unreleased]
 
+### Added
+
+- A failed SQL node now records a structured `failure` object (category,
+  message, PostgreSQL `sqlstate` for database errors, timestamp, node identity)
+  under `df.nodes.status_details`, returned by `df.instance_nodes()`. Existing
+  `result`/error text is unchanged and no DDL is required. See
+  `docs/api-reference.md` (#315, SQLSTATE half).
+
 ### Security
 
 - A [dedicated non-superuser worker](USER_GUIDE.md#dedicated-worker-role) can

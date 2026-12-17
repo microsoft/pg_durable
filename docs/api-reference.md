@@ -739,6 +739,22 @@ Return columns:
   ancestor scope in its path has advanced to a newer generation. For a plain root-level
   loop this reduces to the second `::`-token being the loop generation.
 
+- `failure` — present only on a `failed` node whose SQL step reported a structured
+  failure (an object; absent on every other node and on failures recorded before this
+  field existed). The human-readable text stays in `result`, unchanged.
+
+  | Key | Meaning |
+  |---|---|
+  | `version` | Envelope version (`1`). |
+  | `category` | `sql_database_error` (PostgreSQL rejected the statement), `sql_connection_error` (I/O, TLS, pool timeout/closed), `sql_client_error` (other client-side `sqlx` error), or `activity_error` (anything else the activity failed with: admission, connect-as-user, origin validation, result decoding). |
+  | `message` | Same text as `df.nodes.result`. |
+  | `sqlstate` | PostgreSQL SQLSTATE (e.g. `23505`, `42501`). Present **only** for `sql_database_error`; the key is omitted, never `null` or guessed, for every other category. |
+  | `failed_at` | RFC 3339 UTC time the failure was observed. |
+  | `instance_id`, `node_id`, `execution_id` | Identity of the failed node and orchestration generation. |
+
+  The envelope never contains SQL text, bound values, row data, or PostgreSQL
+  `DETAIL`/`HINT`. It is not written on schemas that lack `status_details`.
+
 `inferred_status` and `inferred_status_from_ancestor_id` are **computed at read
 time** and are not stored in `df.nodes.status_details`.
 
