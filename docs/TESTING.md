@@ -268,8 +268,10 @@ docker logs -f pg_durable_e2e
 ## 4. Worker Lifecycle Regression Tests
 
 Two standalone scripts cover background-worker behaviour that the SQL suites cannot
-express, because they need to control the postmaster itself. Both run in CI and both
-require an exclusive local cluster — stop any server you started with `--keep` first.
+express, because they need to control the postmaster itself. Both run in CI.
+The epoch test uses a fresh temporary data directory across all its restarts,
+but both scripts share the PostgreSQL installation, port and log. Stop any
+server you started with `--keep` first.
 
 ```bash
 # Graceful shutdown: SIGTERM latency and stale postmaster.pid (issue #308)

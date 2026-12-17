@@ -61,7 +61,6 @@ lock_local_postgres "$SCRIPT_DIR/test-epoch-race.sh"
 
 PG_PORT="$((28800 + PG_VERSION))"
 PGRX_HOME="$HOME/.pgrx"
-DATA_DIR="$PGRX_HOME/data-$PG_VERSION"
 LOG_FILE="$PGRX_HOME/$PG_VERSION.log"
 
 shopt -s nullglob
@@ -95,13 +94,9 @@ fail() { log "${RED}[FAIL]${NC} $*"; FAIL=$((FAIL + 1)); }
 # Server helpers
 # ---------------------------------------------------------------------------
 
-configure_standard() {
-    local conf="$DATA_DIR/postgresql.conf"
-    sed -i.bak '/^[#[:space:]]*shared_preload_libraries/d' "$conf"
-    sed -i.bak '/^[#[:space:]]*pg_durable\./d' "$conf"
-    rm -f "$conf.bak"
-    : > "$DATA_DIR/postgresql.auto.conf"
-    cat >> "$conf" <<EOF
+init_cluster() {
+    "$PGRX_BIN/initdb" -D "$DATA_DIR" -U postgres --no-locale -E UTF8 >/dev/null
+    cat >> "$DATA_DIR/postgresql.conf" <<EOF
 port = $PG_PORT
 shared_preload_libraries = 'pg_durable'
 pg_durable.worker_role = 'postgres'
@@ -116,12 +111,6 @@ EOF
 # disable the pause.
 start_server() {
     local pause="${1:-}"
-    # A server already running on this data directory was started without our pause
-    # setting, so every assertion below would be describing the wrong process.
-    if "$PG_CTL" status -D "$DATA_DIR" >/dev/null 2>&1; then
-        echo "A postmaster is already running in $DATA_DIR; stop it before running this test"
-        return 1
-    fi
     if ! PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS="$pause" \
             "$PG_CTL" -D "$DATA_DIR" -l "$LOG_FILE" start >/dev/null 2>&1; then
         echo "pg_ctl start failed; see $LOG_FILE"
@@ -158,8 +147,10 @@ log_since() {
 }
 
 stop_server() {
-    "$PG_CTL" -D "$DATA_DIR" stop -m fast -t 20 >/dev/null 2>&1 || \
-        "$PG_CTL" -D "$DATA_DIR" stop -m immediate >/dev/null 2>&1 || true
+    if [ -f "$DATA_DIR/postmaster.pid" ]; then
+        "$PG_CTL" -D "$DATA_DIR" stop -m fast -t 20 >/dev/null 2>&1 || \
+            "$PG_CTL" -D "$DATA_DIR" stop -m immediate >/dev/null
+    fi
 }
 
 wait_for_worker() {
@@ -179,7 +170,7 @@ wait_for_worker() {
     return 1
 }
 
-ensure_extension() {
+replace_extension() {
     # lock_timeout keeps a blocked DROP from silently consuming the pause window:
     # the runtime started moments ago is actively querying the provider tables this
     # statement needs an AccessExclusiveLock on.
@@ -215,13 +206,21 @@ run_durable_function() {
 }
 
 cleanup() {
-    stop_server
+    if ! stop_server; then
+        echo "Could not stop PostgreSQL; leaving $DATA_DIR in place" >&2
+        exit 1
+    fi
+    rm -rf -- "${DATA_DIR:?}"
 }
-trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
 # Build
 # ---------------------------------------------------------------------------
+
+if "$PG_CTL" status -D "$PGRX_HOME/data-$PG_VERSION" >/dev/null 2>&1; then
+    echo "Stop the shared PostgreSQL server before running this test" >&2
+    exit 1
+fi
 
 info "Building pg_durable extension..."
 cd "$PROJECT_DIR"
@@ -234,10 +233,11 @@ if ! cargo pgrx install --pg-config="$PG_CONFIG" \
 fi
 info "Build complete"
 
-if [ ! -d "$DATA_DIR" ]; then
-    "$PGRX_BIN/initdb" -D "$DATA_DIR" -U postgres --no-locale -E UTF8 >/dev/null 2>&1
-fi
-configure_standard
+# A previous test can leave the extension installed. Dropping it on startup
+# can deadlock with the worker publishing readiness before the intended race.
+DATA_DIR=$(mktemp -d "$PGRX_HOME/epoch-race.XXXXXX")
+trap cleanup EXIT
+init_cluster
 
 # ---------------------------------------------------------------------------
 # Scenario: DROP/CREATE EXTENSION during the worker's init->ready pause
@@ -251,9 +251,9 @@ if ! start_server ""; then
     fail "Could not start PostgreSQL for the baseline"
     exit 1
 fi
-if ! ensure_extension; then
+if ! "$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+        -qc "CREATE EXTENSION pg_durable;"; then
     fail "Baseline CREATE EXTENSION failed"
-    cat /tmp/pg_durable-epoch-race-ddl.log
     exit 1
 fi
 if ! wait_for_worker; then
@@ -286,7 +286,7 @@ fi
 
 info "Dropping and recreating the extension mid-initialization..."
 RACE_START=$(date +%s%3N)
-if ! ensure_extension; then
+if ! replace_extension; then
     fail "DROP/CREATE EXTENSION failed during the pause window"
     cat /tmp/pg_durable-epoch-race-ddl.log
     stop_server
