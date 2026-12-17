@@ -789,6 +789,38 @@ fn serialize_node_status_input(
     .expect("NodeStatusInput serialization cannot fail")
 }
 
+/// Same as [`serialize_node_status_input`] for a failed node, plus the structured
+/// `failure` object. Only used when the failing activity returned a structured
+/// envelope; failures without one keep the exact legacy bytes so histories
+/// recorded by older binaries replay unchanged.
+fn serialize_failed_node_status_input(
+    node_id: &str,
+    instance_id: &str,
+    result: &str,
+    execution_id: &str,
+    failure: &serde_json::Value,
+) -> String {
+    #[derive(serde::Serialize)]
+    struct FailedNodeStatusInput<'a> {
+        node_id: &'a str,
+        instance_id: &'a str,
+        status: &'a str,
+        result: &'a str,
+        execution_id: &'a str,
+        failure: &'a serde_json::Value,
+    }
+
+    serde_json::to_string(&FailedNodeStatusInput {
+        node_id,
+        instance_id,
+        status: "failed",
+        result,
+        execution_id,
+        failure,
+    })
+    .expect("FailedNodeStatusInput serialization cannot fail")
+}
+
 /// Recursively execute function nodes with vars support
 async fn execute_function_node_with_vars(
     ctx: &OrchestrationContext,
@@ -844,7 +876,19 @@ async fn execute_function_node_with_vars(
         .schedule_activity(activities::update_node_status::NAME, running_input)
         .await;
 
-    let execute_result = execute_node_inner(ctx, graph, node_id, node, results, exec_ctx).await;
+    // Structured diagnostics for a SQL node failure (see `execute_sql_node`); stays `None`
+    // for every other failure so those status writes are byte-identical to before.
+    let mut failure_details: Option<serde_json::Value> = None;
+    let execute_result = execute_node_inner(
+        ctx,
+        graph,
+        node_id,
+        node,
+        results,
+        exec_ctx,
+        &mut failure_details,
+    )
+    .await;
 
     // Update node with final status and result. A `Break` is control flow rather than a
     // failure: record the node as completed (carrying the break value) so observability is
@@ -856,13 +900,22 @@ async fn execute_function_node_with_vars(
         Err(NodeError::Break(value)) => ("completed", value.as_str()),
         Err(NodeError::Application(err)) | Err(NodeError::Failure(err)) => ("failed", err.as_str()),
     };
-    let status_input = serialize_node_status_input(
-        node_id,
-        &graph.instance_id,
-        status,
-        Some(status_result),
-        &execution_stamp,
-    );
+    let status_input = match failure_details.as_ref().filter(|_| status == "failed") {
+        Some(failure) => serialize_failed_node_status_input(
+            node_id,
+            &graph.instance_id,
+            status_result,
+            &execution_stamp,
+            failure,
+        ),
+        None => serialize_node_status_input(
+            node_id,
+            &graph.instance_id,
+            status,
+            Some(status_result),
+            &execution_stamp,
+        ),
+    };
     let _ = ctx
         .schedule_activity(activities::update_node_status::NAME, status_input)
         .await;
@@ -878,6 +931,7 @@ async fn execute_node_inner(
     node: &FunctionNode,
     results: &mut HashMap<String, String>,
     exec_ctx: &ExecutionContext,
+    failure_details: &mut Option<serde_json::Value>,
 ) -> NodeResult {
     // Build system vars
     let sys_vars = SystemVars {
@@ -895,6 +949,7 @@ async fn execute_node_inner(
                 exec_ctx,
                 &sys_vars,
                 graph.sql_quoting_version,
+                failure_details,
             )
             .await
         }
@@ -927,6 +982,7 @@ async fn execute_sql_node(
     exec_ctx: &ExecutionContext,
     sys_vars: &SystemVars,
     sql_quoting_version: SqlQuotingVersion,
+    failure_details: &mut Option<serde_json::Value>,
 ) -> NodeResult {
     let query = node
         .query
@@ -956,7 +1012,36 @@ async fn execute_sql_node(
     let result = ctx
         .schedule_activity(activities::execute_sql::NAME, input)
         .await
-        .map_err(NodeError::Application)?;
+        .map_err(
+            |raw| match activities::execute_sql::SqlFailure::decode(&raw) {
+                // The envelope's message is the text this error always carried, so every
+                // existing consumer of `NodeError::Application` is unaffected. Identity
+                // is stamped here, where the failing node is known.
+                Some(failure) => {
+                    let mut details = serde_json::json!({
+                        "version": failure.pg_durable_failure,
+                        "category": failure.category,
+                        "message": failure.message,
+                    });
+                    if let Some(sqlstate) = &failure.sqlstate {
+                        details["sqlstate"] = serde_json::Value::String(sqlstate.clone());
+                    }
+                    details["failed_at"] = serde_json::Value::String(failure.failed_at);
+                    details["instance_id"] =
+                        serde_json::Value::String(sys_vars.instance_id.clone());
+                    details["node_id"] = serde_json::Value::String(node_id.to_string());
+                    details["execution_id"] = serde_json::Value::String(format!(
+                        "{}::{}",
+                        ctx.instance_id(),
+                        ctx.execution_id()
+                    ));
+                    *failure_details = Some(details);
+                    NodeError::Application(failure.message)
+                }
+                // Recorded by a binary that predates the envelope.
+                None => NodeError::Application(raw),
+            },
+        )?;
 
     if let Some(name) = &node.result_name {
         ctx.trace_info(format!("Storing result as ${name}"));
@@ -2282,6 +2367,19 @@ mod tests {
             serialize_node_status_input("node", "root", "completed", Some("null"), "root::1"),
             r#"{"node_id":"node","instance_id":"root","status":"completed","result":"null","execution_id":"root::1"}"#
         );
+    }
+
+    #[test]
+    fn failed_node_status_input_appends_failure_after_legacy_fields() {
+        let failure = serde_json::json!({"category": "sql_database_error", "sqlstate": "42501"});
+        let with_failure =
+            serialize_failed_node_status_input("node", "root", "boom", "root::1", &failure);
+        let legacy = serialize_node_status_input("node", "root", "failed", Some("boom"), "root::1");
+        // Legacy bytes are a strict prefix (minus the closing brace), so replay of
+        // failures without an envelope is unaffected.
+        assert!(with_failure.starts_with(legacy.trim_end_matches('}')));
+        assert!(with_failure
+            .ends_with(r#","failure":{"category":"sql_database_error","sqlstate":"42501"}}"#));
     }
 
     #[test]
