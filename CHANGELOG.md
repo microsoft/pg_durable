@@ -25,6 +25,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   to `0.2.0` from crates.io. The runtime fixes a race between graceful and
   forced shutdown. The provider includes batched pruning and a new worker-queue
   index; notification-driven polling remains disabled by default.
+- **Runtime faults:** If duroxide stops its runtime after an internal fault, the
+  background worker now starts a new one after a one-second pause.
 - **Historical execution retention (#415):** reconciliation now removes completed,
   non-current execution generations and their history after
   `pg_durable.retention_days`, including generations of still-running workflows
