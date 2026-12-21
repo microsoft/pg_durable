@@ -12,6 +12,7 @@ DECLARE
     attempts INT := 0;
 BEGIN
     LOOP
+        PERFORM pg_stat_clear_snapshot();
         SELECT count(*) INTO listeners
           FROM pg_stat_activity
          WHERE application_name = 'pg_durable:worker:duroxide'
