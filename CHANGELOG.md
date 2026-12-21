@@ -65,6 +65,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 - HTTP permit cleanup no longer panics on inconsistent counters or a poisoned
   lock. Recovery is logged, existing reservations are retained, and one activity
   failure does not permanently poison HTTP admission across all databases.
+- **Runtime faults:** If duroxide stops its runtime after an internal fault, the
+  background worker now starts a new one after a one-second pause.
 - The activity-admission runtime normally resolves activity metadata
   without rereading execution history on each deferral. Metadata-read failures
   are handled as infrastructure failures before invoking the activity.
