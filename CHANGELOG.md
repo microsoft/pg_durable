@@ -19,6 +19,20 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   recent starts, statuses, and node types. Existing installations need
   `ALTER EXTENSION pg_durable UPDATE` to add the view. Grant `SELECT` separately.
 
+### Changed
+
+- **Fewer status writes for `~>` chains:** A SQL step now records its own
+  `running` status when its statement is about to run, together with the
+  sequence (`~>`) nodes it starts, and its completion also completes the
+  sequence nodes it finishes. Each added step of a chain runs two background
+  activities instead of five, which more than halves the database transactions
+  and WAL it generates and shortens each step. Recorded statuses and results are
+  unchanged, except that a step waiting for a free user connection now stays
+  `pending` until its statement can run. Instances started before the upgrade,
+  and schemas older than 0.2.4, keep the previous behavior.
+  **Upgrade:** No schema change. An older binary cannot resume instances
+  started by this version.
+
 ### Fixed
 
 - **Periodic metrics queries:** The background worker no longer has duroxide

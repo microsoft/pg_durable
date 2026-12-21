@@ -2365,7 +2365,9 @@ SELECT * FROM df.instance_nodes('a1b2c3d4');
 **Columns:** `node_id`, `node_type`, `query`, `result_name`, `left_node`, `right_node`, `status`, `result`, `status_details`, `inferred_status`, `inferred_status_from_ancestor_id`, `updated_at`
 
 - **`status`** — the status physically stored on the node: `pending`, `running`,
-  `completed`, or `failed`.
+  `completed`, or `failed`. A SQL step becomes `running` when its statement is
+  about to run, so a step waiting for a free user connection (see
+  [Connection Limits](#connection-limits)) is still `pending`.
 - **`result`** — JSON payload returned as text for compatibility. Cast when
     using JSON operators: `result::jsonb->...`.
 - **`status_details`** — JSON execution metadata written by the worker (the
@@ -2394,7 +2396,7 @@ SELECT * FROM df.instance_nodes('a1b2c3d4');
 ```mermaid
 stateDiagram-v2
     [*] --> pending
-    pending --> running: scheduled (written)
+    pending --> running: started (written)
     running --> completed: success (written)
     running --> failed: error (written)
 

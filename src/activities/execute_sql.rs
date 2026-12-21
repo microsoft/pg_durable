@@ -67,6 +67,20 @@ pub struct ExecuteSqlInput {
     pub database: Option<String>,
     #[serde(default, skip_serializing_if = "SqlQuotingVersion::is_legacy")]
     pub sql_quoting_version: SqlQuotingVersion,
+    /// Folded node-status graphs only: nodes to mark running before the statement runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_status: Option<SqlNodeStatus>,
+}
+
+/// Nodes an `execute_sql` activity marks running in the instance's origin database
+/// before it runs the statement. Built by the orchestration, never from user input.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SqlNodeStatus {
+    /// The df instance owning the nodes (node ids are unique only per instance).
+    pub instance_id: String,
+    /// The orchestration generation stamp, as `update_node_status` writes it.
+    pub execution_id: String,
+    pub node_ids: Vec<String>,
 }
 
 pub(crate) async fn prepare_sql_quoting(
@@ -258,6 +272,13 @@ pub(crate) async fn execute_in_origin(
     if let Some(source) = source.as_mut() {
         source.validate().await?;
     }
+    // Folded node-status graphs: mark the node running once the statement is admitted
+    // and its origin re-validated, so waiting for admission stays as it was (the
+    // multi-database fence tests observe it). A failure here never stops the statement
+    // (see `mark_running`).
+    if let (Some(status), Some(source)) = (input.node_status.as_ref(), source.as_deref()) {
+        crate::activities::update_node_status::mark_running(&ctx, &source.pool, status).await;
+    }
     let mut conn = connect_as_user(&input.submitted_by, input.database.as_deref()).await?;
     if let Some(source) = source.as_mut() {
         source.validate().await?;
@@ -328,6 +349,14 @@ mod tests {
             assert_eq!(input.sql_quoting_version, SqlQuotingVersion::Legacy);
             assert_eq!(serde_json::to_string(&input).unwrap(), legacy);
         }
+    }
+
+    #[test]
+    fn node_status_is_serialized_only_for_folded_graphs() {
+        let folded = r#"{"query":"SELECT 1","submitted_by":"reader","database":null,"sql_quoting_version":"v1","node_status":{"instance_id":"inst","execution_id":"inst::1","node_ids":["a","t"]}}"#;
+        let input: ExecuteSqlInput = serde_json::from_str(folded).unwrap();
+        assert_eq!(input.node_status.as_ref().unwrap().node_ids, ["a", "t"]);
+        assert_eq!(serde_json::to_string(&input).unwrap(), folded);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::types::{
     is_role_superuser_name, superuser_instances_enabled, FunctionGraph, FunctionNode,
-    SqlQuotingVersion,
+    NodeStatusVersion, SqlQuotingVersion,
 };
 
 /// Activity name for registration and scheduling
@@ -264,11 +264,12 @@ async fn probe_snapshot_visible(
 /// writes anything, so the transaction is always rolled back regardless of
 /// outcome (rollback vs. commit makes no observable difference here; rollback
 /// avoids depending on the connection's default transaction characteristics).
+/// Loads an instance's node rows, and whether `df.nodes.status_details` exists.
 async fn fetch_node_rows(
     pool: &PgPool,
     origin: Option<&crate::origin::Origin>,
     instance_id: &str,
-) -> Result<Vec<sqlx::postgres::PgRow>, sqlx::Error> {
+) -> Result<(Vec<sqlx::postgres::PgRow>, bool), sqlx::Error> {
     const NODES_QUERY: &str = r#"SELECT n.id, n.node_type, n.query, n.result_name,
            n.left_node, n.right_node,
            r.rolname AS submitted_by,
@@ -289,15 +290,29 @@ async fn fetch_node_rows(
     .execute(&mut *tx)
     .await?;
 
-    let rows = sqlx::query(NODES_QUERY)
-        .bind(instance_id)
-        .fetch_all(&mut *tx)
-        .await;
+    // Folded node status needs status_details (0.2.4 and later) to fence late writes.
+    const STATUS_DETAILS_QUERY: &str = r#"SELECT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute
+         WHERE attrelid OPERATOR(pg_catalog.=) 'df.nodes'::pg_catalog.regclass
+           AND attname OPERATOR(pg_catalog.=) 'status_details'
+           AND NOT attisdropped)"#;
+
+    let loaded = async {
+        let rows = sqlx::query(NODES_QUERY)
+            .bind(instance_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let has_status_details = sqlx::query_scalar::<_, bool>(STATUS_DETAILS_QUERY)
+            .fetch_one(&mut *tx)
+            .await?;
+        Ok((rows, has_status_details))
+    }
+    .await;
 
     // Best-effort: this is a read-only transaction, so a rollback failure
     // (e.g. connection already dropped) doesn't change the outcome we report.
     let _ = tx.rollback().await;
-    rows
+    loaded
 }
 
 async fn load_visible_graph(
@@ -338,7 +353,7 @@ async fn load_visible_graph(
         }
     }
 
-    let rows = fetch_node_rows(pool, origin, &instance_id)
+    let (rows, has_status_details) = fetch_node_rows(pool, origin, &instance_id)
         .await
         .map_err(|e| classified_load_graph_error("Failed to load function nodes", e))?;
 
@@ -374,6 +389,11 @@ async fn load_visible_graph(
         root_node_id,
         nodes,
         sql_quoting_version: SqlQuotingVersion::V1,
+        node_status_version: if has_status_details {
+            NodeStatusVersion::Folded
+        } else {
+            NodeStatusVersion::Legacy
+        },
     };
 
     ctx.trace_info(format!(
