@@ -892,6 +892,27 @@ These are not filtered by local RLS or origin database. `PUBLIC EXECUTE` is revo
 access requires a direct administrator grant or
 `df.grant_usage(..., with_grant => true)`. Ordinary usage grants omit this function.
 
+### df.usage_stats (view)
+
+`SELECT stats FROM df.usage_stats` returns one row with a single `jsonb` column,
+even in an empty database. It covers all roles in this installation. Grant
+`SELECT` on the view separately from `df.grant_usage()`; see
+[Database Usage Statistics](../USER_GUIDE.md#database-usage-statistics).
+
+| JSON field | Meaning |
+|---|---|
+| `format_version` | `1`. Readers should ignore additional fields they don't recognize. |
+| `instances.retained` | Number of local instances still present. |
+| `instances.distinct_submitters` | Number of distinct submitting roles among those instances. |
+| `instances.created_last_24h` | Retained instances whose `created_at` falls within the 24 hours ending at statement start. |
+| `instances.by_status` | Counts by stored status: `pending`, `running`, `completed`, `failed`, `cancelled`, and `other` (null or unrecognized). These are display statuses, not engine accounting. |
+| `node_types.<type>.instances` | Distinct retained instances containing at least one node of this type. |
+| `node_types.<type>.nodes` | Total nodes of this type across retained graphs, including skipped branches. |
+
+`node_types` contains only observed types, such as `SQL` or `LOOP`. An absent
+type has zero uses; an empty installation returns `{}` for `node_types`.
+Unrecognized types count toward `OTHER` rather than appearing as new keys.
+
 ---
 
 ## Server Configuration (GUCs)

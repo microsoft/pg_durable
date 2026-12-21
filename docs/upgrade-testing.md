@@ -27,7 +27,7 @@ We never downgrade. Downgrade scripts are not needed.
 1. Install current `.so` and all upgrade SQL files
 2. In a clean test database, run `CREATE EXTENSION pg_durable VERSION '<prev>'` → `ALTER EXTENSION pg_durable UPDATE TO '<current>'`, then capture a schema snapshot
 3. In the same clean test database (after dropping the extension) or in a second clean database, run `CREATE EXTENSION pg_durable` and capture a fresh-install snapshot
-4. Compare schemas: tables, columns, types, constraints, indexes, RLS policies, grants
+4. Compare schemas: tables, columns, view definitions and options, types, constraints, indexes, RLS policies, grants
 
 **What it catches:**
 - Missing DDL in upgrade script (forgotten tables, columns, policies)
@@ -364,6 +364,15 @@ Each schema-changing PR should add a section here documenting what changed,
 what the upgrade script handles, and any backward compatibility considerations.
 
 ### v0.2.9 → v0.2.10 (unreleased)
+
+#### Database usage statistics
+
+Fresh installs and the upgrade script add `df.usage_stats`, a database-wide
+aggregate view over `df.instances` and `df.nodes`. `SELECT` is not granted to
+`PUBLIC` or by `df.grant_usage()`. The new binary never queries the view, so
+older schemas continue to work without runtime detection (B1). Upgrading makes
+existing graphs visible in the counts without migrating data or changing durable
+history (B2). Scenario A compares view definitions and options as well as columns.
 
 #### `df.start()` admission quotas (#139)
 
