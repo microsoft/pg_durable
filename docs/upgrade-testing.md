@@ -447,11 +447,12 @@ history (B2). Scenario A compares view definitions and options as well as column
 - **Replay:** no orchestration code, durable-operation inputs, or continuation
   payloads change. Pruning preserves the current and running executions.
 - **Dependency pair:** pg_durable pins `duroxide` to `=0.2.1` and `duroxide-pg` to
-  `=0.2.0` from crates.io. The provider accepts the `0.2.x` runtime. Internal
-  lifecycle faults can stop the runtime in 0.2.1; ordinary application failures
-  remain local to the operation. This patch adds no PostgreSQL migrations.
-  Validate the real previous-binary
-  lifecycle and worker shutdown when updating the pair.
+  `=0.2.0` from crates.io. The provider accepts the `0.2.x` runtime. An internal
+  fault can permanently stop a runtime in 0.2.1. The worker detects this even
+  during reconciliation, tears down the stopped runtime and starts a replacement
+  after a one-second pause. Ordinary application failures remain local to the
+  operation. The runtime patch adds no PostgreSQL migrations. Validate the real
+  previous-binary lifecycle and worker shutdown when updating the pair.
 - **Pre-release databases:** the published `0027` and `0028` SQL is byte-identical
   to the last development pin (`79870890`). A schema migrated by that pin already
   has the correct prefix; startup applies `0029` and `0030`. Earlier drafts of
