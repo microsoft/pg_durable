@@ -519,16 +519,18 @@ These remain separate review/release considerations, not claims of this feature.
 | Sent HTTP | Prevent pre-send work after shutdown; accepted requests may still complete remotely and require application idempotency. |
 | Churn/scale | Repeated replacement epochs must not accumulate tasks/connections/permits or double execution limits. Exercise more origins than connection slots with unavailable peers. |
 
-The pinned Duroxide 0.1.30 `Runtime::shutdown` retains only outer dispatcher
-handles. A barrier-based live-Tokio reproduction allows a held handler to emit
-an in-process notification after shutdown returns for both `Some(0)` and a
-positive timeout. This proves detached handler lifetime, not SQL/HTTP effects.
-An upstream change should track the complete task tree, signal shutdown on every
-path, prevent new dispatch/acknowledgment after the shutdown boundary, and abort
-and join remaining children before returning. The regression must hold a handler,
-await shutdown, then release the handler barrier and assert no post-stop
-notification, live descendant or acknowledgment. A provider-only bump is not
-a runtime task-ownership fix.
+Duroxide 0.1.30, which pg_durable pinned before 0.2.1, retained only outer
+dispatcher handles in `Runtime::shutdown`. A barrier-based live-Tokio
+reproduction allowed a held handler to emit an in-process notification after
+shutdown returned for both `Some(0)` and a positive timeout. This proved
+detached handler lifetime, not SQL/HTTP effects. Duroxide 0.1.32 made shutdown
+stop every task the runtime spawned, and in 0.2.1 it aborts remaining work and
+waits for all runtime-owned tasks, including lock renewal and activity
+invocation, to release their resources. The barrier regression has not been
+re-run against 0.2.1: it must hold a handler, await shutdown, then release the
+handler barrier and assert no post-stop notification, live descendant or
+acknowledgment. Until it passes, treat the runtime-ownership gate as open. A
+provider-only bump is not a runtime task-ownership fix.
 
 Separately, pg_durable needs owned SQL cancellation/termination and confirmed
 backend drain before it can promise server-side quiescence. Dropping a Rust
