@@ -47,3 +47,11 @@ SELECT pg_catalog.jsonb_build_object(
 ) AS stats
 FROM df.instances;
 REVOKE ALL ON df.usage_stats FROM PUBLIC;
+
+CREATE FUNCTION df.with_policy(
+    "fut" pg_catalog.text,
+    "policy" pg_catalog.jsonb
+) RETURNS pg_catalog.text
+STRICT
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'with_policy_wrapper';

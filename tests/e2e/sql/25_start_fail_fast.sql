@@ -22,10 +22,10 @@ DECLARE
     raised    BOOLEAN := FALSE;
     leftover  BOOLEAN;
 BEGIN
-    -- Save the real readiness version, then break it so the client's readiness
-    -- probe reports "worker not ready" and the engine hand-off fails.
+    -- The prerelease worker published 4 without the full 0.2.0 migration set.
+    -- Its sentinel must not admit new work before the upgraded worker is ready.
     EXECUTE format('SELECT schema_version FROM %I._worker_ready LIMIT 1', dx_schema) INTO orig;
-    EXECUTE format('UPDATE %I._worker_ready SET schema_version = -1', dx_schema);
+    EXECUTE format('UPDATE %I._worker_ready SET schema_version = 4', dx_schema);
 
     -- df.start() should raise. The graph rows it inserted are rolled back with
     -- the surrounding subtransaction when the exception is caught.

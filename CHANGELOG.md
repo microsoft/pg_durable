@@ -6,8 +6,26 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ## [Unreleased]
 
+> **Upgrade:** pg_durable now uses `duroxide` 0.2.1 and `duroxide-pg` 0.2.0
+> from crates.io. Before restarting with the new binary, drain all provider callers,
+> including clients and retention jobs, and allow time and WAL space for the
+> continue-as-new timestamp backfill. Long polling remains off. See the
+> [provider rollout instructions](docs/upgrade-testing.md#http-concurrency-policies).
+> Development stores that already recorded `0029` without `0027`/`0028`
+> still [cannot upgrade in place](docs/upgrade-testing.md#pre-release-provider-databases).
+
 ### Added
 
+- **HTTP execution limits:** `pg_durable.max_http_concurrency` bounds ordinary
+  and multipart HTTP executions together across all origin databases, while
+  `pg_durable.max_activity_concurrency` controls total activity capacity.
+  Both default to two and require a server restart. Capacity-blocked HTTP work
+  stays durably queued without retaining execution or origin-connection slots
+  between admission attempts. Large deferred backlogs can still delay other
+  work; these limits do not guarantee scheduling fairness.
+- **Workflow HTTP policies:** `df.with_policy()` adds lexical concurrency
+  constraints that compose with enclosing scopes and the global ceiling.
+  Policies are shared by branches and loop generations and survive restart.
 - **Heartbeat interval (#444):** `pg_durable.heartbeat_interval` sets how often,
   in seconds, the background worker updates `df._worker_epoch.last_seen_at` and
   checks for `CREATE EXTENSION` and `DROP EXTENSION`. The default of `5` keeps
@@ -21,6 +39,20 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- HTTP permit cleanup no longer panics on inconsistent counters or a poisoned
+  lock. Recovery is logged, existing reservations are retained, and one activity
+  failure does not permanently poison HTTP admission across all databases.
+- PostgreSQL shutdown interrupts runtime startup and readiness-publication I/O
+  rather than waiting on connections to the stopping server.
+- **Runtime faults:** If duroxide stops its runtime after an internal fault, the
+  background worker now starts a new one after a one-second pause.
+- The activity-admission runtime normally resolves activity metadata
+  without rereading execution history on each deferral. Metadata-read failures
+  are handled as infrastructure failures before invoking the activity.
+- The PostgreSQL provider orders worker items by visibility time and then
+  queue ID, so a saturated deferred HTTP backlog yields to already-ready SQL,
+  graph-loading, and status work. Worker readiness version `5` gates the complete
+  provider migration set through `0030`.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
@@ -35,6 +67,11 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   work. Finish workflows submitted as that role before upgrading the binary
   or switching worker identities; their user steps are rejected on resume.
   No new extension schema is required.
+- `df.start()` now checks the submitter's HTTP function privileges before
+  persisting or enqueueing any workflow, including raw JSON and untaken branches.
+  URL/endpoint and ordinary/multipart overloads retain their separate grants.
+  Both transaction modes reject missing privileges with SQLSTATE `42501`.
+  Execution-time checks remain in place for later revocation and older workflows.
 - **Start admission quotas (#139):** `df.max_concurrent_per_user` (default
   `100`) and `df.max_instances_per_user` (default `10000`) limit active and
   retained instances per submitting role and origin database. Both are
