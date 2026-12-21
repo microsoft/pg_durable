@@ -12,8 +12,8 @@
 #   A — Idle worker:  worker ready, no running functions, clean stop
 #   B — Active work:  worker mid-execution, clean stop
 #   C — Rapid cycle:  back-to-back stop/start to detect postmaster.pid conflicts
-#   D — Starting up:  stop while the worker is paused before provider
-#                     construction, and again before epoch revalidation
+#   D — Starting up:  stop before worker pool connection, provider
+#                     construction, and epoch revalidation
 #
 # Builds with the `test-hooks` feature for Scenario D's pauses. The hooks do
 # nothing unless their environment variables are set.
@@ -117,13 +117,11 @@ pg_durable.enable_superuser_instances = on
 EOF
 }
 
-# Start the server. The optional arguments pause the worker for that many
-# milliseconds just before it constructs its provider ($1) or just before it
-# revalidates its epoch after initialization ($2); the postmaster, and thus the
-# worker, inherits the hooks' environment variables from this shell.
+# The postmaster passes these optional startup pauses (in ms) to the worker.
 start_server() {
-    PG_DURABLE_TEST_PAUSE_BEFORE_PROVIDER_MS="${1:-}" \
-    PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS="${2:-}" \
+    PG_DURABLE_TEST_PAUSE_BEFORE_POOL_MS="${1:-}" \
+    PG_DURABLE_TEST_PAUSE_BEFORE_PROVIDER_MS="${2:-}" \
+    PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS="${3:-}" \
         "$PG_CTL" -D "$DATA_DIR" -l "$LOG_FILE" start >/dev/null 2>&1
     local attempts=0
     until "$PG_ISREADY" -h localhost -p "$PG_PORT" -U postgres -q >/dev/null 2>&1; do
@@ -331,17 +329,18 @@ done
 info ""
 info "=== Scenario D: stop during worker startup ($CYCLES cycles per pause point) ==="
 
-# Scenario C leaves the extension created, so each restart goes straight to
-# runtime initialization. Without prompt handling, a stop during the first pause
-# waits out the provider's 30 s connection timeout, and a stop during the second
-# waits 5 s for each worker query that follows.
+# Scenario C leaves the extension installed. A stop during startup can wait
+# out a 5 s worker pool timeout, the provider's 30 s timeout, or 5 s per query.
 STARTUP_PAUSE_MS=5000
-for point in provider ready; do
-    if [ "$point" = provider ]; then
-        pauses=("$STARTUP_PAUSE_MS" "")
+for point in pool provider ready; do
+    if [ "$point" = pool ]; then
+        pauses=("$STARTUP_PAUSE_MS" "" "")
+        where="before worker pool connection"
+    elif [ "$point" = provider ]; then
+        pauses=("" "$STARTUP_PAUSE_MS" "")
         where="before provider construction"
     else
-        pauses=("" "$STARTUP_PAUSE_MS")
+        pauses=("" "" "$STARTUP_PAUSE_MS")
         where="before epoch revalidation"
     fi
 
@@ -357,7 +356,7 @@ for point in provider ready; do
             fail "Scenario D ($where) cycle $cycle: server did not start"
             continue
         fi
-        if ! wait_for_log "TEST hook — pausing" "$LOG_MARK" 30; then
+        if ! wait_for_log "TEST hook — pausing ${STARTUP_PAUSE_MS}ms $where" "$LOG_MARK" 30; then
             fail "Scenario D ($where) cycle $cycle: worker never reached the pause (is the test-hooks feature enabled?)"
             continue
         fi

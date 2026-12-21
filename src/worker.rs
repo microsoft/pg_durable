@@ -92,15 +92,15 @@ async fn wait_for_shutdown() {
     }
 }
 
-/// Runs a worker query unless PostgreSQL requests shutdown first, in which case
+/// Runs a sqlx operation unless PostgreSQL requests shutdown first, in which case
 /// it fails with `PoolClosed`. A shutting-down server refuses new connections,
 /// and sqlx retries them until the pool's acquire timeout, which would otherwise
 /// hold up the worker's exit.
 async fn unless_shutdown<T>(
-    query: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+    operation: impl std::future::Future<Output = Result<T, sqlx::Error>>,
 ) -> Result<T, sqlx::Error> {
     tokio::select! {
-        result = query => result,
+        result = operation => result,
         _ = wait_for_shutdown() => Err(sqlx::Error::PoolClosed),
     }
 }
@@ -453,13 +453,18 @@ async fn connect_worker_pool(
     let url = crate::types::connection_url_with_application_name(database_url, application_name);
     let mut delay = Duration::from_secs(1);
     while !is_shutdown_requested() {
-        match sqlx::postgres::PgPoolOptions::new()
+        test_pause(
+            "PG_DURABLE_TEST_PAUSE_BEFORE_POOL_MS",
+            "before worker pool connection",
+        )
+        .await;
+        let connect = sqlx::postgres::PgPoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(5))
-            .connect(&url)
-            .await
-        {
+            .connect(&url);
+        match unless_shutdown(connect).await {
             Ok(pool) => return Some(pool),
+            Err(_) if is_shutdown_requested() => break,
             Err(error) => log!(
                 "pg_durable: failed to create {application_name} pool (will retry in {}s): {error}",
                 delay.as_secs()
@@ -477,6 +482,9 @@ async fn connect_worker_pool(
 /// integer, sleep that many milliseconds, or until shutdown is requested, at a
 /// fixed point of worker startup:
 ///
+/// - `PG_DURABLE_TEST_PAUSE_BEFORE_POOL_MS`, after the retry loop's shutdown
+///   check, lets `scripts/test-shutdown.sh` stop the server just as the worker
+///   attempts to connect its first pool.
 /// - `PG_DURABLE_TEST_PAUSE_BEFORE_PROVIDER_MS`, just before provider
 ///   construction, lets `scripts/test-shutdown.sh` request a shutdown while the
 ///   worker is initializing.
