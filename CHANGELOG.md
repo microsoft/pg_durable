@@ -44,6 +44,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   failure does not permanently poison HTTP admission across all databases.
 - PostgreSQL shutdown interrupts runtime startup and readiness-publication I/O
   rather than waiting on connections to the stopping server.
+- **Runtime faults:** If duroxide stops its runtime after an internal fault, the
+  background worker now starts a new one after a one-second pause.
 - The activity-admission runtime normally resolves activity metadata
   without rereading execution history on each deferral. Metadata-read failures
   are handled as infrastructure failures before invoking the activity.

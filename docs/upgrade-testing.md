@@ -407,8 +407,11 @@ some drafts used the same number for different SQL.
   and [duroxide-pg 0.2.0](https://github.com/microsoft/duroxide-pg/releases/tag/v0.2.0)
   crates. The runtime supports nonblocking admission without changing persisted
   event or work-item formats. The 0.2.1 runtime catches panics when dropping an
-  activity future or its admission guard; internal lifecycle faults can still
-  stop the runtime. This runtime-only patch adds no PostgreSQL migrations.
+  activity future or its admission guard. An internal fault can still stop a
+  runtime permanently. The worker detects this even during reconciliation,
+  tears down the stopped runtime and starts a replacement after a one-second
+  pause. The replacement uses the same HTTP concurrency budget. This runtime-only
+  patch adds no PostgreSQL migrations.
   The worker's `ApplyAll` installs provider SQL in the control database at
   startup, independently of `ALTER EXTENSION UPDATE`.
   Backends remain `VerifyOnly`. They require worker readiness `5`: the old
