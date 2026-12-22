@@ -2,7 +2,7 @@
 
 **Durable SQL Functions for PostgreSQL**
 
-pg_durable is a PostgreSQL extension that brings durable, fault-tolerant function execution directly into your database. Define durable SQL functions using a SQL-native DSL, and let the extension handle persistence, retries, and scheduling.
+pg_durable is a PostgreSQL extension for durable SQL workflows. Define steps in SQL, and the extension schedules them and records their progress in PostgreSQL.
 
 ---
 
@@ -154,10 +154,42 @@ its local installation. Use it in the database where the function was started to
 
 ### Durability
 
-Functions are persisted to disk. If PostgreSQL crashes:
-- Completed steps are not re-executed
-- In-progress steps resume from the last checkpoint
-- Pending steps execute when the server restarts
+After a restart, pg_durable reuses step results recorded in the workflow's
+history. SQL and HTTP steps have **at-least-once delivery**. A SQL statement
+can commit, or an HTTP service can accept a request, before the worker records
+the result. If the worker stops in between, the whole step can run again.
+Two attempts can even overlap.
+
+Once a SQL or HTTP failure is recorded, pg_durable does **not**
+automatically retry the step. If you want another attempt after a failure,
+specify that in your workflow.
+
+#### Make side effects idempotent
+
+Give each logical operation a key that stays the same across attempts. For
+example, to log one event per workflow, pair `{sys_instance_id}` with a
+constant identifying the step. Let PostgreSQL enforce uniqueness in the
+same statement that writes the event:
+
+```sql
+CREATE TABLE public.workflow_events (
+    instance_id text NOT NULL,
+    event text NOT NULL,
+    UNIQUE (instance_id, event)
+);
+
+SELECT df.start(
+    'INSERT INTO public.workflow_events (instance_id, event)
+     VALUES (''{sys_instance_id}'', ''started'')
+     ON CONFLICT (instance_id, event) DO NOTHING'
+);
+```
+
+Don't check for an existing row and then insert it: two attempts can both
+see no row. For a loop, include a stable item key if each item needs its own
+event. Use a business key instead of an instance ID to deduplicate across
+workflow starts or after instance history expires. A step that calls
+`df.start()` can itself start more than one workflow.
 
 ### Graph Construction
 
@@ -1228,6 +1260,12 @@ storage and endpoint-managed OAuth token acquisition are separate capabilities.
 
 ### Error Handling
 
+An HTTP service can act on a request before pg_durable records the response.
+If the service supports an idempotency key, send the same key on every
+attempt, for example `Idempotency-Key: {sys_instance_id}-notify` for one
+notification per instance. [Redelivery](#durability) is possible even though
+retrying a reported failure is up to your workflow.
+
 - **2xx responses**: Success - `ok` is `true`
 - **4xx responses**: Returned to user (not a failure) - handle in workflow
 - **5xx responses**: Activity fails and may be retried
@@ -1850,7 +1888,7 @@ SELECT df.start(
 Each loop iteration advances via *continue-as-new*, which restarts the loop with fresh state while preserving durability. Where that restart happens depends on whether the loop is the **root** of the function:
 
 - A fail-fast **root loop** (the function graph's outermost node, e.g. `df.start(df.loop(...))` or `df.start(@> 'SELECT work()')`) runs inline on the function's own orchestration. There is no surrounding work to preserve, so each iteration simply restarts the function. The `@>` operator does not make a loop root by itself: `df.seq('SELECT setup()', @> 'SELECT work()')` is non-root because the sequence is the graph root.
-- A fail-fast **non-root loop** (a loop with prefix/suffix nodes, or one nested inside a `df.if()`, JOIN (`&`), or RACE (`|`) branch) runs as its own **child sub-orchestration**. Only the loop body restarts on each iteration — any work *before* the loop runs exactly once and is never re-executed, and a loop nested in a parallel branch gets its own durable instance.
+- A fail-fast **non-root loop** (a loop with prefix/suffix nodes, or one nested inside a `df.if()`, JOIN (`&`), or RACE (`|`) branch) runs as its own **child sub-orchestration**. Starting a new iteration repeats the loop body, not the steps before the loop. Those steps still have [at-least-once delivery](#durability).
 - Fail-fast iterations execute inline within whichever orchestration hosts the loop. Explicit `continue_on_failure => false` keeps this placement; it does not force a non-root loop into the function's root orchestration.
 - A loop with `continue_on_failure => true` runs every body iteration in a child orchestration. After a successful body iteration, the child's results are merged into the parent result map before the optional condition is evaluated. After any error returned by a body SQL, HTTP, or multipart activity, the condition is skipped and the loop parent proceeds to the next iteration. Condition failures and unrecognized child, graph, protocol, orchestration, or runtime failures remain fatal.
 
