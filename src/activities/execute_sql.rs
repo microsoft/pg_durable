@@ -49,6 +49,7 @@ use duroxide::ActivityContext;
 use pgrx::pg_sys;
 use serde::{Deserialize, Serialize};
 use sqlx::{Column, Executor, Row, Statement, TypeInfo, ValueRef};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -371,7 +372,14 @@ async fn execute_query(
         ctx.trace_info(&message);
         message
     })?;
+    let mut labels = HashSet::with_capacity(statement.columns().len());
     for column in statement.columns() {
+        if !labels.insert(column.name()) {
+            return Err(format!(
+                "Duplicate result column label '{}'. Use distinct aliases in SELECT or RETURNING.",
+                column.name()
+            ));
+        }
         result_type(column)?;
     }
     match sqlx::query(query).fetch_all(conn).await {

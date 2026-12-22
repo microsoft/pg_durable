@@ -449,6 +449,33 @@ BEGIN
 END $$;
 
 DROP TABLE _t10;
+
+-- A JSON row cannot distinguish two values with the same label. In a
+-- condition the second value must never replace the first column's decision.
+CREATE TEMP TABLE _duplicates AS
+SELECT df.start(statement) AS id FROM (VALUES
+    ('DELETE FROM test_typed_queue RETURNING false AS decision, 1 AS decision'),
+    ('SELECT 1 AS decision, 2 AS decision WHERE false')
+) AS cases(statement);
+DO $$
+DECLARE
+    inst_id text;
+    state text;
+BEGIN
+    FOR inst_id IN SELECT id FROM _duplicates LOOP
+        state := df.await_instance(inst_id);
+        IF state IS DISTINCT FROM 'failed' OR NOT EXISTS (
+            SELECT FROM df.instance_nodes(inst_id)
+            WHERE status = 'failed' AND result LIKE '%Duplicate result column label%decision%'
+        ) THEN
+            RAISE EXCEPTION 'TEST FAILED [duplicate labels]: %', inst_id;
+        END IF;
+    END LOOP;
+    IF (SELECT count(*) FROM test_typed_queue) <> 1 THEN
+        RAISE EXCEPTION 'TEST FAILED [duplicate labels]: DELETE committed';
+    END IF;
+END $$;
+DROP TABLE _duplicates;
 DROP TABLE test_typed_queue;
 
 -- ===========================================================================
