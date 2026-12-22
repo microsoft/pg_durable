@@ -3418,24 +3418,38 @@ satellite also creates a new installation identity.
 
    ```sh
    pg_dump --format=custom --exclude-schema=_duroxide --file=control.dump --dbname=postgres
+   pg_restore --list control.dump > control.list
    ```
 
-3. On the destination, install and [preload pg_durable](#prerequisites)
-   and provision the required roles. Restore into an empty control database
-   **without** pre-creating the extension. The example assumes `postgres`
-   is the control database on each server.
+3. Inspect `control.list` before restoring. `pg_dump` can retain privileges
+   on the extension-owned schema even when you exclude its contents. If
+   the source used `duroxide` and the destination will create `_duroxide`,
+   comment out the obsolete `ACL - SCHEMA duroxide` entry by putting `;`
+   at the start of that line. Otherwise the restore can fail when it tries
+   to grant privileges on a schema that no longer exists. Keep other grants.
+4. Copy `control.dump` and `control.list` to the destination. Install
+   pg_durable and provision the required roles before
+   [preloading the extension and restarting PostgreSQL](#prerequisites).
+   Restore into an empty control database **without** pre-creating the
+   extension. The example assumes `postgres` is the control database on
+   each server.
 
    ```sh
-   pg_restore --single-transaction --dbname=postgres control.dump
+   pg_restore --single-transaction --use-list=control.list --dbname=postgres control.dump
    ```
 
    The single transaction keeps `CREATE EXTENSION` invisible to the worker
    until the restore commits. Otherwise the worker can start migrations
    while `pg_restore` is still creating objects.
-4. [Check that the control worker is running](#worker-liveness). Restore each satellite from
-   its own dump using `--single-transaction`; satellites have no engine
-   schema to exclude. Check grants, reapply variables as their owners, and
-   start new workflows as needed. The old instances are not restored.
+5. If you use a [dedicated worker role](#dedicated-worker-role), restore its
+   metadata grants, `CONNECT` and `CREATE` on the control database, and
+   ownership of the destination provider schema (`_duroxide` on a fresh
+   install). The worker needs these privileges to initialize. Do not repeat
+   `CREATE EXTENSION`.
+6. [Check that the control worker is running](#worker-liveness). Restore
+   each satellite from its own dump using `--single-transaction`; satellites
+   have no engine schema to exclude. Check grants, reapply variables as their
+   owners, and start new workflows as needed. The old instances are not restored.
 
 ---
 
