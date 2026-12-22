@@ -285,6 +285,10 @@ fn decode_column(
             Ok(serde_json::Value::String(date.to_string()))
         }
         ResultType::Json => match row.try_get::<Option<serde_json::Value>, _>(index) {
+            Ok(Some(v)) if type_name == "JSON" && super::json_contains_nul(&v) => Err(format!(
+                "JSON column '{col_name}' contains U+0000, which PostgreSQL jsonb cannot store. \
+                 The statement may already have committed."
+            )),
             Ok(Some(v)) => Ok(v),
             Ok(None) => Ok(serde_json::Value::Null),
             Err(e) => Err(format!("Failed to decode JSON column '{col_name}': {e}")),
@@ -313,6 +317,12 @@ pub(crate) async fn execute_in_origin(
 ) -> Result<String, String> {
     let input: ExecuteSqlInput =
         serde_json::from_str(&input_json).map_err(|e| format!("Invalid execute_sql input: {e}"))?;
+
+    if input.query.contains('\0') {
+        return Err(
+            "SQL contains U+0000 after substitution; PostgreSQL text cannot contain NUL".into(),
+        );
+    }
 
     ctx.trace_info(format!(
         "Executing SQL as '{}'{}{}",

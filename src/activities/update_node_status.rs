@@ -101,10 +101,16 @@ fn push_status_update<'a>(
     if let Some(res) = result {
         let json_result = serde_json::from_str::<serde_json::Value>(res)
             .unwrap_or_else(|_| serde_json::Value::String(res.to_string()));
-        update
-            .push(", result = ")
-            .push_bind(json_result)
-            .push("::pg_catalog.jsonb");
+        if super::json_contains_nul(&json_result) {
+            // A recorded result or a non-SQL node can still contain NUL. Bind
+            // no result rather than aborting the transaction that stamps it.
+            update.push(", result = NULL");
+        } else {
+            update
+                .push(", result = ")
+                .push_bind(json_result)
+                .push("::pg_catalog.jsonb");
+        }
     } else if !matches!(status, "completed" | "failed") {
         // When marking as non-terminal, clear any stale result from a previous
         // transition to satisfy nodes_result_status_chk
@@ -287,6 +293,18 @@ mod tests {
     fn preserves_result_for_terminal_status_without_replacement() {
         assert!(!status_update_sql("completed", None).contains("result = NULL"));
         assert!(!status_update_sql("failed", None).contains("result = NULL"));
+    }
+
+    #[test]
+    fn drops_only_results_with_decoded_nuls() {
+        for status in ["completed", "failed"] {
+            for result in [r#"{"a":["\u0000"]}"#, r#"[{"\u0000":1}]"#, "raw\0text"] {
+                assert!(status_update_sql(status, Some(result)).contains("result = NULL"));
+            }
+            assert!(
+                !status_update_sql(status, Some(r#"{"a":"\\u0000"}"#)).contains("result = NULL")
+            );
+        }
     }
 
     #[test]
