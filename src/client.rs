@@ -415,6 +415,28 @@ pub(crate) fn reserve_submission_id(
     })
 }
 
+/// Admission and accounting cleanup must agree about when a submission's
+/// engine ID is free. Dispatch replaces queued work with state atomically.
+pub(crate) fn no_engine_work_for_submission(schema: &str) -> String {
+    [
+        "instances",
+        "executions",
+        "history",
+        "orchestrator_queue",
+        "worker_queue",
+        "instance_locks",
+    ]
+    .iter()
+    .map(|table| {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM {schema}.{table} AS work
+             WHERE work.instance_id OPERATOR(pg_catalog.=) submission.instance_id)"
+        )
+    })
+    .collect::<Vec<_>>()
+    .join(" AND ")
+}
+
 async fn reserve_submission_transaction(
     pool: &sqlx::PgPool,
     schema: &str,
@@ -430,9 +452,14 @@ async fn reserve_submission_transaction(
         crate::origin::configure_metadata_transaction(&mut tx)
             .await
             .map_err(|e| format!("Failed to configure durable submission: {e}"))?;
+        // A workflow that predates the ledger can still own this ID even
+        // after its submitting transaction rolled back.
+        let no_work = no_engine_work_for_submission(schema);
         sqlx::query_scalar::<_, String>(&format!(
             "INSERT INTO {schema}._submissions (instance_id, origin, submitted_by)
-             VALUES ($1, $2, $3::pg_catalog.int8::pg_catalog.oid)
+             SELECT submission.instance_id, $2, $3::pg_catalog.int8::pg_catalog.oid
+             FROM (VALUES ($1::pg_catalog.text)) AS submission(instance_id)
+             WHERE {no_work}
              ON CONFLICT (instance_id) DO NOTHING RETURNING instance_id"
         ))
         .bind(instance_id)
@@ -697,6 +724,8 @@ mod tests {
         const ROLLED_BACK: &str = "c4270001";
         const LOCAL_COLLISION: &str = "c4270002";
         const AVAILABLE: &str = "c4270003";
+        const LEGACY_ROOT: &str = "c4270005";
+        const LEGACY_QUEUE: &str = "c4270006";
         let admin = Spi::get_one::<String>("SELECT current_user::text")
             .unwrap()
             .unwrap();
@@ -765,7 +794,26 @@ mod tests {
                 .execute(&mut *caller_tx),
         )
         .unwrap();
-        let mut candidates = [ROLLED_BACK, LOCAL_COLLISION, AVAILABLE].into_iter();
+        rt.block_on(
+            sqlx::query(
+                "INSERT INTO quota_reservation_test.instances(instance_id,orchestration_name,created_at,updated_at)
+                 VALUES ($1,'legacy',now(),now())",
+            ).bind(LEGACY_ROOT).execute(pool),
+        ).unwrap();
+        rt.block_on(
+            sqlx::query(
+                "INSERT INTO quota_reservation_test.orchestrator_queue(instance_id,work_item,created_at,visible_at)
+                 VALUES ($1,'{}',now(),now())",
+            ).bind(LEGACY_QUEUE).execute(pool),
+        ).unwrap();
+        let draws = [
+            ROLLED_BACK,
+            LOCAL_COLLISION,
+            LEGACY_ROOT,
+            LEGACY_QUEUE,
+            AVAILABLE,
+        ];
+        let mut candidates = draws.into_iter();
         let mut reservation = None;
         let mut attempted = Vec::new();
         let id = crate::dsl::pick_id_with_retry(
@@ -799,11 +847,11 @@ mod tests {
                     Ok(false)
                 }
             },
-            3,
+            draws.len(),
         )
         .unwrap();
         assert_eq!(id, AVAILABLE);
-        assert_eq!(attempted, [ROLLED_BACK, LOCAL_COLLISION, AVAILABLE]);
+        assert_eq!(attempted, draws);
         reservation
             .unwrap()
             .enqueue("quota-test", "replacement")
@@ -833,7 +881,7 @@ mod tests {
             let queue_count: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM quota_reservation_test.orchestrator_queue",
             ).fetch_one(pool).await.unwrap();
-            assert_eq!(queue_count, 2);
+            assert_eq!(queue_count, 3);
             let local_count: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM df.instances WHERE id = ANY($1)",
             ).bind(&[ROLLED_BACK, LOCAL_COLLISION, AVAILABLE]).fetch_one(&mut caller).await.unwrap();

@@ -402,6 +402,8 @@ history (B2). Scenario A compares view definitions and options as well as column
   The enqueue WorkItem and orchestration input are unchanged.
   ID allocation reserves the ledger key before the local instance row and retries
   collisions in either store, including IDs retained after caller rollback.
+  Reservation also checks for engine records or queued work that predate the
+  ledger, using the same absence check as accounting cleanup.
   The ledger transaction stays uncommitted until enqueue; local persistence
   failures release the reservation without leaving a charge or queue item.
   Pre-upgrade orphans that already lost their `df` identity cannot be attributed
