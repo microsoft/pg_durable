@@ -505,7 +505,8 @@ IDs are internally namespaced; callers continue to pass the short local ID.
 
 ### df.start(fut [, label] [, database] [, transaction_mode])
 
-Starts a durable function.
+Queues a durable function and returns a local instance ID. The engine
+registers the instance on first dispatch, not when the start is queued.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
@@ -679,15 +680,7 @@ FROM df.list_instances(NULL, 100, 'nightly-report');
 SELECT * FROM df.list_instances(NULL, 50, NULL, '323032362d...');
 ```
 
-> **Visibility:** Both overloads omit rows without engine metadata. `df.start()`
-> queues the work; the engine registers the instance on first dispatch. While
-> the worker is down or backlogged, check `df.status(id)` or query `df.instances`
-> directly for pending starts.
->
-> **Pagination:** The cursor advances over `df.instances` before these omissions.
-> An empty page has no `next_cursor` even if more pages exist. Retry the same
-> page after dispatch. Pass cursors back verbatim; a malformed `after_cursor`
-> raises an error.
+> **Pagination note:** `next_cursor` is computed over `df.instances` (the authoritative, RLS-filtered set) independently of the per-row execution-metadata lookup, so it normally advances correctly. In a brief start-up window an instance can exist in `df.instances` before its execution metadata is queryable; such a row is omitted from the current page. Edge case: if *every* row of a non-final page is omitted this way, that page returns zero rows and you cannot read `next_cursor` (it is carried on each row) — retry shortly. A malformed `after_cursor` raises an error; always pass a `next_cursor` value back verbatim.
 
 ---
 

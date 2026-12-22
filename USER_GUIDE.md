@@ -206,6 +206,10 @@ SELECT df.start('SELECT 1' ~> 'SELECT 2');
 
 ### Transaction Semantics
 
+`df.start()` queues a workflow and returns its local ID. The engine registers
+the instance on first dispatch, not at submission. Use `df.status(id)` to
+check the local row even if the worker hasn't picked up the start yet.
+
 By default `df.start()` participates in the **caller's transaction**: the
 instance and its graph are written via the caller's session, so if the caller's
 transaction rolls back, the durable function is rolled back with it and never
@@ -2337,12 +2341,6 @@ Submission, signal and cancellation operations also retain their strict errors.
 
 `df.list_instances` has two overloads, selected by argument count: a **basic** form (0–2 args) returning 6 columns, and a **paginated** form (3–4 args) returning 9 columns (adding `created_at`, `completed_at`, `next_cursor`). To reach the paginated form, pass at least three arguments, using `NULL` for filters you want to skip.
 
-`df.start()` queues work. The engine registers the instance on first
-dispatch, not at submission. Until then, both overloads omit
-the instance, even if its row is visible in `df.instances`. This can last
-as long as the worker is down or backlogged. Use `df.status(id)` to check
-a known ID.
-
 ```sql
 -- Basic overload (6 columns: instance_id, label, function_name, status, execution_count, output)
 
@@ -2385,10 +2383,7 @@ FROM df.list_instances(NULL, 50, NULL, '323032362d...');
 
 Filters (`status_filter`, `label_filter`) are sticky across pages — keep passing the same filter values along with the cursor. The cursor is opaque; pass it back verbatim. A malformed cursor raises an error rather than silently restarting from page 1.
 
-> **Note:** The cursor advances over `df.instances` before rows without
-> engine metadata are omitted. If every row on a page is omitted, the page
-> returns no rows and no `next_cursor`, even if more pages exist. Retry the
-> same page after the worker catches up.
+> **Note:** `next_cursor` advances over `df.instances` independently of the per-row execution-metadata lookup. In a brief start-up window a freshly-submitted instance can appear in `df.instances` before its execution metadata is queryable and is omitted from that page; in the rare case where *every* row of a non-final page is omitted, the page returns zero rows (so `next_cursor` can't be read) — retry shortly.
 
 > **Page-size limit:** `limit_count` is capped by the `pg_durable.list_instances_max_limit` GUC (default `1000`). A request for more rows than the cap raises an error instead of being silently truncated — lower `limit_count` or use the paginated overload (`after_cursor`/`next_cursor`) for larger result sets. A superuser can raise the cap at runtime (`ALTER SYSTEM SET pg_durable.list_instances_max_limit = …; SELECT pg_reload_conf();`); by default ordinary callers cannot change it. See [docs/api-reference.md](docs/api-reference.md#pg_durablelist_instances_max_limit).
 
