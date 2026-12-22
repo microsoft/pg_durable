@@ -345,10 +345,8 @@ async fn store_response(
         .commit()
         .await
         .map_err(|error| sink_error("commit", error))?;
-    connection
-        .close()
-        .await
-        .map_err(|error| sink_error("connection close", error))?;
+    // This connection is dedicated to the write. Drop it without another
+    // fallible await: cleanup cannot invalidate an acknowledged commit.
     Ok(StoredResponse {
         table,
         key,
