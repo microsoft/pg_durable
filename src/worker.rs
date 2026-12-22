@@ -145,6 +145,9 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
     // initialization (migrations, provider construction, dispatcher startup).
     const STALE_RUNTIME_RETRY_INTERVAL: Duration = Duration::from_secs(1);
     let heartbeat_interval = get_heartbeat_interval();
+    // Startup retries and runtime replacement must not postpone a pending scan.
+    let mut next_reconcile =
+        tokio::time::Instant::now() + get_reconcile_interval().min(Duration::from_secs(60));
 
     let pg_conn_str = postgres_connection_string();
     log!(
@@ -197,10 +200,6 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
     };
 
     let mut readiness_retry_interval = INIT_RETRY_INTERVAL;
-    // Runtime replacement must not postpone a pending scan. Don't make a
-    // restarted worker wait out a long idle interval before its first pass.
-    let mut next_reconcile =
-        tokio::time::Instant::now() + get_reconcile_interval().min(Duration::from_secs(60));
     loop {
         if is_shutdown_requested() {
             log!("pg_durable: shutdown requested, exiting");
