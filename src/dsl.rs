@@ -1706,36 +1706,30 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
 pub fn cancel(instance_id: &str, reason: default!(&str, "'Cancelled by user'")) -> String {
     use crate::client::cancel_durable_function;
 
-    // Ownership check: SPI goes through RLS, so this returns false for
-    // non-owned instances (the row is invisible to the calling user).
-    let exists: bool = Spi::get_one_with_args(
-        "SELECT EXISTS(SELECT 1 FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1)",
+    // Serialize with the final status write before sending a request on the
+    // engine's separate connection. RLS hides instances owned by other roles.
+    let terminal = Spi::get_one_with_args::<bool>(
+        "SELECT (SELECT COALESCE(status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled']), false)
+                 FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1 FOR UPDATE)",
         &[instance_id.into()],
     )
-    .ok()
-    .flatten()
-    .unwrap_or(false);
-    if !exists {
-        pgrx::error!("Instance not found or access denied: {}", instance_id);
-    }
+    .unwrap_or_else(|e| pgrx::error!("Failed to lock instance for cancellation: {e}"))
+    .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {instance_id}"));
 
-    if let Err(e) = cancel_durable_function(instance_id, reason) {
-        return format!("Failed to cancel: {e}");
+    if !terminal {
+        cancel_durable_function(instance_id, reason)
+            .unwrap_or_else(|e| pgrx::error!("Failed to cancel: {e}"));
+        let updated = Spi::get_one_with_args::<bool>(
+            "UPDATE df.instances SET status = 'cancelled', updated_at = pg_catalog.now()
+             WHERE id OPERATOR(pg_catalog.=) $1
+             RETURNING status OPERATOR(pg_catalog.=) 'cancelled'",
+            &[instance_id.into()],
+        )
+        .unwrap_or_else(|e| pgrx::error!("Failed to update instance status: {e}"));
+        if updated != Some(true) {
+            pgrx::error!("Failed to mark instance {instance_id} cancelled");
+        }
     }
-
-    // Update the instance status to 'cancelled' via SPI only when the instance is not
-    // already in a terminal state.  This prevents two bugs:
-    // 1. Overwriting a 'completed' or 'failed' instance that finished before the cancel
-    //    signal was processed by duroxide.
-    // 2. Calling df.cancel twice in a row (idempotent by guard).
-    // User has column-level UPDATE on (status, updated_at) with RLS restricting to own rows.
-    Spi::run_with_args(
-        "UPDATE df.instances SET status = 'cancelled', updated_at = pg_catalog.now() \
-         WHERE id OPERATOR(pg_catalog.=) $1 \
-           AND status OPERATOR(pg_catalog.<>) ALL (ARRAY['completed', 'failed', 'cancelled'])",
-        &[instance_id.into()],
-    )
-    .unwrap_or_else(|e| warning!("Failed to update instance status: {e}"));
 
     format!("Instance {instance_id} cancelled: {reason}")
 }

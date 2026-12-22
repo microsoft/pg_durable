@@ -89,6 +89,7 @@ def cancel_instances(variables):
         "SELECT coalesce(json_agg(id), '[]'::json) FROM df.instances "
         "WHERE label = :'run_label' AND lower(status) IN ('pending', 'running');", variables,
     ))
+    # psql raises on current builds. Older servers return hand-off failures as text.
     if remaining or any(response["result"].startswith("Failed to cancel:") for response in responses):
         raise RuntimeError(f"Benchmark cancellation failed: responses={responses}, active_instances={remaining}")
 

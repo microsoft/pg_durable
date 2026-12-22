@@ -595,7 +595,11 @@ df.signal('a1b2c3d4', 'approval', '{"approved": true}')
 
 ### df.cancel(instance_id [, reason])
 
-Cancels a running instance.
+Requests cancellation of a pending or running instance. `df.cancel()` locks
+the instance row until the calling transaction ends. If the instance is
+already terminal, the call returns the usual confirmation without sending
+another request or changing the outcome. A failed hand-off to the engine
+raises an SQL error.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|

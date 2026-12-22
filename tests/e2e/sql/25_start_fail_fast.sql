@@ -15,11 +15,13 @@
 -- restored inside one DO block so a mid-test failure never leaves the server
 -- wedged for later tests.
 
+CREATE TEMP TABLE _ff_cancel AS SELECT df.start(df.sleep(300), 'fail-fast-cancel') AS id;
 DO $$
 DECLARE
     dx_schema TEXT := df.duroxide_schema();
     orig      INT;
     raised    BOOLEAN := FALSE;
+    cancel_error TEXT;
     leftover  BOOLEAN;
 BEGIN
     -- Save the real readiness version, then break it so the client's readiness
@@ -36,6 +38,11 @@ BEGIN
     END;
 
     leftover := EXISTS (SELECT 1 FROM df.instances WHERE label = 'fail-fast-probe');
+    BEGIN
+        PERFORM df.cancel((SELECT id FROM _ff_cancel));
+    EXCEPTION WHEN OTHERS THEN
+        cancel_error := SQLERRM;
+    END;
 
     -- Restore readiness BEFORE asserting so a failed assertion never leaves the
     -- worker marked not-ready for subsequent tests.
@@ -47,12 +54,18 @@ BEGIN
     IF leftover THEN
         RAISE EXCEPTION 'TEST FAILED [fail_fast]: df.start() left a committed instance row after a failed start';
     END IF;
+    IF cancel_error IS NULL OR cancel_error NOT LIKE 'Failed to cancel:%not yet initialized%'
+        OR COALESCE(df.status((SELECT id FROM _ff_cancel)), '') NOT IN ('pending', 'running') THEN
+        RAISE EXCEPTION 'TEST FAILED [fail_fast]: cancellation hand-off failure: %', cancel_error;
+    END IF;
 
     RAISE NOTICE 'PASSED [fail_fast]: df.start() aborted and committed no instance row';
 END $$;
 
 -- Sanity: with readiness restored, a normal df.start() still works end-to-end.
 SELECT public._e2e_wait_for_worker_ready(30);
+SELECT df.cancel(id) FROM _ff_cancel;
+DROP TABLE _ff_cancel;
 
 CREATE TEMP TABLE _ff_state (instance_id TEXT);
 INSERT INTO _ff_state SELECT df.start('SELECT 1', 'fail-fast-ok');

@@ -3622,8 +3622,21 @@ mod tests {
                 .unwrap()
                 .expect("df.start() should return an instance_id when GUC is on");
         assert!(!instance_id.is_empty(), "instance_id should not be empty");
-        // Cancel immediately so the BGW does not attempt to execute this instance.
-        Spi::run(&format!("SELECT df.cancel('{instance_id}')")).unwrap();
+    }
+
+    #[pg_test]
+    fn test_cancel_terminal_without_worker() {
+        let id = crate::dsl::start("SELECT 1", None, None);
+        Spi::run_with_args(
+            "UPDATE df.instances SET status = 'completed' WHERE id = $1",
+            &[id.as_str().into()],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::dsl::cancel(&id, "done"),
+            format!("Instance {id} cancelled: done")
+        );
+        assert_eq!(crate::dsl::status(&id).as_deref(), Some("completed"));
     }
 
     // ========================================================================

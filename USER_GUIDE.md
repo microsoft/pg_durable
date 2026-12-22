@@ -1879,6 +1879,11 @@ SELECT df.cancel('found_id', 'Stopping cron job');
 
 Cancellation cascades from the parent instance to active loop children. A loop cancelled because it lost a `df.race()` is shown as a terminal `failed` node with a cancellation reason in `df.instance_nodes()` / `df.explain()`; the parent instance can still complete through the winning branch. Cancelling the whole workflow with `df.cancel()` reports the parent instance as `cancelled`.
 
+`df.cancel()` waits for a concurrent status write before deciding whether to
+send the request. If the workflow has already finished, the call returns
+the usual confirmation and leaves the terminal status unchanged. A failed
+request raises an SQL error instead of returning a failure message.
+
 ---
 
 ## Signals

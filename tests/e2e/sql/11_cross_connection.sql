@@ -50,6 +50,23 @@ BEGIN
     RAISE NOTICE 'Workflow % is waiting (status: %)', inst_id, status;
 END $$;
 
+-- A cancellation that cannot acquire the status row must not reach the
+-- engine. The workflow must still be able to consume the signal below.
+BEGIN;
+SELECT id FROM df.instances WHERE id = (SELECT instance_id FROM _test_cross_signal) FOR UPDATE;
+DO $$
+DECLARE
+    inst_id TEXT := (SELECT instance_id FROM _test_cross_signal);
+    connstr TEXT := (SELECT c.connstr FROM _dblink_conn c);
+BEGIN
+    PERFORM * FROM dblink(connstr || ' options=''-c lock_timeout=250ms''',
+        format('SELECT df.cancel(%L)', inst_id)) AS t(result TEXT);
+    RAISE EXCEPTION 'TEST FAILED: cancellation did not wait for the status row';
+EXCEPTION WHEN lock_not_available THEN
+    NULL;
+END $$;
+COMMIT;
+
 -- Signal from DIFFERENT connection using dblink
 DO $$
 DECLARE
