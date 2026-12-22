@@ -2654,14 +2654,12 @@ Notes:
   `completed`), otherwise from `created_at`. `updated_at` is intentionally **not**
   used, because it is user-writable and would let a low-privilege user influence
   what is removed.
-- A pass retires an instance's engine record **before** deleting its `df` rows, so
-  an interrupted pass can only leave the harmless direction — an engine record with
-  no `df` row (which the next pass reclaims) — never a `df` row without its engine
-  record. Because `df` and the engine are separate stores written by separate
-  transactions, they are therefore **eventually consistent**: read-only views like
-  `df.list_instances()` can briefly show a just-terminal row with empty
-  engine-derived columns until a later pass reconciles it. The artifact is
-  transient, self-healing, and never affects workflow execution or results.
+- In the control database, retention skips locked instances until a later pass.
+  The worker deletes engine records and `df` rows in one transaction, so a
+  failed delete leaves both intact. For satellites, the two stores are in
+  different databases. The worker deletes engine records first; if the
+  satellite delete fails, `df` rows can remain without their engine records
+  until a later pass succeeds.
 - Reconciliation is best-effort: if a pass fails it is logged and retried on the
   next interval; it never stops workflow execution.
 - If you need to retain terminal history beyond these limits (e.g. for auditing),
