@@ -226,6 +226,10 @@ SELECT * FROM durable.list_instances();
 
 ## Architecture
 
+> **Historical MVP sketch:** The diagram shows the original `durable` schema
+> and SQLite store. The current extension uses `df` and stores
+> [replay history](#durability-via-replay) in PostgreSQL.
+
 ```
 ┌────────────────────────────────────────────────────────────────┐
 │                         PostgreSQL                             │

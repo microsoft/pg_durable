@@ -1278,11 +1278,13 @@ storage and endpoint-managed OAuth token acquisition are separate capabilities.
 
 ### Error Handling
 
-An HTTP service can act on a request before pg_durable records the response.
-If the service supports an idempotency key, send the same key on every
-attempt, for example `Idempotency-Key: {sys_instance_id}-notify` for one
-notification per instance. [Redelivery](#durability) is possible even though
-retrying a reported failure is up to your workflow.
+pg_durable does **not** automatically retry a failed HTTP step. Your workflow
+must request any retry after a 5xx response, timeout or network error.
+[Redelivery](#durability) is different: a step can run again automatically
+only if the worker loses track of the attempt before recording its outcome.
+The service may already have acted on the request. If it supports an
+idempotency key, send the same key on every attempt, for example
+`Idempotency-Key: {sys_instance_id}-notify` for one notification per instance.
 
 - **2xx responses**: Success - `ok` is `true`
 - **4xx responses**: Returned to user (not a failure) - handle in workflow
