@@ -215,6 +215,10 @@ pub const MAX_GRAPH_DEPTH: usize = 256;
 /// unbounded INSERTs and memory exhaustion from extremely large graphs.
 pub const MAX_GRAPH_NODES: usize = 10_000;
 
+/// Match the range of df.wait_for_signal's integer timeout. Milliseconds
+/// and the resulting PostgreSQL timestamp must both remain representable.
+pub(crate) const MAX_TIMER_SECONDS: u64 = i32::MAX as u64;
+
 /// Generate a short 8-character ID from a UUID.
 ///
 /// This serves two distinct uniqueness contracts (#129). Both keep the value

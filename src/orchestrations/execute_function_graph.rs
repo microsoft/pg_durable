@@ -1013,6 +1013,12 @@ async fn execute_then_node(
     Ok(right_result)
 }
 
+// Raw graphs can bypass the DSL validation. Keep the timer operation in
+// place for replay and bound its delay before the engine converts it to ms.
+fn timer_delay(seconds: u64) -> Duration {
+    Duration::from_secs(seconds.min(crate::types::MAX_TIMER_SECONDS))
+}
+
 async fn execute_sleep_node(
     ctx: &OrchestrationContext,
     node: &FunctionNode,
@@ -1027,9 +1033,11 @@ async fn execute_sleep_node(
         .parse()
         .map_err(|_| format!("Invalid sleep duration: {seconds_str}"))?;
 
-    ctx.trace_info(format!("Sleeping for {seconds} seconds"));
-    ctx.schedule_timer(Duration::from_secs(seconds)).await;
+    let delay = timer_delay(seconds);
+    ctx.trace_info(format!("Sleeping for {} seconds", delay.as_secs()));
+    ctx.schedule_timer(delay).await;
 
+    // Older histories can already contain this result in later activity inputs.
     Ok(format!(r#"{{"slept": true, "seconds": {seconds}}}"#))
 }
 
@@ -2185,7 +2193,8 @@ async fn execute_signal_node(
     let result = if let Some(timeout_secs) = timeout_seconds {
         // Race between signal and timeout using select2
         let signal_fut = ctx.schedule_wait(signal_name);
-        let timeout_fut = ctx.schedule_timer(Duration::from_secs(timeout_secs as u64));
+        let seconds = u64::try_from(timeout_secs).unwrap_or(crate::types::MAX_TIMER_SECONDS);
+        let timeout_fut = ctx.schedule_timer(timer_delay(seconds));
 
         // select2 now returns Either2<String, ()> instead of (winner_idx, DurableOutput)
         match ctx.select2(signal_fut, timeout_fut).await {
@@ -2319,6 +2328,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn timer_delay_bounds_raw_durations_before_millisecond_conversion() {
+        assert_eq!(timer_delay(0), Duration::ZERO);
+        assert_eq!(timer_delay(60), Duration::from_secs(60));
+        let largest = Duration::from_secs(crate::types::MAX_TIMER_SECONDS);
+        // The unchecked millisecond conversion would wrap this to 384 ms.
+        assert_eq!(timer_delay(18_446_744_073_709_552), largest);
+        assert_eq!(timer_delay(u64::MAX), largest);
     }
 
     #[test]

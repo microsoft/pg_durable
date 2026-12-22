@@ -244,7 +244,7 @@ Pauses execution for N seconds.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
-| `seconds` | INTEGER | ❌ Literal | Duration in seconds |
+| `seconds` | BIGINT | ❌ Literal | Duration in seconds, from 0 through 2,147,483,647 |
 
 ```sql
 df.sleep(60)
@@ -267,14 +267,16 @@ df.wait_for_schedule('0 9 * * 1-5')   -- weekdays at 9am
 
 ---
 
-### df.wait_for_signal(name [, timeout])
+### df.wait_for_signal(name [, timeout_seconds])
 
 Waits for an external signal.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
 | `name` | TEXT | ❌ Literal | Signal name to wait for |
-| `timeout` | INTEGER | ❌ Literal | (Optional) Timeout in seconds |
+| `timeout_seconds` | INTEGER | ❌ Literal | 1 to 2,147,483,647 seconds. Omit or pass `NULL` to wait indefinitely. |
+
+`df.start()` applies the same range to `timeout_seconds` in raw SIGNAL nodes.
 
 ```sql
 df.wait_for_signal('approval')         -- wait forever

@@ -267,6 +267,12 @@ pub fn sleep(seconds: i64) -> String {
     if seconds < 0 {
         pgrx::error!("Sleep duration must be non-negative");
     }
+    if seconds as u64 > crate::types::MAX_TIMER_SECONDS {
+        pgrx::error!(
+            "Sleep duration must not exceed {} seconds",
+            crate::types::MAX_TIMER_SECONDS
+        );
+    }
     Durofut {
         node_type: "SLEEP".to_string(),
         query: Some(seconds.to_string()),
@@ -1497,6 +1503,18 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
     };
 
     for node in &nodes {
+        if let ("SIGNAL", Some(query)) = (node.node_type.as_str(), node.query.as_deref()) {
+            let config: serde_json::Value = serde_json::from_str(query)
+                .unwrap_or_else(|e| pgrx::error!("Invalid SIGNAL configuration: {e}"));
+            if let Some(timeout) = config.get("timeout_seconds").filter(|t| !t.is_null()) {
+                if !matches!(timeout.as_u64(), Some(1..=crate::types::MAX_TIMER_SECONDS)) {
+                    pgrx::error!(
+                        "SIGNAL timeout_seconds must be an integer from 1 to {} or null",
+                        crate::types::MAX_TIMER_SECONDS
+                    );
+                }
+            }
+        }
         if matches!(node.node_type.as_str(), "HTTP" | "HTTP_MULTIPART") {
             if let Some(config) = node
                 .query

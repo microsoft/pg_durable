@@ -21,6 +21,10 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **Timer overflow (#456):** `df.sleep` rejects durations above 2,147,483,647
+  seconds. `df.start` rejects invalid SIGNAL timeouts in raw graphs instead
+  of treating them as an indefinite wait. The worker caps long timer delays
+  without changing the operation sequence of existing graphs.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
