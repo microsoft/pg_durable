@@ -2370,9 +2370,6 @@ async fn submissions_without_metadata(
     let mut tx = crate::origin::begin_metadata(pool, origin)
         .await
         .map_err(|error| error.to_string())?;
-    crate::origin::configure_metadata_transaction(&mut tx)
-        .await
-        .map_err(|error| error.to_string())?;
     let present: HashSet<String> = sqlx::query_scalar(
         "SELECT id::pg_catalog.text FROM df.instances
          WHERE id OPERATOR(pg_catalog.=) ANY($1::pg_catalog.text[])",

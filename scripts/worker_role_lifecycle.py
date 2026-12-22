@@ -129,9 +129,15 @@ def assert_write_blocked(cluster: Cluster, relation: str, application: str) -> N
     wait_for(cluster, f"SELECT EXISTS (SELECT {waiting});")
     pid, started = cluster.sql(
         f"SELECT a.pid, a.query_start {waiting} ORDER BY a.pid LIMIT 1;").split("|")
-    # The same write must remain blocked beyond the former 1.5-second limit,
-    # not fail and be replaced by another attempt on the same connection.
-    deadline = time.monotonic() + 2
+    if relation == "df.instances":
+        # The terminal status activity must time out and be scheduled again
+        # without waiting for the transaction holding the lock to end.
+        wait_for(cluster,
+                 f"SELECT EXISTS (SELECT {waiting} AND a.query_start > {literal(started)}::timestamptz);")
+        return
+    # Exercise a short DDL wait for a node write. Provider writes must still
+    # tolerate waits beyond the 1.5-second metadata deadline without a retry.
+    deadline = time.monotonic() + (0.5 if relation == "df.nodes" else 2)
     while time.monotonic() < deadline:
         require_equal(cluster.sql(
             f"SELECT EXISTS (SELECT {waiting} AND a.pid={int(pid)} "

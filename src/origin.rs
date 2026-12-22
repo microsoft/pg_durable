@@ -186,11 +186,11 @@ pub(crate) async fn begin_metadata(
     origin: Option<&Origin>,
 ) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    configure_metadata_transaction(&mut tx).await?;
     if let Some(origin) = origin {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
-        configure_metadata_transaction(&mut tx).await?;
         let before = attest_metadata(&mut tx, origin, MetadataScope::Graph).await?;
         lock_attested_metadata(&mut tx, origin, &before).await?;
         check_identity(&mut tx, origin).await?;
