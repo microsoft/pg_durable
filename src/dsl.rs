@@ -905,17 +905,22 @@ pub fn signal(instance_id: &str, signal_name: &str, signal_data: default!(&str, 
         .unwrap_or_else(|_| serde_json::Value::String(signal_data.to_string()))
         .to_string();
 
-    // Ownership check: SPI goes through RLS, so this returns false for
-    // non-owned instances (the row is invisible to the calling user).
-    let exists: bool = Spi::get_one_with_args(
-        "SELECT EXISTS(SELECT 1 FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1)",
+    // Keep the RLS-visible row through enqueue and fan-out. KEY SHARE
+    // excludes retention's FOR UPDATE but still allows status transitions.
+    let state = Spi::get_one_with_args::<String>(
+        "SELECT (SELECT COALESCE(status, '') FROM df.instances \
+                 WHERE id OPERATOR(pg_catalog.=) $1 FOR KEY SHARE)",
         &[instance_id.into()],
     )
-    .ok()
-    .flatten()
-    .unwrap_or(false);
-    if !exists {
-        pgrx::error!("Instance not found or access denied: {}", instance_id);
+    .unwrap_or_else(|e| pgrx::error!("Failed to check signal target: {e}"))
+    .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {}", instance_id));
+    if matches!(state.as_str(), "completed" | "failed" | "cancelled") {
+        ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("Cannot signal instance {instance_id}: already {state}"),
+            function_name!(),
+        )
+        .report(PgLogLevel::ERROR);
     }
 
     match raise_external_event(instance_id, signal_name, &signal_data) {

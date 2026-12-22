@@ -271,7 +271,12 @@ SELECT dblink_exec('e2e72_peer', $remote$
             EXISTS (SELECT 1 FROM df.instance_executions(local_id)) THEN
             RAISE EXCEPTION 'TEST FAILED [peer shadow]: resolved another installation engine';
         END IF;
-        PERFORM df.signal(local_id, 'e2e72-release', '{"source":"wrong-peer"}');
+        BEGIN
+            PERFORM df.signal(local_id, 'e2e72-release', '{"source":"wrong-peer"}');
+            RAISE EXCEPTION 'TEST FAILED [peer shadow]: signalled completed instance';
+        EXCEPTION WHEN object_not_in_prerequisite_state THEN
+            NULL;
+        END;
         cancel_result := df.cancel(local_id, 'e2e72 peer shadow cancellation');
         IF cancel_result IS DISTINCT FROM format('Instance %s cancelled: e2e72 peer shadow cancellation', local_id) THEN
             RAISE EXCEPTION 'TEST FAILED [peer shadow cancellation]: %', cancel_result;
@@ -293,7 +298,12 @@ BEGIN
         EXISTS (SELECT 1 FROM df.instance_executions(local_id)) THEN
         RAISE EXCEPTION 'TEST FAILED [control shadow]: resolved a satellite engine';
     END IF;
-    PERFORM df.signal(local_id, 'e2e72-release', '{"source":"wrong-control"}');
+    BEGIN
+        PERFORM df.signal(local_id, 'e2e72-release', '{"source":"wrong-control"}');
+        RAISE EXCEPTION 'TEST FAILED [control shadow]: signalled completed instance';
+    EXCEPTION WHEN object_not_in_prerequisite_state THEN
+        NULL;
+    END;
     cancel_result := df.cancel(local_id, 'e2e72 control shadow cancellation');
     IF cancel_result IS DISTINCT FROM format('Instance %s cancelled: e2e72 control shadow cancellation', local_id) THEN
         RAISE EXCEPTION 'TEST FAILED [control shadow cancellation]: %', cancel_result;
@@ -312,7 +322,11 @@ SELECT dblink_exec('e2e72_origin', $remote$
         END IF;
         FOR attempt IN 1..300 LOOP
             EXIT WHEN df.status(local_id) IN ('completed', 'failed', 'cancelled');
-            PERFORM df.signal(local_id, 'e2e72-release', '{"source":"owner"}');
+            BEGIN
+                PERFORM df.signal(local_id, 'e2e72-release', '{"source":"owner"}');
+            EXCEPTION WHEN object_not_in_prerequisite_state THEN
+                EXIT;
+            END;
             PERFORM pg_sleep(0.1);
         END LOOP;
         IF df.await_instance(local_id, 10) IS DISTINCT FROM 'completed' THEN

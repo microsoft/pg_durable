@@ -288,7 +288,11 @@ SELECT dblink_exec('satellite', $remote$
         FOR attempt IN 1..200 LOOP
             status := df.status(inst_id);
             EXIT WHEN status IN ('completed', 'failed', 'cancelled');
-            PERFORM df.signal(inst_id, 'go', '{"value":73}');
+            BEGIN
+                PERFORM df.signal(inst_id, 'go', '{"value":73}');
+            EXCEPTION WHEN object_not_in_prerequisite_state THEN
+                EXIT;
+            END;
             PERFORM pg_sleep(0.1);
         END LOOP;
         PERFORM df.await_instance(inst_id, 10);

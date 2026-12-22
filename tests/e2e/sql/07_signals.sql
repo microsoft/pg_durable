@@ -18,6 +18,17 @@ CREATE TABLE signal_test_log (
 -- Test 1: Basic Signal Send/Receive
 CREATE TEMP TABLE _test_signal_basic (instance_id TEXT);
 
+-- Completion may race the next retry after its df.status() check.
+CREATE FUNCTION pg_temp.retry_signal(id text, signal_name text, payload text)
+RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM df.signal(id, signal_name, payload);
+EXCEPTION WHEN object_not_in_prerequisite_state THEN
+    IF df.status(id) NOT IN ('completed', 'failed', 'cancelled') THEN
+        RAISE;
+    END IF;
+END $$;
+
 INSERT INTO _test_signal_basic SELECT df.start(
     'SELECT 1' |=> 'start'
     ~> (df.wait_for_signal('go') |=> 'sig')
@@ -61,7 +72,7 @@ BEGIN
         SELECT s INTO status FROM df.status(inst_id) s;
         EXIT WHEN lower(status) IN ('completed', 'failed', 'cancelled');
         EXIT WHEN attempts > 100;
-        PERFORM df.signal(inst_id, 'go', '{"value": 42}');
+        PERFORM pg_temp.retry_signal(inst_id, 'go', '{"value": 42}');
         PERFORM pg_sleep(0.1);
         attempts := attempts + 1;
     END LOOP;
@@ -173,7 +184,7 @@ BEGIN
         SELECT s INTO status FROM df.status(inst_id) s;
         EXIT WHEN lower(status) IN ('completed', 'failed', 'cancelled');
         EXIT WHEN attempts > 100;
-        PERFORM df.signal(inst_id, 'approval', '{"approved": true, "approver": "jane@acme.com"}');
+        PERFORM pg_temp.retry_signal(inst_id, 'approval', '{"approved": true, "approver": "jane@acme.com"}');
         PERFORM pg_sleep(0.1);
         attempts := attempts + 1;
     END LOOP;
@@ -229,7 +240,7 @@ BEGIN
         SELECT s INTO status FROM df.status(inst_id) s;
         EXIT WHEN lower(status) IN ('completed', 'failed', 'cancelled');
         EXIT WHEN attempts > 100;
-        PERFORM df.signal(inst_id, 'plain_text', 'approve');
+        PERFORM pg_temp.retry_signal(inst_id, 'plain_text', 'approve');
         PERFORM pg_sleep(0.1);
         attempts := attempts + 1;
     END LOOP;
@@ -290,7 +301,7 @@ BEGIN
         SELECT s INTO status FROM df.status(inst_id) s;
         EXIT WHEN lower(status) IN ('completed', 'failed', 'cancelled');
         EXIT WHEN attempts > 100;
-        PERFORM df.signal(inst_id, 'test_approval_then', '{"approved": true}');
+        PERFORM pg_temp.retry_signal(inst_id, 'test_approval_then', '{"approved": true}');
         PERFORM pg_sleep(0.1);
         attempts := attempts + 1;
     END LOOP;
@@ -320,7 +331,33 @@ BEGIN
     RAISE NOTICE 'TEST PASSED: composite THEN capture';
 END $$;
 
-DROP TABLE _test_signal_then_named;
+CREATE TEMP TABLE _signal_terminal (expected text, id text);
+INSERT INTO _signal_terminal SELECT 'completed', instance_id FROM _test_signal_then_named;
+INSERT INTO _signal_terminal VALUES ('failed', df.start('SELECT 1/0')),
+                                    ('cancelled', df.start(df.sleep(60)));
+SELECT df.cancel(id) FROM _signal_terminal WHERE expected = 'cancelled';
+
+DO $$
+DECLARE
+    item record;
+BEGIN
+    FOR item IN SELECT * FROM _signal_terminal LOOP
+        IF df.await_instance(item.id, 30) IS DISTINCT FROM item.expected THEN
+            RAISE EXCEPTION 'TEST FAILED: expected % instance', item.expected;
+        END IF;
+        BEGIN
+            PERFORM df.signal(item.id, 'late');
+            RAISE EXCEPTION 'TEST FAILED: accepted signal for % instance', item.expected;
+        EXCEPTION WHEN object_not_in_prerequisite_state THEN
+            IF position(item.expected IN SQLERRM) = 0 THEN
+                RAISE;
+            END IF;
+        END;
+    END LOOP;
+END $$;
+
+DROP TABLE _signal_terminal, _test_signal_then_named;
+DROP FUNCTION pg_temp.retry_signal(text, text, text);
 DROP TABLE signal_test_log;
 
 RESET SESSION AUTHORIZATION;

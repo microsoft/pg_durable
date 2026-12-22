@@ -55,7 +55,7 @@ The test suite is organized into 23 files. Files `01`–`09` open with `SET SESS
 | `04_variables_and_results.sql` | `\|=>` / `df.as()`, `df.setvar()` / `df.getvar()` / `{var}` templates, dot-notation (`$name.col`), `$name.*` expansion, result-name validation |
 | `05_monitoring_and_explain.sql` | `df.list_instances()`, `df.instance_info()`, `df.status()`, `df.result()`, `df.explain()` dry-run and live modes |
 | `06_http_and_ssrf.sql` | HTTP allow-list enforcement and SSRF protection in restricted mode with the configured test domains |
-| `07_signals.sql` | `df.signal()` — send signals to a running workflow from within the polling loop |
+| `07_signals.sql` | Send signals to a running workflow and reject signals for terminal instances |
 | `08_scenarios.sql` | End-to-end workflow scenarios using `playground.*` tables (ETL, parallel counts, conditional load, order processing, three-step) |
 | `09_graph_and_validation.sql` | `df.explain()` graph reuse, invalid `node_type` rejection |
 | `51_node_composite_pk.sql` | `df.nodes` composite PRIMARY KEY `(instance_id, id)` — schema contract (legacy `nodes_instance_node_key` UNIQUE promoted to the PK) and multi-node workflow regression under `instance_id`-scoped node-status updates and `df.result()` (issue #129) |
@@ -66,6 +66,7 @@ The test suite is organized into 23 files. Files `01`–`09` open with `SET SESS
 |------|-------------|
 | `10_connection_limits.sql` | `pg_durable.max_user_connections` defaults — concurrent workflows |
 | `11_cross_connection.sql` | `df.signal()` / `df.cancel()` / `df.status()` via dblink from a separate backend; transaction commit/rollback semantics |
+| `11_signal_lock.sql` | A signal excludes retirement until transaction end, or waits for a concurrent deletion and reports a missing instance |
 | `12_extension_lifecycle.sql` | BGW init after `CREATE EXTENSION`, schema cleanup after `DROP`, security: non-superuser block, pre-existing schema block |
 | `13_user_isolation.sql` | Superuser-only queries, two-user table isolation, `SET ROLE`, SECURITY DEFINER, dropped-role error |
 | `14_database.sql` | Wrong-database `CREATE EXTENSION` rejection; `df.start(query, label, database)` multi-database routing |

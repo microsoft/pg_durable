@@ -26,6 +26,12 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   metadata delete no longer leaves an instance without its engine history.
 - **Satellite retention:** The worker skips locked instances before deleting
   engine history and preserves local metadata for queued starts and cancellations.
+- **Signals (#456):** `df.signal` now raises SQLSTATE `55000` instead of
+  returning `OK` when the caller sees a completed, failed or cancelled
+  instance. Its `FOR KEY SHARE` lock requires a read-write transaction and
+  `UPDATE` on at least one column of `df.instances` (included in standard
+  grants). The lock lasts until the transaction ends, but a workflow can
+  still finish between the check and delivery.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
