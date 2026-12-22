@@ -2584,7 +2584,9 @@ worker runs a **best-effort reconciliation pass**:
   outcome (`completed`, `failed`, or `cancelled`). The execution must have
   ended at least a minute ago. The worker verifies the recorded graph root
   or submission transaction and leaves ambiguous matches alone, including
-  older histories without that evidence. It skips locked rows until a later
+  older histories without that evidence. A cancellation before graph loading
+  can leave a start made inside a savepoint pending if the cancellation
+  transaction rolls back. The worker skips locked rows until a later
   pass and never overwrites a terminal status. It restores the status and
   `completed_at`, but does not rerun steps or recreate missing results.
 - **Removes expired terminal instances.** Old **terminal** instances (status

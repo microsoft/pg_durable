@@ -1466,6 +1466,20 @@ async fn reconcile_terminal_instances(
     tx.commit().await
 }
 
+async fn reconcile_control_statuses(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    cursor: &mut Option<String>,
+) -> bool {
+    let previous = cursor.clone();
+    if let Err(error) = reconcile_terminal_instances(pool, pool, schema, None, cursor).await {
+        log!("pg_durable: terminal status reconciliation failed: {error}");
+    }
+    // Keep a stalled cursor for the next scheduled cycle, without keeping
+    // this cycle alive or preventing the other scans from restarting.
+    cursor.is_some() && *cursor != previous
+}
+
 async fn run_until_extension_dropped_or_shutdown(
     poll_pool: &sqlx::PgPool,
     maintenance_pool: &sqlx::PgPool,
@@ -1574,12 +1588,9 @@ async fn run_until_extension_dropped_or_shutdown(
                 } }
 
                 if pending.statuses {
-                    if let Err(error) = reconcile_terminal_instances(
-                        maintenance_pool, maintenance_pool, &schema, None, &mut status_cursor,
-                    ).await {
-                        log!("pg_durable: terminal status reconciliation failed: {error}");
-                    }
-                    pending.statuses = status_cursor.is_some();
+                    pending.statuses = reconcile_control_statuses(
+                        maintenance_pool, &schema, &mut status_cursor,
+                    ).await;
                 }
                 let retention = Duration::from_secs(retention_days as u64 * 86_400);
                 if pending.legacy { match reclaim_orphaned_instances(maintenance_pool, &client, &schema, retention, &mut legacy_cursor).await {
@@ -3038,13 +3049,17 @@ mod tests {
                      INSERT INTO df.instances(id, root_node, submitted_by, created_at)
                      SELECT lpad(n::text,8,'0'),lpad(n::text,8,'0'),current_user::regrole,
                          pg_catalog.now() - interval '1 day' FROM generate_series(1,5) n;
+                     SAVEPOINT submission;
+                     INSERT INTO df.instances(id, root_node, submitted_by)
+                     VALUES ('00000008','00000008',current_user::regrole);
+                     RELEASE SAVEPOINT submission;
                      INSERT INTO df.nodes(id,instance_id,node_type,query,submitted_by)
                      SELECT id,id,'SQL','SELECT 1',submitted_by FROM df.instances;
                      INSERT INTO repair_engine.instances(instance_id,orchestration_name,current_execution_id,created_at,updated_at)
                      SELECT id,'test',CASE WHEN id='00000003' THEN 2 ELSE 1 END,
                          created_at,pg_catalog.now() FROM df.instances;
                      INSERT INTO repair_engine.executions(instance_id,execution_id,status,started_at,completed_at)
-                     SELECT id,1,CASE WHEN id='00000005' THEN 'Failed' ELSE 'Completed' END,created_at,
+                     SELECT id,1,CASE WHEN id IN ('00000005','00000008') THEN 'Failed' ELSE 'Completed' END,created_at,
                          CASE WHEN id='00000002' THEN pg_catalog.now() ELSE pg_catalog.now()-interval '2 minutes' END
                      FROM df.instances;
                      INSERT INTO repair_engine.executions(instance_id,execution_id,status,started_at)
@@ -3055,7 +3070,10 @@ mod tests {
                          'input',json_build_object('instance_id',id,'origin_xid',pg_current_xact_id()::text)::text)::text
                      FROM df.instances;
                      INSERT INTO repair_engine.history(instance_id,execution_id,event_id,event_type,created_at,event_data)
-                     VALUES ('00000005',1,2,'Event',pg_catalog.now(),'{\"type\":\"UnknownEvent\"}'),
+                     VALUES ('00000008',1,2,'Event',pg_catalog.now(),
+                         '{\"type\":\"OrchestrationFailed\",\"details\":{\"Application\":{\"kind\":{\"Cancelled\":{\"reason\":\"stop\"}},
+                         \"message\":\"stop\",\"retryable\":false}}}'),
+                         ('00000005',1,2,'Event',pg_catalog.now(),'{\"type\":\"UnknownEvent\"}'),
                          ('00000005',1,100000,'Event',pg_catalog.now(),'{\"type\":\"UnknownEvent\"}'),
                          ('00000005',1,99999,'Event',pg_catalog.now(),
                          '{\"type\":\"OrchestrationFailed\",\"details\":{\"Poison\":{\"attempt_count\":1,\"max_attempts\":1,
@@ -3113,7 +3131,36 @@ mod tests {
                 let pending: Vec<String> = sqlx::query_scalar(
                     "SELECT id FROM df.instances WHERE status='pending' ORDER BY id",
                 ).fetch_all(&pool).await.unwrap();
-                assert_eq!(pending, vec!["00000002","00000003","00000006","00000007"]);
+                // Before a graph load, a released savepoint's xmin does not
+                // establish identity with the top-level submission transaction.
+                assert_eq!(pending, vec!["00000002","00000003","00000006","00000007","00000008"]);
+                sqlx::raw_sql(
+                    "BEGIN;
+                     INSERT INTO df.instances(id,root_node,submitted_by)
+                     SELECT id,id,current_user::regrole FROM (
+                         SELECT (10000000+n)::text AS id FROM generate_series(1,100) n
+                     ) ids;
+                     INSERT INTO df.nodes(id,instance_id,node_type,query,submitted_by)
+                     SELECT id,id,'SQL','SELECT 1',submitted_by FROM df.instances WHERE id LIKE '1%';
+                     COMMIT;"
+                ).execute(&pool).await.unwrap();
+                assert!(reconcile_control_statuses(&pool,"repair_engine",&mut cursor).await);
+                let boundary = cursor.clone();
+                let mut locked = pool.begin().await.unwrap();
+                sqlx::query("LOCK TABLE df.instances IN ACCESS EXCLUSIVE MODE")
+                    .execute(&mut *locked).await.unwrap();
+                let mut progress = MaintenanceProgress {
+                    control:false, statuses: true, legacy:false, origins:false,
+                    engine:false, registrations:false, submissions:false,
+                };
+                progress.statuses = reconcile_control_statuses(&pool,"repair_engine",&mut cursor).await;
+                assert_eq!(cursor,boundary,"page two must keep its resume position");
+                assert!(!progress.finish_slice(&mut OriginRetentionCursor::default()),
+                    "a stalled status scan must let the maintenance cycle finish");
+                assert!(progress.statuses && progress.control);
+                locked.rollback().await.unwrap();
+                assert!(!reconcile_control_statuses(&pool,"repair_engine",&mut cursor).await);
+                assert!(cursor.is_none(),"the next scheduled cycle must finish the second page");
                 store.cleanup_schema().await.unwrap();
                 pool.close().await;
             }).await;
