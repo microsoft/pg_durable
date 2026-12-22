@@ -1101,7 +1101,9 @@ fn acquire_instance_quota_lock(user_oid: pg_sys::Oid) {
             pgrx::error!("failed to acquire df.start() admission lock");
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        pgrx::check_for_interrupts!();
+        if Instant::now() >= deadline {
             ErrorReport::new(
                 PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
                 "df.start() in workflow timed out waiting for the instance quota lock",
@@ -1110,8 +1112,6 @@ fn acquire_instance_quota_lock(user_oid: pg_sys::Oid) {
             .set_hint("Finish the preceding submitting transaction for this role and database.")
             .report(PgLogLevel::ERROR);
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(10)));
-        pgrx::check_for_interrupts!();
     }
 }
 

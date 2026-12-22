@@ -186,6 +186,13 @@ CREATE TEMP TABLE _quota_nested AS SELECT * FROM dblink('quota_parent', $sql$
 $sql$) AS started(id TEXT);
 SELECT dblink_exec('quota_parent', 'BEGIN');
 SELECT * FROM dblink('quota_parent', 'SELECT df.start(''SELECT 1'')') AS started(id TEXT);
+-- A failed step rolls back its local rows, not a separate engine submission.
+SELECT format($sql$
+    CREATE TEMP VIEW _quota_role_ids AS
+        SELECT array_agg(instance_id ORDER BY instance_id) AS ids
+        FROM %I._submissions WHERE submitted_by = %s::oid
+$sql$, df.duroxide_schema(), 'start_limits_other'::regrole::oid) \gexec
+CREATE TEMP TABLE _quota_before AS TABLE _quota_role_ids;
 COMMIT;
 DO $$
 DECLARE
@@ -199,10 +206,15 @@ BEGIN
     ) OR EXISTS (SELECT FROM df.instances WHERE label = 'quota-nested-child') THEN
         RAISE EXCEPTION 'TEST FAILED: expected bounded in-workflow quota wait';
     END IF;
+    IF NOT COALESCE(parent = ANY((SELECT ids FROM _quota_before)::text[]), false)
+       OR (SELECT ids FROM _quota_role_ids) IS DISTINCT FROM (SELECT ids FROM _quota_before) THEN
+        RAISE EXCEPTION 'TEST FAILED: failed nested start changed the submission ledger';
+    END IF;
 END $$;
 SELECT dblink_exec('quota_parent', 'ROLLBACK');
 SELECT dblink_disconnect('quota_parent');
-DROP TABLE _quota_nested;
+DROP VIEW _quota_role_ids;
+DROP TABLE _quota_nested, _quota_before;
 
 SELECT df.cancel(id) FROM df.instances
 WHERE submitted_by IN ('start_limits_race'::regrole, 'start_limits_other'::regrole);
