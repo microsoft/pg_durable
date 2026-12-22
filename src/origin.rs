@@ -15,6 +15,7 @@ pub(crate) const REPLACED: &str = "Origin installation removed or replaced";
 
 #[derive(Debug)]
 pub(crate) enum RoutingError {
+    AdmissionTimeout,
     Retryable(String),
     Permanent(String),
 }
@@ -37,6 +38,7 @@ impl RoutingError {
 impl From<RoutingError> for String {
     fn from(error: RoutingError) -> Self {
         match error {
+            RoutingError::AdmissionTimeout => "Origin connection admission timed out".into(),
             RoutingError::Retryable(message) | RoutingError::Permanent(message) => message,
         }
     }
@@ -228,7 +230,7 @@ pub(crate) async fn validate_execution_connection(
         .map_err(|error| format!("Origin execution fence commit failed: {error}"))
 }
 
-pub(crate) async fn acquire_connections(count: u32) -> Result<OwnedSemaphorePermit, String> {
+pub(crate) async fn acquire_connections(count: u32) -> Result<OwnedSemaphorePermit, RoutingError> {
     let slots = ORIGIN_CONNECTION_SLOTS
         .get_or_init(|| Arc::new(Semaphore::new(crate::MAX_ORIGIN_CONNECTIONS.get() as usize)));
     tokio::time::timeout(
@@ -236,8 +238,8 @@ pub(crate) async fn acquire_connections(count: u32) -> Result<OwnedSemaphorePerm
         slots.clone().acquire_many_owned(count),
     )
     .await
-    .map_err(|_| "Origin connection admission timed out")?
-    .map_err(|_| "Origin connection admission closed".to_string())
+    .map_err(|_| RoutingError::AdmissionTimeout)?
+    .map_err(|_| RoutingError::Retryable("Origin connection admission closed".into()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -422,9 +424,7 @@ impl Router {
     }
 
     async fn connect_typed(&self, origin: &Origin) -> Result<Route, RoutingError> {
-        let permit = acquire_connections(1)
-            .await
-            .map_err(RoutingError::Retryable)?;
+        let permit = acquire_connections(1).await?;
         let (database, allowed): (String, bool) = sqlx::query_as(
             "SELECT datname, datallowconn FROM pg_catalog.pg_database
              WHERE oid OPERATOR(pg_catalog.=) $1::pg_catalog.int8::pg_catalog.oid",

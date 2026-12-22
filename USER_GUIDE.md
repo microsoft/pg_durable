@@ -3302,6 +3302,10 @@ Origin routes and maintenance share a semaphore. Admission waits up to 30 second
 for origin slots before returning an error. Increasing
 `max_management_connections` does not raise this satellite budget.
 
+When graph loading times out waiting for an origin slot, the workflow stays
+pending and tries again. These waits do not count against the retry budget
+for transient connection and database errors.
+
 Origin metadata queries have a 1.5-second lock timeout and a 5-second statement
 timeout. These limits bound metadata contention and cancellation cleanup; they
 do not limit user SQL or HTTP duration. Remote control-state probes have 1.5-second
