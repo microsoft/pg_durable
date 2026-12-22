@@ -645,49 +645,90 @@ pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<(), St
     })
 }
 
-// The backend cannot see the graph's delivery mode. Until positional
-// histories have drained, send both kinds; each graph consumes only one.
+const SIGNAL_BATCH_BYTES: usize = 1024 * 1024;
+
+async fn enqueue_signal_batch(
+    connection: &mut sqlx::PgConnection,
+    statement: &str,
+    ids: &[&str],
+    items: &[String],
+) -> Result<(), String> {
+    sqlx::query(statement)
+        .bind(ids)
+        .bind(items)
+        .execute(connection)
+        .await
+        .map_err(|e| format!("Failed to enqueue signal: {e}"))?;
+    Ok(())
+}
+
 async fn enqueue_signal(
     pool: &sqlx::PgPool,
     schema: &str,
     recipients: &[String],
     name: &str,
     data: &str,
+    batch_bytes: usize,
 ) -> Result<(), String> {
-    let mut ids = Vec::with_capacity(2 * recipients.len());
-    let mut items = Vec::with_capacity(2 * recipients.len());
-    for instance in recipients {
-        for item in [
-            WorkItem::ExternalRaised {
-                instance: instance.clone(),
-                name: name.to_owned(),
-                data: data.to_owned(),
-            },
-            WorkItem::QueueMessage {
-                instance: instance.clone(),
-                name: name.to_owned(),
-                data: data.to_owned(),
-            },
-        ] {
-            ids.push(instance.as_str());
-            items.push(serde_json::to_string(&item).map_err(|e| format!("Invalid signal: {e}"))?);
-        }
-    }
-    // The Client methods commit one message at a time. Invoke the same
-    // provider function in one statement so every copy commits or none do.
-    sqlx::query(&format!(
+    // Keep each statement bounded, but give the entire broadcast one
+    // visibility timestamp and one commit.
+    let statement = format!(
         "SELECT {schema}.enqueue_orchestrator_work(
-             instance_id, work_item, pg_catalog.date_trunc('milliseconds', pg_catalog.statement_timestamp()),
+             instance_id, work_item, pg_catalog.date_trunc('milliseconds', pg_catalog.transaction_timestamp()),
              NULL, NULL, NULL)
          FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]),
                          pg_catalog.unnest($2::pg_catalog.text[])) AS messages(instance_id, work_item)"
-    ))
-    .bind(ids)
-    .bind(items)
-    .execute(pool)
-    .await
-    .map_err(|e| format!("Failed to enqueue signal: {e}"))?;
-    Ok(())
+    );
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("Failed to begin signal broadcast: {e}"))?;
+    let result = async {
+        let mut ids = Vec::new();
+        let mut items = Vec::new();
+        let mut remaining = batch_bytes;
+        for instance in recipients {
+            // The backend cannot see the graph's delivery mode. Send both
+            // kinds until positional histories have drained.
+            for item in [
+                WorkItem::ExternalRaised {
+                    instance: instance.clone(),
+                    name: name.to_owned(),
+                    data: data.to_owned(),
+                },
+                WorkItem::QueueMessage {
+                    instance: instance.clone(),
+                    name: name.to_owned(),
+                    data: data.to_owned(),
+                },
+            ] {
+                let item =
+                    serde_json::to_string(&item).map_err(|e| format!("Invalid signal: {e}"))?;
+                // Each bound array element has a four-byte length prefix.
+                let cost = instance.len() + item.len() + 2 * size_of::<i32>();
+                if cost > remaining && !items.is_empty() {
+                    enqueue_signal_batch(&mut tx, &statement, &ids, &items).await?;
+                    ids.clear();
+                    items.clear();
+                    remaining = batch_bytes;
+                }
+                ids.push(instance.as_str());
+                items.push(item);
+                remaining = remaining.saturating_sub(cost);
+            }
+        }
+        enqueue_signal_batch(&mut tx, &statement, &ids, &items).await
+    }
+    .await;
+    if let Err(error) = result {
+        tx.rollback()
+            .await
+            .map_err(|e| format!("{error}; signal rollback failed: {e}"))?;
+        return Err(error);
+    }
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit signal broadcast: {e}"))
 }
 
 /// Raise an external event (signal) to a running orchestration.
@@ -703,6 +744,7 @@ pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> 
                 &recipients,
                 event_name,
                 data,
+                SIGNAL_BATCH_BYTES,
             )
             .await
         })
@@ -750,7 +792,7 @@ mod tests {
         .unwrap();
 
         rt.block_on(async {
-            // Fail the last copy, after the root's two inserts.
+            // Force separate statements and reject the final child copy.
             sqlx::query(
                 "ALTER TABLE signal_batch_test.orchestrator_queue ADD CONSTRAINT reject_child_queue
                  CHECK (instance_id <> 'child' OR NOT (work_item::jsonb ? 'QueueMessage'))",
@@ -759,7 +801,7 @@ mod tests {
             .await
             .unwrap();
             let recipients = ["root".to_owned(), "child".to_owned()];
-            let error = enqueue_signal(pool, SCHEMA, &recipients, "go", "failed")
+            let error = enqueue_signal(pool, SCHEMA, &recipients, "go", "failed", 100)
                 .await
                 .unwrap_err();
             assert!(error.contains("reject_child_queue"), "{error}");
@@ -780,7 +822,7 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap();
-            enqueue_signal(pool, SCHEMA, &recipients[..1], "go", "sent")
+            enqueue_signal(pool, SCHEMA, &recipients[..1], "go", "sent", SIGNAL_BATCH_BYTES)
                 .await
                 .unwrap();
             sqlx::query(
