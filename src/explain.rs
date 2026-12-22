@@ -103,7 +103,7 @@ fn explain_instance(instance_id: &str) -> String {
 
     // Overwrite each node's status with the derived status so the tree shows the
     // same `skipped`/`pending` interpretation as df.instance_nodes() (shared walk).
-    let inferred = crate::node_status::infer_statuses(Some(&root_id), &nodes);
+    let inferred = crate::node_status::infer_statuses(Some(&root_id), Some(&pg_status), &nodes);
     for (id, node) in nodes.iter_mut() {
         if let Some(inf) = inferred.get(id) {
             node.status = Some(inf.status.clone());
@@ -125,10 +125,10 @@ fn explain_instance(instance_id: &str) -> String {
     }
 
     // Status with icon
-    let status = if !duroxide_status.is_empty() {
-        &duroxide_status
-    } else {
+    let status = if pg_status == "cancelled" || duroxide_status.is_empty() {
         &pg_status
+    } else {
+        &duroxide_status
     };
     let status_icon = match status.to_lowercase().as_str() {
         "completed" | "continuedasnew" => "✓",

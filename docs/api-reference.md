@@ -749,7 +749,9 @@ member of the `nodes_status_chk` constraint) — it exists only in `inferred_sta
   the branch will not run: the untaken arm of a completed `df.if()`, the right side
   of a failed `df.then()`/`~>`, or the abandoned (still-running) loser of a resolved
   `df.race()`. A loser that already reached `completed`/`failed` keeps its physical
-  status.
+  status. Cancelling the whole instance also marks unfinished nodes `skipped`.
+  In that case the ancestor ID is `NULL` unless a branch decision already
+  accounted for the skip.
 - `pending` (derived) — a node from an older loop generation that a newer ancestor
   generation has superseded; it will re-run, so it reads back as `pending` rather
   than showing the previous iteration's terminal status.
