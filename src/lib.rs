@@ -1858,6 +1858,23 @@ mod tests {
             panic!("backend {pid} did not reach expected sleep state {expected:?}");
         }
 
+        async fn abort_step(observer: &mut sqlx::PgConnection, user: &str, db: &str) -> i32 {
+            let mut workflow = crate::types::connect_as_user(user, Some(db)).await.unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut workflow)
+                .await
+                .unwrap();
+            let step = tokio::spawn(async move {
+                sqlx::query("SELECT pg_sleep(30)")
+                    .execute(&mut workflow)
+                    .await
+            });
+            wait_for_backend(observer, pid, Some(true)).await;
+            step.abort();
+            assert!(step.await.unwrap_err().is_cancelled());
+            pid
+        }
+
         let conn = test_database_connection_string();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1870,22 +1887,27 @@ mod tests {
                     .fetch_one(&mut observer)
                     .await
                     .unwrap();
-            let mut workflow = crate::types::connect_as_user(&user, Some(&db))
-                .await
-                .unwrap();
-            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut workflow)
-                .await
-                .unwrap();
-            let step = tokio::spawn(async move {
-                sqlx::query("SELECT pg_sleep(30)")
-                    .execute(&mut workflow)
-                    .await
-            });
-            wait_for_backend(&mut observer, pid, Some(true)).await;
-            step.abort();
-            assert!(step.await.unwrap_err().is_cancelled());
+            let pid = abort_step(&mut observer, &user, &db).await;
             wait_for_backend(&mut observer, pid, None).await;
+
+            sqlx::raw_sql(
+                "CREATE ROLE test_slow_disconnect LOGIN;
+                 ALTER ROLE test_slow_disconnect SET client_connection_check_interval = '10s'",
+            )
+            .execute(&mut observer)
+            .await
+            .unwrap();
+            let pid = abort_step(&mut observer, "test_slow_disconnect", &db).await;
+            let exited = tokio::time::timeout(
+                Duration::from_secs(5),
+                wait_for_backend(&mut observer, pid, None),
+            )
+            .await;
+            sqlx::query("DROP ROLE test_slow_disconnect")
+                .execute(&mut observer)
+                .await
+                .unwrap();
+            exited.expect("first disconnect check still used the inherited 10s deadline");
         });
     }
 
