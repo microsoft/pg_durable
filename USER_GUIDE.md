@@ -3178,6 +3178,12 @@ until the engine records their failure and retained capacity until reconciliatio
 removes their engine state and accounting. Quota counts can therefore exceed the
 number of visible `df.instances` rows.
 
+When workflow SQL calls `df.start()`, it occupies an activity slot while it
+waits for admission. The nested call waits at most 1.5 seconds for the quota
+lock, or less if `lock_timeout` is shorter. On timeout it raises SQLSTATE
+`55P03` (`lock_not_available`) before submitting the child workflow. This
+limit does not apply to ordinary client sessions.
+
 Perform business-table updates before starting workflows when possible, and
 avoid leaving submitting transactions idle. Consider PostgreSQL
 `idle_in_transaction_session_timeout` as well as `lock_timeout`. Applications

@@ -1076,9 +1076,42 @@ fn acquire_instance_quota_lock(user_oid: pg_sys::Oid) {
         locktag_type: pg_sys::LockTagType::LOCKTAG_ADVISORY as u8,
         locktag_lockmethodid: pg_sys::USER_LOCKMETHOD as u8,
     };
-    let result = unsafe { pg_sys::LockAcquire(&tag, pg_sys::ExclusiveLock as i32, false, false) };
-    if result == pg_sys::LockAcquireResult::LOCKACQUIRE_NOT_AVAIL {
-        pgrx::error!("failed to acquire df.start() admission lock");
+    // A nested start occupies an activity slot. Bound only this wait, without
+    // changing lock_timeout for the rest of the workflow's SQL statement.
+    let deadline = is_in_workflow_context().then(|| {
+        let timeout_ms = match unsafe { pg_sys::LockTimeout } {
+            timeout @ 1..=1500 => timeout as u64,
+            _ => 1500,
+        };
+        Instant::now() + Duration::from_millis(timeout_ms)
+    });
+    loop {
+        let result = unsafe {
+            pg_sys::LockAcquire(
+                &tag,
+                pg_sys::ExclusiveLock as i32,
+                false,
+                deadline.is_some(),
+            )
+        };
+        if result != pg_sys::LockAcquireResult::LOCKACQUIRE_NOT_AVAIL {
+            return;
+        }
+        let Some(deadline) = deadline else {
+            pgrx::error!("failed to acquire df.start() admission lock");
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            ErrorReport::new(
+                PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
+                "df.start() in workflow timed out waiting for the instance quota lock",
+                function_name!(),
+            )
+            .set_hint("Finish the preceding submitting transaction for this role and database.")
+            .report(PgLogLevel::ERROR);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        pgrx::check_for_interrupts!();
     }
 }
 

@@ -168,6 +168,42 @@ BEGIN
     PERFORM dblink_disconnect('quota_rollback_fence');
 END $$;
 
+-- Release the parent step only once another submission owns the quota lock.
+SELECT dblink_connect('quota_parent', format(
+    'host=localhost dbname=%L port=%s user=start_limits_other',
+    current_database(), current_setting('port')));
+BEGIN;
+SELECT pg_advisory_xact_lock(910091, 1);
+CREATE TEMP TABLE _quota_nested AS SELECT * FROM dblink('quota_parent', $sql$
+    SELECT df.start($step$
+        DO $nested$ BEGIN
+            PERFORM pg_advisory_xact_lock(910091, 1);
+            PERFORM df.start('SELECT 1', 'quota-nested-child');
+        EXCEPTION WHEN lock_not_available THEN
+            RAISE EXCEPTION 'nested lock timeout: %', SQLERRM;
+        END $nested$
+    $step$, 'quota-parent')
+$sql$) AS started(id TEXT);
+SELECT dblink_exec('quota_parent', 'BEGIN');
+SELECT * FROM dblink('quota_parent', 'SELECT df.start(''SELECT 1'')') AS started(id TEXT);
+COMMIT;
+DO $$
+DECLARE
+    parent TEXT := (SELECT id FROM _quota_nested);
+    outcome TEXT;
+BEGIN
+    outcome := df.await_instance(parent, 10);
+    IF outcome IS DISTINCT FROM 'failed' OR NOT EXISTS (
+        SELECT FROM df.nodes WHERE instance_id = parent AND status = 'failed'
+            AND result::text LIKE '%nested lock timeout:%instance quota lock%'
+    ) OR EXISTS (SELECT FROM df.instances WHERE label = 'quota-nested-child') THEN
+        RAISE EXCEPTION 'TEST FAILED: expected bounded in-workflow quota wait';
+    END IF;
+END $$;
+SELECT dblink_exec('quota_parent', 'ROLLBACK');
+SELECT dblink_disconnect('quota_parent');
+DROP TABLE _quota_nested;
+
 SELECT df.cancel(id) FROM df.instances
 WHERE submitted_by IN ('start_limits_race'::regrole, 'start_limits_other'::regrole);
 DROP FUNCTION pg_temp.quota_wait_for_lock(INTEGER), pg_temp.quota_finish(TEXT, BOOLEAN);
