@@ -3302,10 +3302,12 @@ Origin routes and maintenance share a semaphore. Each admission attempt waits
 up to 30 seconds for an origin slot. Increasing
 `max_management_connections` does not raise this satellite budget.
 
-After graph admission, the worker retries temporary origin routing errors and
-node status write failures up to three times with backoff. These retries do not
-repeat the workflow's SQL or HTTP request. A persistent write failure can still
-leave `df.result()` unavailable even if the step succeeded.
+After graph admission, the worker retries temporary failures in origin
+routing, SQL connection validation, HTTP privilege checks and node status
+writes up to three times with backoff. A denied privilege or a confirmed
+installation replacement stops the step. These retries do not repeat the
+workflow's SQL or HTTP request. A persistent write failure can still leave
+`df.result()` unavailable even if the step succeeded.
 
 Origin metadata queries have a 1.5-second lock timeout and a 5-second statement
 timeout. These limits bound metadata contention and cancellation cleanup; they

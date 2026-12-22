@@ -317,11 +317,16 @@ eventual cleanup, not an admission fence.
 The transaction-aware graph activity preserves routing error classification.
 Connection/resource waits, temporary disabled connections and retryable database
 errors feed the existing typed `retry` response and bounded orchestration backoff.
-Other activities retry transient origin routing failures locally, up to three
-times with backoff. Node status writes use the same bound and recheck the
-installation and execution generation on each attempt. These retries never
-repeat a SQL statement or HTTP request from the workflow. Confirmed missing
-or replaced installations and malformed identities remain permanent errors.
+Other activities retry transient routing and validation failures locally,
+up to three times with backoff. The execution connection check and HTTP
+privilege checks use fresh transactions. A connection refusal with SQLSTATE
+`55000` prompts a new database lookup by OID, not an unconditional retry.
+Node status writes use the same bound and recheck the installation and
+execution generation on each attempt. Retries stop on activity cancellation.
+The worker checks cancellation again immediately before dispatch, but cannot
+recall a statement or request already sent. The retries never repeat user SQL
+or HTTP. Confirmed removal, malformed identities and denied user privileges
+remain permanent errors.
 No activity name, recorded input shape or SQL API changes are required.
 
 ### Satellite Drop

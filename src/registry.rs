@@ -39,7 +39,7 @@ pub fn create_activity_registry(
                 let sem = sql_semaphore.clone();
                 let router = sql_pool.clone();
                 async move {
-                    let mut route = router.route(ctx.instance_id()).await?;
+                    let mut route = router.route(&ctx).await?;
                     let mut execution_origin = None;
                     let input_json = if let Some(database) = route.database.as_deref() {
                         let mut input: activities::execute_sql::ExecuteSqlInput =
@@ -73,7 +73,7 @@ pub fn create_activity_registry(
             move |ctx: ActivityContext, instance_id: String| {
                 let pool = graph_pool.clone();
                 async move {
-                    let route = pool.route(ctx.instance_id()).await?;
+                    let route = pool.route(&ctx).await?;
                     let result = activities::load_function_graph::execute(
                         ctx,
                         route.pool.clone(),
@@ -114,7 +114,7 @@ pub fn create_activity_registry(
             move |ctx: ActivityContext, input_json: String| {
                 let pool = status_pool.clone();
                 async move {
-                    let route = pool.route(ctx.instance_id()).await?;
+                    let route = pool.route(&ctx).await?;
                     let result = activities::update_instance_status::execute(
                         ctx,
                         route.pool.clone(),
@@ -131,7 +131,7 @@ pub fn create_activity_registry(
             move |ctx: ActivityContext, input_json: String| {
                 let pool = node_status_pool.clone();
                 async move {
-                    let route = pool.route(ctx.instance_id()).await?;
+                    let route = pool.route(&ctx).await?;
                     let result = activities::update_node_status::execute(
                         ctx,
                         route.pool.clone(),
@@ -150,7 +150,7 @@ pub fn create_activity_registry(
                 let semaphore = http_semaphore.clone();
                 let policy = http_policy.clone();
                 async move {
-                    let mut route = pool.route(ctx.instance_id()).await?;
+                    let mut route = pool.route(&ctx).await?;
                     let result = activities::execute_http::execute(
                         ctx,
                         &mut route,
@@ -171,7 +171,7 @@ pub fn create_activity_registry(
                 let semaphore = multipart_semaphore.clone();
                 let policy = multipart_policy.clone();
                 async move {
-                    let mut route = pool.route(ctx.instance_id()).await?;
+                    let mut route = pool.route(&ctx).await?;
                     let result = activities::execute_multipart::execute(
                         ctx,
                         &mut route,

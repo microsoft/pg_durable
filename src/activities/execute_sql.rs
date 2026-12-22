@@ -256,19 +256,19 @@ pub(crate) async fn execute_in_origin(
     .await?;
 
     if let Some(source) = source.as_mut() {
-        source.validate().await?;
+        source.validate(&ctx).await?;
     }
     let mut conn = connect_as_user(&input.submitted_by, input.database.as_deref()).await?;
     if let Some(source) = source.as_mut() {
-        source.validate().await?;
+        source.validate(&ctx).await?;
     }
 
     if let Some(origin) = origin {
-        crate::origin::validate_execution_connection(&mut conn, &origin).await?;
+        crate::origin::validate_execution_connection(&mut conn, &origin, ctx.cancelled()).await?;
     }
     prepare_sql_quoting(&mut conn, input.sql_quoting_version).await?;
     if let Some(source) = source {
-        source.validate().await?;
+        source.validate(&ctx).await?;
     }
 
     execute_query(&ctx, &mut conn, &input.query).await
@@ -283,6 +283,7 @@ async fn execute_query(
     // user via df.sql() and executes under their own role via connect_as_user().
     // This is equivalent to the user running SQL directly.
     // See docs/spec-security-model.md §4 for the full threat model.
+    super::check_dispatch(ctx)?;
     match sqlx::query(query).fetch_all(conn).await {
         Ok(rows) => {
             let mut result_rows: Vec<serde_json::Value> = Vec::new();

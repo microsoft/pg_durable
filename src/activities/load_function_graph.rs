@@ -805,7 +805,7 @@ mod tests {
 
     #[test]
     fn classify_sqlstate_treats_privilege_and_schema_errors_as_permanent() {
-        for code in ["42501", "42883", "42P01", "22P02", "23505"] {
+        for code in ["42501", "42883", "42P01", "22P02", "23505", "55000"] {
             assert_eq!(
                 classify_sqlstate(code),
                 ErrorClass::Permanent,

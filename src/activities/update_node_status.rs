@@ -168,7 +168,8 @@ pub async fn execute(
     let execution_id = input.get("execution_id").and_then(|v| v.as_str());
 
     let origin = Origin::from_engine_id(ctx.instance_id())?;
-    retry_metadata(|| {
+    retry_metadata!(
+        ctx.cancelled(),
         write_status(
             &pool,
             origin.as_ref(),
@@ -178,7 +179,7 @@ pub async fn execute(
             result,
             execution_id,
         )
-    })
+    )
     .await
     .inspect_err(|error| ctx.trace_warn(format!("Node {node_id} status not recorded: {error}")))
 }
