@@ -14,6 +14,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use duroxide::runtime;
 use duroxide::{Client, ClientError, InstanceFilter};
 use duroxide_pg::PostgresProvider;
@@ -1250,6 +1251,138 @@ pub(crate) async fn delete_expired_instances_transaction(
     delete_expired_instances_tx(tx, &ids).await
 }
 
+/// The engine can finish without running the orchestration's final status
+/// activity. Page only active df rows, and never hold their locks across an
+/// engine lookup (which may be in a different database).
+async fn reconcile_terminal_instances(
+    pool: &sqlx::PgPool,
+    control: &sqlx::PgPool,
+    client: &Client,
+    schema: &str,
+    origin: Option<&Origin>,
+    after_id: &mut Option<String>,
+) -> Result<(), sqlx::Error> {
+    let previous = after_id.take();
+    let mut tx = crate::origin::begin_metadata(pool, origin).await?;
+    if origin.is_none() {
+        crate::origin::configure_metadata_transaction(&mut tx).await?;
+    }
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM df.instances
+         WHERE status OPERATOR(pg_catalog.=) ANY (ARRAY['pending', 'running'])
+           AND ($1::pg_catalog.text IS NULL OR id OPERATOR(pg_catalog.>) $1)
+         ORDER BY id LIMIT $2",
+    )
+    .bind(previous)
+    .bind(ORIGIN_ENGINE_BATCH)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if ids.len() == ORIGIN_ENGINE_BATCH as usize {
+        *after_id = ids.last().cloned();
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+
+    let prefix = crate::origin::engine_id_for_origin(origin, "");
+    let mut tx = control.begin().await?;
+    crate::origin::configure_metadata_transaction(&mut tx).await?;
+    let rows = sqlx::query_as::<_, (String, String, DateTime<Utc>, DateTime<Utc>)>(
+        &format!(
+            "SELECT requested.id, e.status, i.created_at, e.completed_at
+             FROM pg_catalog.unnest($1::pg_catalog.text[]) requested(id)
+             JOIN {schema}.instances i
+               ON i.instance_id OPERATOR(pg_catalog.=) ($2::pg_catalog.text OPERATOR(pg_catalog.||) requested.id)
+             JOIN {schema}.executions e
+               ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
+              AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+             WHERE i.parent_instance_id IS NULL AND i.created_at IS NOT NULL
+               AND e.status OPERATOR(pg_catalog.=) ANY (ARRAY['Completed', 'Failed'])
+               AND e.completed_at OPERATOR(pg_catalog.<)
+                   (pg_catalog.now() OPERATOR(pg_catalog.-) pg_catalog.make_interval(secs => 60))"
+        ),
+    )
+    .bind(&ids)
+    .bind(&prefix)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let mut local_ids = Vec::new();
+    let mut statuses = Vec::new();
+    let mut created = Vec::new();
+    let mut completed = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for (id, status, created_at, completed_at) in rows {
+        // The provider records cancellation as Failed. Only read history for
+        // those exceptional cases, and use the typed error, not its message.
+        let status = if status == "Completed" {
+            "completed"
+        } else {
+            let engine_id = format!("{prefix}{id}");
+            match tokio::time::timeout_at(deadline, client.get_orchestration_status(&engine_id))
+                .await
+            {
+                Ok(Ok(duroxide::OrchestrationStatus::Failed { details, .. })) => match details {
+                    duroxide::ErrorDetails::Application {
+                        kind: duroxide::AppErrorKind::Cancelled { .. },
+                        ..
+                    } => "cancelled",
+                    _ => "failed",
+                },
+                Ok(Ok(_)) => continue,
+                Ok(Err(error)) => {
+                    log!("pg_durable: cannot read terminal status for {engine_id}: {error}");
+                    continue;
+                }
+                Err(_) => {
+                    log!("pg_durable: terminal status lookup timed out; deferring remaining failures");
+                    break;
+                }
+            }
+        };
+        local_ids.push(id);
+        statuses.push(status);
+        created.push(created_at);
+        completed.push(completed_at);
+    }
+    if local_ids.is_empty() {
+        return Ok(());
+    }
+    let mut tx = crate::origin::begin_metadata(pool, origin).await?;
+    if origin.is_none() {
+        crate::origin::configure_metadata_transaction(&mut tx).await?;
+    }
+    // Recheck under the row lock: a finalizer or cancel wins, and an older
+    // engine root cannot supply the outcome for a reused local ID.
+    sqlx::query(
+        "WITH repairs AS (
+             SELECT d.id, s.status, s.completed_at
+             FROM ROWS FROM (
+                 pg_catalog.unnest($1::pg_catalog.text[]),
+                 pg_catalog.unnest($2::pg_catalog.text[]),
+                 pg_catalog.unnest($3::pg_catalog.timestamptz[]),
+                 pg_catalog.unnest($4::pg_catalog.timestamptz[])
+             ) s(id, status, created_at, completed_at)
+             JOIN df.instances d ON d.id OPERATOR(pg_catalog.=) s.id
+             WHERE d.status OPERATOR(pg_catalog.=) ANY (ARRAY['pending', 'running'])
+               AND d.created_at OPERATOR(pg_catalog.<=) s.created_at
+             FOR UPDATE OF d SKIP LOCKED
+         )
+         UPDATE df.instances d
+         SET status = r.status, updated_at = pg_catalog.now(), completed_at = r.completed_at
+         FROM repairs r WHERE d.id OPERATOR(pg_catalog.=) r.id",
+    )
+    .bind(&local_ids)
+    .bind(&statuses)
+    .bind(&created)
+    .bind(&completed)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
 async fn run_until_extension_dropped_or_shutdown(
     poll_pool: &sqlx::PgPool,
     maintenance_pool: &sqlx::PgPool,
@@ -1265,6 +1398,8 @@ async fn run_until_extension_dropped_or_shutdown(
     let router = Router::new(Arc::new(maintenance_pool.clone()));
     let mut control_cursor = None;
     let mut origin_cursor = OriginRetentionCursor::default();
+    let mut status_cursor = None;
+    let mut origin_status_cursor = OriginRetentionCursor::default();
     let mut engine_cursor = String::new();
     let mut legacy_cursor = String::new();
     let mut registration_cursor = (0i64, uuid::Uuid::nil());
@@ -1355,6 +1490,14 @@ async fn run_until_extension_dropped_or_shutdown(
                     Err(e) => { pending.control = false; control_cursor = None; log!("pg_durable: selecting expired instances failed: {e}"); },
                 } }
 
+                if pending.statuses {
+                    if let Err(error) = reconcile_terminal_instances(
+                        maintenance_pool, maintenance_pool, &client, &schema, None, &mut status_cursor,
+                    ).await {
+                        log!("pg_durable: terminal status reconciliation failed: {error}");
+                    }
+                    pending.statuses = status_cursor.is_some();
+                }
                 let retention = Duration::from_secs(retention_days as u64 * 86_400);
                 if pending.legacy { match reclaim_orphaned_instances(maintenance_pool, &client, &schema, retention, &mut legacy_cursor).await {
                     Ok(reclaimed) if reclaimed > 0 => {
@@ -1366,7 +1509,7 @@ async fn run_until_extension_dropped_or_shutdown(
                 pending.legacy = !legacy_cursor.is_empty(); }
 
                     if pending.origins { match sweep_registered_origins(
-                        maintenance_pool, &client, &router, &schema, retention_days, &mut origin_cursor,
+                        maintenance_pool, &client, &router, &schema, retention_days, &mut origin_cursor, &mut origin_status_cursor,
                     ).await {
                         Ok(more) => pending.origins = more,
                         Err(error) => { pending.origins = false; origin_cursor = OriginRetentionCursor::default(); log!("pg_durable: origin retention failed: {error}"); },
@@ -1395,7 +1538,11 @@ async fn run_until_extension_dropped_or_shutdown(
                             log!("pg_durable: submission accounting cleanup deferred: {error}");
                         },
                     } }
-                    pending.finish_slice(&mut origin_cursor)
+                    let more = pending.finish_slice(&mut origin_cursor);
+                    if !more {
+                        origin_status_cursor = OriginRetentionCursor::default();
+                    }
+                    more
                 };
                 tokio::pin!(maintenance);
                 loop {
@@ -1432,6 +1579,7 @@ const MAINTENANCE_CONTINUATION_DELAY: Duration = Duration::from_millis(100);
 
 struct MaintenanceProgress {
     control: bool,
+    statuses: bool,
     legacy: bool,
     origins: bool,
     engine: bool,
@@ -1443,6 +1591,7 @@ impl MaintenanceProgress {
     fn new() -> Self {
         Self {
             control: true,
+            statuses: true,
             legacy: true,
             origins: true,
             engine: true,
@@ -1453,6 +1602,7 @@ impl MaintenanceProgress {
 
     fn has_work(&self) -> bool {
         self.control
+            || self.statuses
             || self.legacy
             || self.origins
             || self.engine
@@ -1554,6 +1704,7 @@ async fn sweep_registered_origins(
     schema: &str,
     retention_days: i32,
     cursor: &mut OriginRetentionCursor,
+    statuses: &mut OriginRetentionCursor,
 ) -> Result<bool, String> {
     let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
     crate::origin::configure_metadata_transaction(&mut tx)
@@ -1572,10 +1723,14 @@ async fn sweep_registered_origins(
     .map_err(|error| format!("list registered origins: {error}"))?;
     tx.commit().await.map_err(|error| error.to_string())?;
     if origins.is_empty() {
-        return Ok(cursor.finish_round());
+        let retention_pending = cursor.finish_round();
+        let status_pending = statuses.finish_round();
+        return Ok(retention_pending || status_pending);
     }
     for (database_oid, installation_id) in origins {
-        if !cursor.enter((database_oid, installation_id)) {
+        let retire = cursor.enter((database_oid, installation_id));
+        let reconcile = statuses.enter((database_oid, installation_id));
+        if !retire && !reconcile {
             continue;
         }
         let origin = Origin {
@@ -1584,16 +1739,37 @@ async fn sweep_registered_origins(
             installation_id,
         };
         let previous_id = cursor.after_id.clone();
+        let previous_status_id = statuses.after_id.clone();
         let result = tokio::time::timeout(ORIGIN_OPERATION_TIMEOUT, async {
             let route = router.connect(&origin).await?;
-            let result = retire_origin_instances(
-                &route.pool,
-                client,
-                &origin,
-                retention_days,
-                &mut cursor.after_id,
-            )
-            .await;
+            let result = if retire {
+                retire_origin_instances(
+                    &route.pool,
+                    client,
+                    &origin,
+                    retention_days,
+                    &mut cursor.after_id,
+                )
+                .await
+            } else {
+                Ok(())
+            };
+            if reconcile {
+                if let Err(error) = reconcile_terminal_instances(
+                    &route.pool,
+                    pool,
+                    client,
+                    schema,
+                    Some(&origin),
+                    &mut statuses.after_id,
+                )
+                .await
+                {
+                    log!(
+                        "pg_durable: terminal status reconciliation for {origin:?} failed: {error}"
+                    );
+                }
+            }
             route.close().await;
             result
         })
@@ -1603,7 +1779,12 @@ async fn sweep_registered_origins(
             Ok(Err(error)) => log!("pg_durable: retention for origin {origin:?} deferred: {error}"),
             Err(_) => log!("pg_durable: retention for origin {origin:?} timed out"),
         }
-        cursor.resume_after_pass(previous_id);
+        if retire {
+            cursor.resume_after_pass(previous_id);
+        }
+        if reconcile {
+            statuses.resume_after_pass(previous_status_id);
+        }
     }
     Ok(true)
 }
@@ -2742,6 +2923,67 @@ mod tests {
     }
 
     #[pg_test]
+    fn terminal_reconciliation_checks_locks_age_and_generation() {
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let database = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        let test_admin = admin.clone();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            crate::origin::with_metadata_test_database(&admin, &database, move |database| async move {
+                let options = sqlx::postgres::PgConnectOptions::from_str(&postgres_connection_string())
+                    .unwrap().username(&test_admin).database(&database);
+                let url = sqlx::ConnectOptions::to_url_lossy(&options);
+                let mut config = crate::types::backend_provider_config(url.as_str(), "repair_engine");
+                config.migration_policy = duroxide_pg::MigrationPolicy::ApplyAll;
+                let client = Client::new(Arc::new(PostgresProvider::new_with_config(config).await.unwrap()));
+                let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2)
+                    .connect_with(options.options([("search_path", "repair_path,pg_catalog,pg_temp")]))
+                    .await.unwrap();
+                sqlx::raw_sql(
+                    "CREATE SCHEMA repair_path;
+                     CREATE FUNCTION repair_path.now() RETURNS timestamptz LANGUAGE plpgsql AS $$
+                     BEGIN RAISE EXCEPTION 'unexpected search path'; END $$;
+                     BEGIN;
+                     INSERT INTO df.instances(id, root_node, submitted_by, created_at)
+                     SELECT lpad(n::text,8,'0'),lpad(n::text,8,'0'),current_user::regrole,
+                         pg_catalog.now() - interval '1 day' FROM generate_series(1,4) n;
+                     INSERT INTO df.nodes(id,instance_id,node_type,query,submitted_by)
+                     SELECT id,id,'SQL','SELECT 1',submitted_by FROM df.instances;
+                     INSERT INTO repair_engine.instances(instance_id,orchestration_name,current_execution_id,created_at,updated_at)
+                     SELECT id,'test',CASE WHEN id='00000003' THEN 2 ELSE 1 END,
+                         created_at,pg_catalog.now() FROM df.instances;
+                     INSERT INTO repair_engine.executions(instance_id,execution_id,status,started_at,completed_at)
+                     SELECT id,1,'Completed',created_at,
+                         CASE WHEN id='00000002' THEN pg_catalog.now() ELSE pg_catalog.now()-interval '2 minutes' END
+                     FROM df.instances;
+                     INSERT INTO repair_engine.executions(instance_id,execution_id,status,started_at)
+                     VALUES ('00000003',2,'Running',pg_catalog.now());
+                     COMMIT;",
+                ).execute(&pool).await.unwrap();
+                let mut locked = pool.begin().await.unwrap();
+                sqlx::query("SELECT id FROM df.instances WHERE id='00000001' FOR UPDATE")
+                    .fetch_one(&mut *locked).await.unwrap();
+                let mut cursor = None;
+                reconcile_terminal_instances(&pool,&pool,&client,"repair_engine",None,&mut cursor).await.unwrap();
+                let done: Vec<String> = sqlx::query_scalar(
+                    "SELECT id FROM df.instances WHERE status='completed' AND completed_at IS NOT NULL",
+                ).fetch_all(&pool).await.unwrap();
+                assert_eq!(done, vec!["00000004"]);
+                locked.rollback().await.unwrap();
+                reconcile_terminal_instances(&pool,&pool,&client,"repair_engine",None,&mut cursor).await.unwrap();
+                let pending: Vec<String> = sqlx::query_scalar(
+                    "SELECT id FROM df.instances WHERE status='pending' ORDER BY id",
+                ).fetch_all(&pool).await.unwrap();
+                assert_eq!(pending, vec!["00000002","00000003"]);
+                pool.close().await;
+            }).await;
+        });
+    }
+
+    #[pg_test]
     fn control_retention_advances_past_running_instances() {
         let admin = Spi::get_one::<String>("SELECT current_user::text")
             .unwrap()
@@ -3116,6 +3358,7 @@ mod tests {
                 assert!(!cursor.enter(origin));
                 let mut progress = MaintenanceProgress {
                     control: false,
+                    statuses: false,
                     legacy: false,
                     origins: false,
                     engine: false,
@@ -3262,6 +3505,7 @@ mod tests {
                     assert_eq!(attempts, [0, cycle + 1, 0, 9 * (cycle + 1)]);
                     let mut progress = MaintenanceProgress {
                         control: false,
+                        statuses: false,
                         legacy: false,
                         origins: false,
                         engine: true,
