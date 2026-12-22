@@ -2657,7 +2657,11 @@ Notes:
 - In the control database, retention skips locked instances until a later pass.
   It waits for every known execution in the tree to finish and for queued
   work and dispatch locks to clear. A delayed timer can therefore postpone
-  removal. The worker deletes engine records and `df` rows in one transaction.
+  removal. Each transaction takes at most 64 dispatch advisory locks, or
+  `max_locks_per_transaction` if lower. A tree larger than that budget is
+  checked on its own without those advisory locks, so the checks cannot
+  exclude a simultaneous dispatch. The worker deletes engine records and
+  `df` rows in one transaction.
   A failed batch rolls back and is retried in smaller pages; an individual
   failure is deferred until the next scan. For satellites, the two stores are in
   different databases. The worker deletes engine records first; if the
