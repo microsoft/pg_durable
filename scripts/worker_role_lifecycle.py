@@ -170,11 +170,16 @@ def exercise_worker_lock_waits(cluster: Cluster) -> None:
                  "WHERE locktype='advisory' AND classid=8231 AND objid=1 AND granted);")
         with table_lock(cluster, relation):
             # Keep the SQL activity running throughout a blocked heartbeat.
-            if relation != "df._worker_epoch":
+            if relation == "df._worker_epoch":
+                last_beat = cluster.sql("SELECT last_seen_at FROM df._worker_epoch;")
+                wait_for_log(cluster, "heartbeat failed; keeping runtime", cluster.log.stat().st_size)
+            else:
                 cluster.sql("UPDATE public.worker_lock_gate SET release_sql=true;")
-            assert_write_blocked(cluster, relation, application)
+                assert_write_blocked(cluster, relation, application)
         cluster.sql("UPDATE public.worker_lock_gate SET release_sql=true;")
         wait_for(cluster, f"SELECT df.status({literal(instance)})='completed';")
+        if relation == "df._worker_epoch":
+            wait_for(cluster, f"SELECT last_seen_at > {literal(last_beat)} FROM df._worker_epoch;")
         require_equal(epoch(cluster), previous_epoch)
         require_equal(cluster.sql(
             "SELECT count(*) > 0 AND bool_and(status='completed') FROM df.nodes "
@@ -338,6 +343,14 @@ def exercise(cluster, pg_major):
         cluster.sql(f"ALTER ROLE {WORKER_ROLE} IN DATABASE postgres RESET ALL;")
         cluster.sql(f"REVOKE worker_role_decoy FROM {WORKER_ROLE}; DROP ROLE worker_role_decoy;")
         print("PASS: worker startup options override hostile role/database defaults", flush=True)
+
+        previous = epoch(cluster)
+        mark = cluster.log.stat().st_size
+        cluster.sql(f"ALTER ROLE {WORKER_ROLE} NOBYPASSRLS;")
+        wait_for_log(cluster, "worker identity is no longer usable", mark)
+        cluster.sql(f"ALTER ROLE {WORKER_ROLE} BYPASSRLS;")
+        cluster.wait_for_new_epoch(previous)
+        print("PASS: the heartbeat stops a runtime that lost its worker identity", flush=True)
 
         for setup, repair, message in (
             (f"ALTER ROLE {WORKER_ROLE} NOLOGIN;",

@@ -650,40 +650,55 @@ async fn has_extension_owned_duroxide_objects(
     result.map(|(owned,)| owned)
 }
 
-/// Return whether the session is a superuser after checking its login, identity and access.
+enum WorkerIdentity {
+    Superuser,
+    Worker,
+    Rejected(String),
+}
+
+/// A failed lookup is not evidence that the worker lost access.
 async fn validate_worker_identity(
     conn: &mut sqlx::PgConnection,
     expected: &str,
-) -> Result<bool, String> {
-    let (name, can_login, superuser, bypass_rls, can_connect): (String, bool, bool, bool, bool) =
-        sqlx::query_as(
-            "SELECT rolname, rolcanlogin, rolsuper, rolbypassrls,
-                    pg_catalog.has_database_privilege(CURRENT_USER, pg_catalog.current_database(), 'CONNECT')
-             FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) CURRENT_USER
-             AND rolname OPERATOR(pg_catalog.=) SESSION_USER",
-        )
-        .fetch_one(conn)
-        .await
-        .map_err(|error| format!("Worker identity check failed: {error}"))?;
-    if name != expected {
-        return Err(format!(
-            "Worker session uses role {name:?}, expected {expected:?}"
+) -> Result<WorkerIdentity, sqlx::Error> {
+    let row = sqlx::query_as::<_, (String, bool, bool, bool, bool)>(
+        "SELECT rolname, rolcanlogin, rolsuper, rolbypassrls,
+                pg_catalog.has_database_privilege(CURRENT_USER, pg_catalog.current_database(), 'CONNECT')
+         FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) CURRENT_USER
+         AND rolname OPERATOR(pg_catalog.=) SESSION_USER",
+    )
+    .fetch_optional(conn)
+    .await?;
+    let Some((name, can_login, superuser, bypass_rls, can_connect)) = row else {
+        return Ok(WorkerIdentity::Rejected(
+            "Worker session does not match its login role".into(),
         ));
+    };
+    if name != expected {
+        return Ok(WorkerIdentity::Rejected(format!(
+            "Worker session uses role {name:?}, expected {expected:?}"
+        )));
     }
     if !can_login {
-        return Err(format!("Worker role {name:?} requires LOGIN"));
+        return Ok(WorkerIdentity::Rejected(format!(
+            "Worker role {name:?} requires LOGIN"
+        )));
     }
     if !superuser && !bypass_rls {
-        return Err(format!(
+        return Ok(WorkerIdentity::Rejected(format!(
             "Worker role {name:?} requires BYPASSRLS or SUPERUSER"
-        ));
+        )));
     }
     if !can_connect {
-        return Err(format!(
+        return Ok(WorkerIdentity::Rejected(format!(
             "Worker role {name:?} requires CONNECT on its database"
-        ));
+        )));
     }
-    Ok(superuser)
+    Ok(if superuser {
+        WorkerIdentity::Superuser
+    } else {
+        WorkerIdentity::Worker
+    })
 }
 
 pub(crate) async fn validate_worker_privileges(
@@ -692,8 +707,13 @@ pub(crate) async fn validate_worker_privileges(
 ) -> Result<(), String> {
     // Avoid a table/column ACL scan on every origin connection when the
     // operator uses the default superuser, which bypasses those checks.
-    if validate_worker_identity(conn, &crate::types::get_worker_role()).await? {
-        return Ok(());
+    match validate_worker_identity(conn, &crate::types::get_worker_role())
+        .await
+        .map_err(|error| format!("Worker identity check failed: {error}"))?
+    {
+        WorkerIdentity::Superuser => return Ok(()),
+        WorkerIdentity::Worker => {}
+        WorkerIdentity::Rejected(error) => return Err(error),
     }
     let query_error = |error| format!("Worker privilege check failed: {error}");
     let usage: bool =
@@ -1053,39 +1073,44 @@ async fn register_origin_in_schema(
     Ok(())
 }
 
-/// Check whether our epoch sentinel still exists.
-///
-/// Returns `true` when the sentinel row is intact (keep running),
-/// `false` when the identity is unusable, the row is missing, or the query fails.
-async fn check_epoch_sentinel(pool: &sqlx::PgPool, epoch_id: &str) -> bool {
-    let mut conn = match pool.acquire().await {
-        Ok(conn) => conn,
-        Err(error) => {
-            log!("pg_durable: cannot acquire heartbeat connection: {error}");
-            return false;
-        }
-    };
-    if let Err(error) = validate_worker_identity(&mut conn, &crate::types::get_worker_role()).await
+/// Only a successful check can establish that the identity or sentinel is gone.
+async fn refresh_epoch_sentinel(pool: &sqlx::PgPool, epoch_id: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    crate::origin::configure_metadata_transaction(&mut tx).await?;
+    if let WorkerIdentity::Rejected(error) =
+        validate_worker_identity(&mut tx, &crate::types::get_worker_role()).await?
     {
         log!("pg_durable: worker identity is no longer usable: {error}");
-        return false;
+        return Ok(false);
     }
-    let result = sqlx::query(
-        "UPDATE df._worker_epoch SET last_seen_at = pg_catalog.now() WHERE epoch_id OPERATOR(pg_catalog.=) $1::pg_catalog.uuid RETURNING epoch_id",
+    let updated = sqlx::query(
+        "UPDATE df._worker_epoch SET last_seen_at = pg_catalog.now() WHERE epoch_id OPERATOR(pg_catalog.=) $1::pg_catalog.uuid",
     )
     .bind(epoch_id)
-    .fetch_optional(&mut *conn)
-    .await;
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        log!("pg_durable: epoch sentinel gone — extension dropped or recreated");
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
+}
 
-    match result {
-        Ok(Some(_)) => true,
-        Ok(None) => {
-            log!("pg_durable: epoch sentinel gone — extension dropped or recreated");
-            false
-        }
+async fn check_epoch_sentinel(pool: &sqlx::PgPool, epoch_id: &str) -> bool {
+    match refresh_epoch_sentinel(pool, epoch_id).await {
+        Ok(valid) => valid,
         Err(error) => {
-            log!("pg_durable: epoch sentinel check failed: {error}");
-            false
+            if matches!(
+                error.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("42P01" | "3F000")
+            ) {
+                log!("pg_durable: epoch sentinel unavailable: {error}");
+                false
+            } else {
+                log!("pg_durable: heartbeat failed; keeping runtime until next check: {error}");
+                true
+            }
         }
     }
 }
@@ -1286,7 +1311,9 @@ async fn run_until_extension_dropped_or_shutdown(
     let reconcile_check = tokio::time::sleep(effective_reconcile_interval);
     tokio::pin!(reconcile_check);
 
-    'processing: loop {
+    // A slow failed heartbeat can make the next tick immediately ready on
+    // every iteration. Don't rely on the shutdown sleep winning the select.
+    'processing: while !is_shutdown_requested() {
         tokio::select! {
             _ = tokio::time::sleep(shutdown_check_interval) => {
                 // is_shutdown_requested reads a volatile atomic; no spawn_blocking needed.
@@ -2432,6 +2459,19 @@ mod tests {
             next_initialization_retry(Duration::MAX),
             Duration::from_secs(60)
         );
+    }
+
+    #[pg_test]
+    fn worker_heartbeat_keeps_runtime_on_acquire_error() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let pool = sqlx::PgPool::connect_lazy(&postgres_connection_string()).unwrap();
+                pool.close().await;
+                assert!(check_epoch_sentinel(&pool, &uuid::Uuid::nil().to_string()).await);
+            });
     }
 
     #[pg_test]

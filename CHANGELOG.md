@@ -21,6 +21,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **Worker heartbeat:** A connection or query failure no longer causes the
+  worker to rebuild a healthy runtime and risk repeating in-flight steps.
+  Heartbeats now time out on lock waits and retry at the next interval.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

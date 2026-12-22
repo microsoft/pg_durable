@@ -200,11 +200,12 @@ The **epoch sentinel** solves this:
 
 - Extension SQL declares `df._worker_epoch (epoch_id UUID PRIMARY KEY, started_at TIMESTAMPTZ, last_seen_at TIMESTAMPTZ)`.
 - After init, the BGW inserts a row with a fresh UUID.
-- The running-state poll checks: "does my UUID still exist?" instead of "does the extension exist?"
-- Three outcomes:
-  - **Row exists** → keep running.
-  - **Row missing / different UUID** → extension was drop+recreated → break → reinit.
-  - **Query error** (table/schema gone) → extension was dropped → break → reinit.
+- Each heartbeat verifies the worker identity and updates `last_seen_at` for its UUID.
+  It uses a 1.5-second lock timeout and a 5-second statement timeout.
+- If the row, table or schema is missing, or the worker identity no longer meets
+  its requirements, the worker stops the runtime and tries to initialize again.
+- A failed connection or other query error, including a timeout, leaves the
+  runtime running. The worker logs the error and retries at the next heartbeat.
 
 Because `DROP EXTENSION CASCADE` removes the entire `df` schema (including `_worker_epoch`), the sentinel row is destroyed by a drop, so the running state can never miss a replacement.
 
