@@ -907,8 +907,9 @@ still fail without storing a body or including a body preview in the error.
 
 Each attempt inserts a fresh key rather than replacing another attempt's row.
 This prevents overlapping attempts with different responses from invalidating
-a recorded reference. A crash or cancellation after commit but before completion
-is recorded can leave an unreferenced row. Sink rows are not covered by
+a recorded reference. A timeout or connection loss during commit can leave
+an unreferenced row, as can a crash or cancellation after commit but before
+completion is recorded. Sink rows are not covered by
 pg_durable's history cleanup: manage their retention yourself, retaining rows
 while workflows still need them. Deleting or changing them can invalidate saved
 references.
