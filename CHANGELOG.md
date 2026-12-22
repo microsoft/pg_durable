@@ -21,6 +21,11 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **Named results (#456):** JOIN now keeps a branch's update when a later
+  branch returns the old value, and keeps sibling results when a branch calls
+  `df.break()`. Root loops retain named results across iterations just like
+  nested loops. Workflows whose graphs were loaded before the upgrade keep
+  their original behavior.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

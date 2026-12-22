@@ -20,7 +20,8 @@ use crate::activities;
 use crate::activities::load_function_graph::{TransactionAwareLoadInput, TransactionGraphProbe};
 use crate::types::{
     evaluate_condition, string_map_to_json, substitute_all_raw, substitute_all_with_options,
-    FunctionGraph, FunctionInput, FunctionNode, LoopConfig, SqlQuotingVersion, SystemVars,
+    FunctionGraph, FunctionInput, FunctionNode, LoopConfig, NamedResultsVersion, SqlQuotingVersion,
+    SystemVars,
 };
 
 /// Orchestration name for ExecuteFunctionGraph
@@ -539,7 +540,7 @@ pub async fn execute(ctx: OrchestrationContext, input_json: String) -> Result<St
         )
         .await;
 
-    let mut results: HashMap<String, String> = HashMap::new();
+    let mut results = input.results;
 
     // Create execution context with vars
     let exec_ctx = ExecutionContext {
@@ -1404,15 +1405,8 @@ async fn execute_loop_node(
         }
     }
 
-    // Rebuild this orchestration's own input for the next generation. The root
-    // orchestration re-enters with a `FunctionInput` (named results are rebuilt from
-    // scratch, as they always have been); an `execute_subtree` child re-enters with a
-    // `SubtreeInput` that threads the accumulated named results forward.
-    // Rebuild this orchestration's own input for the next generation. The root
-    // orchestration re-enters with a `FunctionInput` (named results are rebuilt from
-    // scratch, as they always have been); an `execute_subtree` child re-enters with a
-    // `SubtreeInput` that threads the accumulated named results forward. Both carry the
-    // graph snapshot forward so no generation re-reads `df.nodes`.
+    // Legacy root loops started each generation without named results. Keep their
+    // continuation bytes and subsequent substitutions unchanged.
     let graph_json =
         serde_json::to_string(graph).map_err(|e| format!("Failed to serialize graph: {e}"))?;
     let new_input_json = match exec_ctx.continuation {
@@ -1421,6 +1415,10 @@ async fn execute_loop_node(
                 instance_id: graph.instance_id.clone(),
                 label: exec_ctx.label.clone(),
                 vars: exec_ctx.vars.clone(),
+                results: match graph.named_results_version {
+                    NamedResultsVersion::Legacy => HashMap::new(),
+                    NamedResultsVersion::V1 => std::mem::take(results),
+                },
                 loop_iteration: next_iteration,
                 graph: Some(graph_json),
                 origin_xid: None,
@@ -1684,8 +1682,22 @@ fn parse_subtree_envelope(
     context: &str,
     parent_results: &mut HashMap<String, String>,
 ) -> NodeResult {
-    let envelope: SubtreeEnvelope =
+    merge_subtree_envelope(raw, context, parent_results, None)
+}
+
+fn merge_subtree_envelope(
+    raw: &str,
+    context: &str,
+    parent_results: &mut HashMap<String, String>,
+    inherited: Option<&HashMap<String, String>>,
+) -> NodeResult {
+    let mut envelope: SubtreeEnvelope =
         serde_json::from_str(raw).map_err(|e| format!("{context} envelope parse error: {e}"))?;
+    if let Some(inherited) = inherited {
+        envelope
+            .results
+            .retain(|name, value| inherited.get(name) != Some(value));
+    }
     parent_results.extend(envelope.results);
     match envelope.control {
         Some(SubtreeControl::Break) => Err(NodeError::Break(envelope.result)),
@@ -1791,38 +1803,28 @@ async fn execute_join_node(
     // Use ctx.join() - Duroxide's proper join method for parallel execution
     let results_vec = ctx.join(durable_futures).await;
 
-    // Process results - join now returns Vec<Result<String, String>> directly.
-    // Each Ok value is a JSON envelope {"result": "...", "results": {...}} produced by
-    // execute_subtree; unwrap it and merge the branch's named results into the parent map.
+    // Compare every branch against the same pre-JOIN snapshot, not the updates
+    // from earlier branches. The last branch to change a name wins.
+    let inherited = (!graph.named_results_version.is_legacy()).then_some(&*results);
+    let mut updates = HashMap::new();
     let mut join_results: Vec<serde_json::Value> = Vec::new();
     let mut selected_error: Option<(NodeError, Option<String>)> = None;
     for (i, result) in results_vec.into_iter().enumerate() {
-        match result {
+        let (error, loop_node_id) = match result {
             Ok(r) => {
                 let context = format!("JOIN branch {}", i + 1);
-                match parse_subtree_envelope(&r, &context, results) {
-                    Ok(branch_result) => {
-                        match serde_json::from_str::<serde_json::Value>(&branch_result) {
-                            Ok(parsed) => join_results.push(parsed),
-                            Err(e) => {
-                                let error = NodeError::Failure(format!(
-                                    "JOIN branch {} result parse error: {}",
-                                    i + 1,
-                                    e
-                                ));
-                                if !exec_ctx.failure_isolated {
-                                    return Err(error);
-                                }
-                                retain_higher_priority_join_error(&mut selected_error, error, None);
-                            }
-                        }
+                let branch = merge_subtree_envelope(&r, &context, &mut updates, inherited)
+                    .and_then(|value| {
+                        serde_json::from_str(&value).map_err(|e| {
+                            NodeError::Failure(format!("{context} result parse error: {e}"))
+                        })
+                    });
+                match branch {
+                    Ok(value) => {
+                        join_results.push(value);
+                        continue;
                     }
-                    Err(error) => {
-                        if !exec_ctx.failure_isolated {
-                            return Err(error);
-                        }
-                        retain_higher_priority_join_error(&mut selected_error, error, None);
-                    }
+                    Err(error) => (error, None),
                 }
             }
             Err(e) => {
@@ -1834,16 +1836,21 @@ async fn execute_join_node(
                     .map(|branch| branch.node_type.eq_ignore_ascii_case("loop"))
                     .unwrap_or(false)
                     .then(|| branch_ids[i].clone());
-                if !exec_ctx.failure_isolated {
-                    if let Some(loop_node_id) = loop_node_id {
-                        return fail_loop_child_future(ctx, graph, &loop_node_id, error).await;
-                    }
-                    return Err(error);
-                }
-                retain_higher_priority_join_error(&mut selected_error, error, loop_node_id);
+                (error, loop_node_id)
+            }
+        };
+        if exec_ctx.failure_isolated {
+            retain_higher_priority_join_error(&mut selected_error, error, loop_node_id);
+        } else {
+            // Keep the first error, but collect sibling results before propagating
+            // a break. Legacy histories stopped merging at the first error.
+            selected_error.get_or_insert((error, loop_node_id));
+            if graph.named_results_version.is_legacy() {
+                break;
             }
         }
     }
+    results.extend(updates);
 
     if let Some((error, loop_node_id)) = selected_error {
         if let Some(loop_node_id) = loop_node_id {
@@ -2344,6 +2351,7 @@ mod tests {
             instance_id: "deadbeef".to_string(),
             label: Some("waiting".to_string()),
             vars: HashMap::from([("key".to_string(), "value".to_string())]),
+            results: HashMap::new(),
             loop_iteration: 7,
             graph: None,
             origin_xid: Some("12345".to_string()),
@@ -2485,6 +2493,7 @@ mod tests {
             instance_id: "deadbeef".to_string(),
             root_node_id: "cafebabe".to_string(),
             nodes: std::collections::BTreeMap::new(),
+            named_results_version: NamedResultsVersion::Legacy,
             sql_quoting_version: SqlQuotingVersion::Legacy,
         };
         let exec_ctx = ExecutionContext {
@@ -2512,6 +2521,7 @@ mod tests {
         assert_eq!(second_input, expected);
 
         graph.sql_quoting_version = SqlQuotingVersion::V1;
+        graph.named_results_version = NamedResultsVersion::V1;
         let current_input = build_subtree_input(&graph, "deadbeef", &first, &exec_ctx).unwrap();
         assert_eq!(
             current_input,
@@ -2520,6 +2530,7 @@ mod tests {
         let subtree: SubtreeInput = serde_json::from_str(&current_input).unwrap();
         let inherited: FunctionGraph = serde_json::from_str(&subtree.graph).unwrap();
         assert_eq!(inherited.sql_quoting_version, SqlQuotingVersion::V1);
+        assert_eq!(inherited.named_results_version, NamedResultsVersion::V1);
     }
 
     #[test]
@@ -2698,5 +2709,24 @@ mod tests {
             parent.get("branch_result").map(String::as_str),
             Some("stored")
         );
+    }
+
+    #[test]
+    fn join_ignores_inherited_values_only_for_versioned_graphs() {
+        let initial = HashMap::from([("cursor".to_string(), "1".to_string())]);
+        let left = envelope_json(Some("Normal"), "0", serde_json::json!({"cursor": "2"}));
+        let right = envelope_json(
+            Some("Normal"),
+            "0",
+            serde_json::json!({"cursor": "1", "other": "3"}),
+        );
+        for (snapshot, expected) in [(None, "1"), (Some(&initial), "2")] {
+            let mut updates = HashMap::new();
+            for branch in [&left, &right] {
+                merge_subtree_envelope(branch, "JOIN", &mut updates, snapshot).unwrap();
+            }
+            assert_eq!(updates["cursor"], expected);
+            assert_eq!(updates["other"], "3");
+        }
     }
 }

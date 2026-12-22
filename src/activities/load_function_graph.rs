@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::types::{
     is_role_superuser_name, superuser_instances_enabled, FunctionGraph, FunctionNode,
-    SqlQuotingVersion,
+    NamedResultsVersion, SqlQuotingVersion,
 };
 
 /// Activity name for registration and scheduling
@@ -373,6 +373,7 @@ async fn load_visible_graph(
         instance_id,
         root_node_id,
         nodes,
+        named_results_version: NamedResultsVersion::V1,
         sql_quoting_version: SqlQuotingVersion::V1,
     };
 

@@ -1655,6 +1655,7 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
         instance_id: instance_id.clone(),
         label: label.map(|s| s.to_string()),
         vars,
+        results: Default::default(),
         loop_iteration: 0,
         // Generation 0 loads the graph from df.nodes; only a root loop continuing as new
         // carries it inline.

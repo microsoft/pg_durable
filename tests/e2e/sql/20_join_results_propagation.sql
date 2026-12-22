@@ -88,5 +88,53 @@ END $$;
 DROP TABLE _test_join_named;
 DROP TABLE test_join_named;
 
+CREATE TEMP TABLE _named_results (scenario text, instance_id text, expected int);
+
+-- All branches read 1. The last changed value wins, not the last inherited copy.
+INSERT INTO _named_results SELECT 'rebind', df.start(
+    ('SELECT 1' |=> 'cursor')
+    ~> df.join3(
+        'SELECT $cursor + 1' |=> 'cursor',
+        'SELECT $cursor + 2' |=> 'cursor',
+        'SELECT $cursor'
+    )
+    ~> 'SELECT $cursor AS actual'
+), 3;
+
+INSERT INTO _named_results SELECT 'break', df.start(
+    df.loop(df.break('"done"') & ('SELECT 4' |=> 'sibling'))
+    ~> 'SELECT $sibling AS actual'
+), 4;
+
+CREATE SEQUENCE test_named_iteration;
+INSERT INTO _named_results SELECT 'root loop', df.start(
+    df.loop(
+        df.if(
+            $$SELECT nextval('test_named_iteration') = 1$$,
+            'SELECT 4' |=> 'seed',
+            'SELECT $seed + 1 AS actual'
+        ),
+        'SELECT last_value = 1 FROM test_named_iteration'
+    )
+), 5;
+
+DO $$
+DECLARE
+    t record;
+    state text;
+    actual int;
+BEGIN
+    FOR t IN SELECT * FROM _named_results LOOP
+        state := df.await_instance(t.instance_id, 30);
+        actual := (df.result(t.instance_id)::jsonb #>> '{rows,0,actual}')::int;
+        IF state IS DISTINCT FROM 'completed' OR actual IS DISTINCT FROM t.expected THEN
+            RAISE EXCEPTION 'TEST FAILED [%]: expected %, got % (status %)',
+                t.scenario, t.expected, actual, state;
+        END IF;
+    END LOOP;
+END $$;
+
+DROP SEQUENCE test_named_iteration;
+DROP TABLE _named_results;
 RESET SESSION AUTHORIZATION;
 SELECT 'TEST PASSED' AS result;
