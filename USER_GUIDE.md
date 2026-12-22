@@ -2924,6 +2924,17 @@ SELECT df.grant_usage('admin_role', include_http => true, with_grant => true);
 
 This function is purely additive — it never issues REVOKE. To downgrade a role's privileges (e.g., remove HTTP access), call `df.revoke_usage()` first, then `df.grant_usage()` with the desired options.
 
+**Upgrading variable grants:** Starting in 0.2.10, new grants let roles
+set, unset and clear their variables without table-wide `UPDATE` or `DELETE`
+on `df.vars`. Use `df.unsetvar()` and `df.clearvars()` instead of direct
+deletes. `ALTER EXTENSION pg_durable UPDATE` changes the grant helpers, not
+existing privileges. Before a delegated administrator can grant the new
+privileges, refresh that administrator's access with `with_grant => true`.
+To narrow a previous grant, have the original grantor revoke and regrant it.
+Record any delegated grants first: revocation cascades, so restore
+administrators before the roles they manage. Check direct grants and
+inherited roles separately.
+
 > **Granting to `PUBLIC`:** `df.grant_usage('public')` grants every role access to
 > this database's `df` installation, not other installations. This defeats the
 > local deny-by-default posture. Combining it with `with_grant => true` also
@@ -2963,7 +2974,8 @@ GRANT UPDATE (status, updated_at) ON df.instances TO app_role;
 GRANT SELECT ON df.nodes TO app_role;
 GRANT INSERT (id, label, root_node, submitted_by, database) ON df.instances TO app_role;
 GRANT INSERT (id, instance_id, node_type, query, result_name, left_node, right_node, submitted_by, database) ON df.nodes TO app_role;
-GRANT SELECT, INSERT, UPDATE, DELETE ON df.vars TO app_role;
+GRANT SELECT, INSERT (name, value), UPDATE (value) ON df.vars TO app_role;
+GRANT INSERT (name) ON df._variable_removals TO app_role;
 ```
 
 > With `with_grant => true`, every `GRANT` above is issued `WITH GRANT OPTION` so the role can re-delegate access.
