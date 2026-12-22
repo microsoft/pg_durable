@@ -465,12 +465,7 @@ END $page$;
 
 DROP TABLE _page_state;
 
--- === Test: PR4 — completed_at is NULL for a non-completed (failed) instance ===
--- df.instances.completed_at is set only on successful completion (it stays NULL
--- for failed/cancelled instances). The pr4-page block above covers the completed
--- case; this block covers the failed case so the timestamp column's contract is
--- asserted in both directions. 'SELECT 1/0' fails the SQL node -> the instance
--- ends 'failed'.
+-- Failed and cancelled instances get a retention window after termination.
 CREATE TEMP TABLE _fail_state (instance_id TEXT);
 INSERT INTO _fail_state SELECT df.start('SELECT 1/0', 'pr4-fail');
 
@@ -510,14 +505,34 @@ BEGIN
     IF fcreated <> 1 THEN
         RAISE EXCEPTION 'TEST FAILED: failed instance created_at not populated (count=%)', fcreated;
     END IF;
-    IF fcompleted <> 0 THEN
-        RAISE EXCEPTION 'TEST FAILED: failed instance has completed_at set (count=%), expected NULL', fcompleted;
+    IF fcompleted <> 1 THEN
+        RAISE EXCEPTION 'TEST FAILED: failed instance missing completed_at';
     END IF;
-
-    RAISE NOTICE 'TEST PASSED: completed_at is NULL for failed instance';
 END $fail$;
 
 DROP TABLE _fail_state;
+
+CREATE TEMP TABLE _cancel_state AS SELECT df.start(df.sleep(300), 'pr4-cancel') AS id;
+DO $$
+DECLARE
+    inst_id TEXT := (SELECT id FROM _cancel_state);
+    before_cancel TIMESTAMPTZ := clock_timestamp();
+    cancelled_at TIMESTAMPTZ;
+BEGIN
+    IF has_column_privilege('df.instances', 'completed_at', 'UPDATE') THEN
+        RAISE EXCEPTION 'TEST FAILED: submitter can set completed_at directly';
+    END IF;
+    PERFORM df.cancel(inst_id);
+    SELECT completed_at INTO cancelled_at FROM df.instances WHERE id = inst_id;
+    IF cancelled_at IS NULL OR cancelled_at < before_cancel THEN
+        RAISE EXCEPTION 'TEST FAILED: wrong cancellation time: %', cancelled_at;
+    END IF;
+    PERFORM df.cancel(inst_id);
+    IF (SELECT completed_at FROM df.instances WHERE id = inst_id) IS DISTINCT FROM cancelled_at THEN
+        RAISE EXCEPTION 'TEST FAILED: repeated cancellation changed completed_at';
+    END IF;
+END $$;
+DROP TABLE _cancel_state;
 
 RESET SESSION AUTHORIZATION;
 

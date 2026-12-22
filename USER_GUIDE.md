@@ -2309,7 +2309,10 @@ SELECT * FROM df.list_instances(NULL, 100, 'nightly-report');
 
 **Paginated overload columns:** the six above plus `created_at`, `completed_at`, `next_cursor`
 
-`created_at` and `completed_at` are the submit/completion timestamps from `df.instances`. `completed_at` is `NULL` until the run reaches `completed` (it stays `NULL` for `failed`/`cancelled`). Rows are returned newest-first (`created_at DESC`, then `id` as a stable tiebreaker).
+`created_at` and `completed_at` are the submission and termination timestamps
+from `df.instances`. `completed_at` covers success, failure and cancellation.
+Older failures or cancellations can have a `NULL` timestamp. Rows are returned
+newest-first (`created_at DESC`, then `id` as a stable tiebreaker).
 
 #### Paginating large result sets (issue #146)
 
@@ -2650,8 +2653,9 @@ it is eligible for removal.
 
 Notes:
 
-- "Age" is measured from `completed_at` when set (instances that reached
-  `completed`), otherwise from `created_at`. `updated_at` is intentionally **not**
+- Age is measured from `completed_at` when set, otherwise from `created_at`.
+  Run `ALTER EXTENSION pg_durable UPDATE` in each existing installation to
+  record the time of future cancellations. `updated_at` is intentionally **not**
   used, because it is user-writable and would let a low-privilege user influence
   what is removed.
 - A pass retires an instance's engine record **before** deleting its `df` rows, so

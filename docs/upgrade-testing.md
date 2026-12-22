@@ -365,6 +365,17 @@ what the upgrade script handles, and any backward compatibility considerations.
 
 ### v0.2.9 → v0.2.10 (unreleased)
 
+#### Retention after failure or cancellation
+
+The worker records `completed_at` on failure using the existing column and
+worker privileges, including on older schemas (B1). Fresh installs and the
+upgrade script add a `BEFORE UPDATE` trigger on `df.instances` that records
+the first cancellation time. The trigger modifies `NEW` as the caller, without
+granting direct access to the timestamp or bypassing RLS. The binary does not
+call the trigger function or need to detect its presence. Cancellation keeps
+its previous behavior until `ALTER EXTENSION pg_durable UPDATE`.
+Existing rows are not backfilled and durable history is unchanged (B2).
+
 #### Database usage statistics
 
 Fresh installs and the upgrade script add `df.usage_stats`, a database-wide

@@ -69,7 +69,7 @@ async fn update_status(
     // Never overwrite a terminal state ('completed', 'failed', 'cancelled') with any status.
     // This prevents a race where an in-flight activity (scheduled just before cancel was
     // processed) tries to flip the status back from 'cancelled' to 'running'/'completed'.
-    let query = if status == "completed" {
+    let query = if matches!(status, "completed" | "failed" | "cancelled") {
         sqlx::query(
             "UPDATE df.instances
              SET status = $1, completed_at = pg_catalog.now(), updated_at = pg_catalog.now()
@@ -160,6 +160,18 @@ mod tests {
                     update_status(&mut tx, &id, "running").await.unwrap(),
                     StatusUpdate::Updated
                 );
+                assert_eq!(
+                    update_status(&mut tx, &id, "failed").await.unwrap(),
+                    StatusUpdate::Updated
+                );
+                let stamped: bool = sqlx::query_scalar(
+                    "SELECT completed_at IS NOT NULL FROM df.instances WHERE id=$1",
+                )
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                assert!(stamped);
                 for terminal in ["completed", "failed", "cancelled"] {
                     sqlx::query("UPDATE df.instances SET status=$1 WHERE id=$2")
                         .bind(terminal)

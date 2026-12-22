@@ -3,6 +3,25 @@
 
 CREATE INDEX idx_instances_submitted_by ON df.instances(submitted_by, id);
 
+-- df.cancel() runs as the caller. Stamp NEW without granting the caller
+-- UPDATE on completed_at or elevating privileges for the status write.
+CREATE FUNCTION df._stamp_cancellation() RETURNS pg_catalog.trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $fn$
+BEGIN
+    NEW.completed_at := pg_catalog.clock_timestamp();
+    RETURN NEW;
+END;
+$fn$;
+REVOKE EXECUTE ON FUNCTION df._stamp_cancellation() FROM PUBLIC;
+CREATE TRIGGER df_stamp_cancellation
+BEFORE UPDATE OF status ON df.instances
+FOR EACH ROW WHEN (NEW.status OPERATOR(pg_catalog.=) 'cancelled'
+    AND NEW.completed_at IS NULL
+    AND (OLD.status IS NULL OR OLD.status OPERATOR(pg_catalog.=) ANY (ARRAY['pending', 'running'])))
+EXECUTE FUNCTION df._stamp_cancellation();
+
 -- Use the owner's table privileges so a reader can see database-wide counts
 -- without access to individual workflows. Grant SELECT separately from df.grant_usage().
 CREATE VIEW df.usage_stats WITH (security_barrier = true) AS

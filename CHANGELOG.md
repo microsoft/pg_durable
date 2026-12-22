@@ -21,6 +21,10 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **Retention after failure or cancellation:** New failures and cancellations
+  set `completed_at`, so retention measures age from termination rather than
+  submission. On existing installations run `ALTER EXTENSION pg_durable UPDATE`
+  to enable cancellation timestamps. Existing rows are not backfilled.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

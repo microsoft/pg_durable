@@ -657,7 +657,7 @@ The two overloads have non-overlapping arities (basic matches 0–2 arguments, p
 
 **Paginated overload columns:** the six above plus `created_at`, `completed_at`, `next_cursor`.
 
-- `created_at` / `completed_at` are the submit and completion timestamps from `df.instances`. `completed_at` is `NULL` until the instance reaches `completed` (it stays `NULL` for `failed`/`cancelled`).
+- `created_at` / `completed_at` record submission and termination, including failure and cancellation. `completed_at` can be `NULL` on older failed or cancelled instances, and on cancellations before the extension schema is upgraded.
 - Rows are ordered `created_at DESC, id ASC` (deterministic, served by the `(created_at DESC, id)` indexes on `df.instances`).
 - `next_cursor` is the token to fetch the page *after* this one. It is the same value on every row of a page and `NULL` on the final page.
 
