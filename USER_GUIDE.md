@@ -2610,7 +2610,7 @@ Those instances keep their engine records and `df` rows and are revisited on a
 later scan, without blocking cleanup of later eligible instances.
 Once a scan begins, unfinished pages continue after a 100 ms yield rather than
 waiting for another `reconcile_interval`. Each slice visits one registered origin
-for at most one 1,000-candidate page, then other origins get a turn before a busy
+for at most one 500-candidate page, then other origins get a turn before a busy
 origin resumes. Only age-expired or excess-over-10,000 rows consume the retention
 candidate budget. Legacy orphan candidates exclude satellite roots and children
 in SQL before their bounded page is loaded into memory.

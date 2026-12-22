@@ -1436,6 +1436,8 @@ async fn run_until_extension_dropped_or_shutdown(
 
 const ORIGIN_BATCH: i64 = 1;
 const ORIGIN_ENGINE_BATCH: i64 = 100;
+// Each satellite candidate now requires two transactions under the slice deadline.
+const ORIGIN_RETENTION_PAGE: i64 = 500;
 const ORIGIN_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 const MAINTENANCE_CONTINUATION_DELAY: Duration = Duration::from_millis(100);
 
@@ -1548,10 +1550,19 @@ where
     if candidates.is_empty() {
         *after_id = None;
     }
-    for candidate in candidates {
-        *after_id = Some(candidate.id.clone());
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let id = candidate.id.clone();
+        // If the first row alone times out, move past it. Otherwise keep
+        // the last completed cursor until the in-flight row has a result.
+        if index == 0 {
+            *after_id = Some(id.clone());
+        }
         if candidate.is_expired(max_keep) {
-            retire(candidate).await?;
+            let result = retire(candidate).await;
+            *after_id = Some(id);
+            result?;
+        } else {
+            *after_id = Some(id);
         }
     }
     Ok(())
@@ -1634,12 +1645,12 @@ async fn retire_origin_instances(
         retention_days,
         after_id.as_deref(),
         TERMINAL_INSTANCE_MAX_KEEP,
-        i64::from(RECLAIM_BATCH),
+        ORIGIN_RETENTION_PAGE,
     )
     .await
     .map_err(|error| error.to_string())?;
     tx.commit().await.map_err(|error| error.to_string())?;
-    let full_page = candidates.len() == RECLAIM_BATCH as usize;
+    let full_page = candidates.len() == ORIGIN_RETENTION_PAGE as usize;
     retire_origin_candidates(
         candidates,
         after_id,
@@ -3333,6 +3344,31 @@ mod tests {
                 .await
                 .is_err());
                 assert_eq!(after_id.as_deref(), Some("00000001"));
+                let page = ["00000001", "00000002"]
+                    .into_iter()
+                    .map(|id| OriginRetentionCandidate {
+                        id: id.into(),
+                        xmin: "1".into(),
+                        terminal_rank: 1,
+                        expired_by_age: true,
+                    })
+                    .collect();
+                let mut partial = None;
+                assert!(tokio::time::timeout(
+                    Duration::ZERO,
+                    retire_origin_candidates(page, &mut partial, 10, |candidate| async move {
+                        if candidate.id == "00000002" {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(())
+                    }),
+                )
+                .await
+                .is_err());
+                assert_eq!(
+                    partial, after_id,
+                    "do not skip a row interrupted at the end of a slice"
+                );
 
                 let mut cursor = OriginRetentionCursor {
                     origin: (42, uuid::Uuid::from_u128(7)),
