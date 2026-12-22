@@ -319,8 +319,11 @@ Connection/resource waits, temporary disabled connections and retryable database
 errors feed the existing typed `retry` response and bounded orchestration backoff.
 Other activities retry transient routing and validation failures locally,
 up to three times with backoff. The execution connection check and HTTP
-privilege checks use fresh transactions. A connection refusal with SQLSTATE
-`55000` prompts a new database lookup by OID, not an unconditional retry.
+privilege checks use fresh transactions. If an origin metadata connection is
+refused with `55000`, including when replacing an idle connection, the worker
+uses the route's reserved connection slot for a bounded OID lookup in the
+control database. A disabled or renamed database is retryable. The same
+SQLSTATE from an unrelated login trigger or workflow SQL is not.
 Node status writes use the same bound and recheck the installation and
 execution generation on each attempt. Retries stop on activity cancellation.
 The worker checks cancellation again immediately before dispatch, but cannot

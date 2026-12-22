@@ -113,6 +113,25 @@ BEGIN
 END $$;
 DROP VIEW _e87_waiting;
 DROP TABLE _e87_first;
+-- A statement failure is not a connection refusal, even with the same SQLSTATE.
+-- The successful step above consumed the first sequence value.
+DO $$
+DECLARE instance text; status text; attempts bigint;
+BEGIN
+    SELECT id INTO instance FROM dblink('e87source', $sql$
+        SELECT df.start($step$DO $body$ BEGIN
+            PERFORM nextval('public.sql_attempts');
+            RAISE EXCEPTION 'user statement failure' USING ERRCODE = '55000';
+        END $body$;$step$)
+    $sql$) AS source(id text);
+    SELECT s INTO status FROM dblink('e87source', format('SELECT df.await_instance(%L, 30)', instance))
+        AS source(s text);
+    SELECT n INTO attempts FROM dblink('e87source', 'SELECT last_value FROM public.sql_attempts')
+        AS source(n bigint);
+    IF status IS DISTINCT FROM 'failed' OR attempts IS DISTINCT FROM 2 THEN
+        RAISE EXCEPTION 'TEST FAILED: expected one failing user statement: %, %', status, attempts;
+    END IF;
+END $$;
 -- The same wrapper must not retry a confirmed installation replacement.
 DELETE FROM _e87_state;
 SELECT dblink_exec('e87source', 'BEGIN');

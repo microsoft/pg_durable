@@ -1,5 +1,6 @@
 use pgrx::prelude::*;
-use sqlx::{postgres::PgConnectOptions, Connection, PgConnection, PgPool, Postgres, Transaction};
+use sqlx::postgres::{PgConnectOptions, PgDatabaseError, PgSeverity};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use std::{
     str::FromStr,
     sync::{Arc, OnceLock},
@@ -213,11 +214,68 @@ pub(crate) async fn lock_and_validate(
     check_identity(connection, origin).await
 }
 
+async fn lookup_database(
+    control: impl sqlx::PgExecutor<'_>,
+    origin: &Origin,
+) -> Result<Option<(String, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT datname, datallowconn FROM pg_catalog.pg_database
+         WHERE oid OPERATOR(pg_catalog.=) $1::pg_catalog.int8::pg_catalog.oid",
+    )
+    .bind(i64::from(origin.database_oid))
+    .fetch_optional(control)
+    .await
+}
+
+pub(crate) async fn begin_route_transaction(
+    pool: &PgPool,
+    origin: Option<&Origin>,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let (origin, error) = match (origin, pool.begin().await) {
+        (Some(origin), Err(error)) => (origin, error),
+        (_, result) => return result,
+    };
+    // A refused login is FATAL. A statement error from BEGIN is not.
+    if !error
+        .as_database_error()
+        .and_then(|e| e.try_downcast_ref::<PgDatabaseError>())
+        .is_some_and(|e| e.severity() == PgSeverity::Fatal && e.code() == "55000")
+    {
+        return Err(error);
+    }
+
+    // A refused connection leaves the route's one reserved slot free. Use it
+    // for a bounded control lookup, not another connection to the disabled DB.
+    let options = pool.connect_options();
+    let control = options.as_ref().clone().database(&types::get_database());
+    let current = tokio::time::timeout(pool.options().get_acquire_timeout(), async {
+        let mut probe = PgConnection::connect_with(&control).await?;
+        let result = lookup_database(&mut probe, origin).await;
+        // Closing a read-only probe cannot change the catalog result.
+        let _ = probe.close().await;
+        result
+    })
+    .await
+    .map_err(|_| sqlx::Error::PoolTimedOut)??;
+    let Some((database, allowed)) = current else {
+        return Err(sqlx::Error::Protocol(REPLACED.into()));
+    };
+    if !allowed || options.get_database() != Some(&database) {
+        log!(
+            "pg_durable: origin database {} stopped accepting metadata connections",
+            origin.database_oid
+        );
+        return Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, error).into());
+    }
+    // An unrelated login trigger can raise the same SQLSTATE.
+    Err(error)
+}
+
 pub(crate) async fn begin_metadata(
     pool: &PgPool,
     origin: Option<&Origin>,
 ) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_route_transaction(pool, origin).await?;
     if let Some(origin) = origin {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
@@ -381,10 +439,9 @@ impl Route {
 
     async fn validate_typed(&self, check_worker_grants: bool) -> Result<(), RoutingError> {
         if let Some(origin) = self.origin.as_ref() {
-            let mut tx =
-                self.pool.begin().await.map_err(|error| {
-                    RoutingError::database("Origin admission unavailable", error)
-                })?;
+            let mut tx = begin_route_transaction(&self.pool, Some(origin))
+                .await
+                .map_err(|error| RoutingError::database("Origin admission unavailable", error))?;
             sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .execute(&mut *tx)
                 .await
@@ -467,8 +524,18 @@ impl Router {
         let permit = acquire_connections(1)
             .await
             .map_err(RoutingError::Retryable)?;
-        let database = self.database_name(origin).await?;
-        let pool = self.connect_database(origin, &database).await?;
+        let (database, allowed) = lookup_database(self.control.as_ref(), origin)
+            .await
+            .map_err(|error| RoutingError::database("Origin database lookup failed", error))?
+            .ok_or_else(|| RoutingError::Permanent("Origin database removed".into()))?;
+        if !allowed {
+            return Err(RoutingError::Retryable(
+                "Origin database connections disabled".into(),
+            ));
+        }
+        // Admission opens the first connection through the same path as any
+        // later reconnect after SQLx retires an idle session.
+        let pool = self.database_pool(&database);
         let route = Route {
             pool: Arc::new(pool),
             database: Some(database),
@@ -479,49 +546,15 @@ impl Router {
         Ok(route)
     }
 
-    async fn database_name(&self, origin: &Origin) -> Result<String, RoutingError> {
-        let (database, allowed): (String, bool) = sqlx::query_as(
-            "SELECT datname, datallowconn FROM pg_catalog.pg_database
-             WHERE oid OPERATOR(pg_catalog.=) $1::pg_catalog.int8::pg_catalog.oid",
-        )
-        .bind(i64::from(origin.database_oid))
-        .fetch_optional(self.control.as_ref())
-        .await
-        .map_err(|error| RoutingError::database("Origin database lookup failed", error))?
-        .ok_or_else(|| RoutingError::Permanent("Origin database removed".into()))?;
-        if !allowed {
-            return Err(RoutingError::Retryable(
-                "Origin database connections disabled".into(),
-            ));
-        }
-        Ok(database)
-    }
-
-    async fn connect_database(
-        &self,
-        origin: &Origin,
-        database: &str,
-    ) -> Result<PgPool, RoutingError> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
+    fn database_pool(&self, database: &str) -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(Duration::from_secs(5))
-            .connect_with(self.connection_options.clone().database(database).options([
+            .connect_lazy_with(self.connection_options.clone().database(database).options([
                 ("search_path", "pg_catalog,pg_temp"),
                 ("lock_timeout", "1500ms"),
                 ("statement_timeout", "5s"),
             ]))
-            .await;
-        if let Err(error) = &pool {
-            // ALLOW_CONNECTIONS can change between lookup and connect. 55000
-            // alone is not enough: a login trigger can raise it too.
-            if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("55000") {
-                let current = self.database_name(origin).await?;
-                if current != database {
-                    return Err(RoutingError::Retryable("Origin database renamed".into()));
-                }
-            }
-        }
-        pool.map_err(|error| RoutingError::database("Origin database connection failed", error))
     }
 }
 
@@ -748,18 +781,19 @@ mod tests {
                          BEGIN RAISE EXCEPTION 'test login refusal' USING ERRCODE = '55000'; END $$;
                          CREATE EVENT TRIGGER refuse_test_login ON login EXECUTE FUNCTION public.refuse_test_login()",
                     ).execute(&mut connection).await.unwrap();
-                    assert!(matches!(router.connect_database(&origin, &database).await,
+                    assert!(matches!(router.connect_typed(&origin).await,
                         Err(RoutingError::Permanent(message)) if message.contains("test login refusal")));
                     sqlx::query("DROP EVENT TRIGGER refuse_test_login").execute(&mut connection).await.unwrap();
                 }
                 connection.close().await.unwrap();
                 ddl.close().await.unwrap();
 
-                let name = router.database_name(&origin).await.unwrap();
+                let pool = router.database_pool(&database);
                 sqlx::query(&format!("ALTER DATABASE {database} ALLOW_CONNECTIONS false"))
                     .execute(router.control.as_ref()).await.unwrap();
-                assert!(matches!(router.connect_database(&origin, &name).await,
-                    Err(RoutingError::Retryable(message)) if message.contains("connections disabled")));
+                let error = begin_route_transaction(&pool, Some(&origin)).await.unwrap_err();
+                assert!(matches!(RoutingError::database("connect", error), RoutingError::Retryable(_)));
+                pool.close().await;
                 router.control.close().await;
             })
         );

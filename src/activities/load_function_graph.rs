@@ -319,7 +319,10 @@ async fn load_visible_graph(
     // submitted_by = <superuser> directly, bypassing the df.start() check.
     let allow_super = superuser_instances_enabled();
     if !allow_super || instance_submitted_by == crate::types::get_worker_role() {
-        let is_super = is_role_superuser_name(pool, &instance_submitted_by)
+        let tx = crate::origin::begin_route_transaction(pool, origin)
+            .await
+            .map_err(|e| classified_load_graph_error("superuser check connection", e))?;
+        let is_super = is_role_superuser_name(tx, &instance_submitted_by)
             .await
             .map_err(|e| {
                 LoadGraphError::Retryable(format!(

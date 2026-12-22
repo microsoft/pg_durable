@@ -102,9 +102,10 @@ BEGIN
     $check$, case_name), 'initial HTTP authorization succeeded before catalog admission');
 END $$;
 CREATE FUNCTION pg_temp.e85_finish(case_name text, expected_error text DEFAULT NULL,
-    retry_check boolean DEFAULT false) RETURNS void LANGUAGE plpgsql AS $$
+    retry_check boolean DEFAULT false, reconnect boolean DEFAULT false) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE expected text := CASE WHEN expected_error IS NULL THEN 'ActivityCompleted' ELSE 'ActivityFailed' END;
     requests int; status text; code int;
+    terminated boolean;
     first_attempt timestamptz;
     blocked_check text := $check$
         SELECT query_start FROM pg_stat_activity WHERE datname = '_e85_origin'
@@ -115,6 +116,9 @@ BEGIN
     -- Only the final privilege check needs the graph tables before dispatch.
     IF retry_check THEN
         PERFORM dblink_exec('e85source', 'BEGIN; LOCK TABLE df.nodes IN ACCESS EXCLUSIVE MODE');
+    ELSIF reconnect THEN
+        -- Let the catalog connection open before refusing new connections.
+        PERFORM dblink_exec('e85source', 'BEGIN; LOCK TABLE df._installation IN ACCESS EXCLUSIVE MODE');
     END IF;
     PERFORM dblink_exec('e85gate', 'COMMIT');
     IF retry_check THEN
@@ -123,6 +127,24 @@ BEGIN
         PERFORM pg_temp.e85_wait(format('SELECT EXISTS (%s AND query_start > %L)', blocked_check, first_attempt),
             'privilege check retried in a fresh transaction');
         PERFORM dblink_exec('e85source', 'ROLLBACK');
+    ELSIF reconnect THEN
+        PERFORM pg_temp.e85_wait($check$
+            SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = '_e85_origin'
+                AND application_name = 'pg_durable:worker:workflow-sql' AND wait_event_type = 'Lock'
+                AND query LIKE 'LOCK TABLE ONLY df._installation IN ACCESS SHARE MODE%')
+        $check$, 'catalog connection is open before the final privilege check');
+        PERFORM dblink_exec('e85gate', 'ALTER DATABASE _e85_origin ALLOW_CONNECTIONS false');
+        SELECT pg_terminate_backend(pid) INTO STRICT terminated FROM pg_stat_activity
+            WHERE datname = '_e85_origin' AND application_name = 'pg_durable:worker:management'
+              AND state = 'idle' AND query LIKE 'ROLLBACK%';
+        IF NOT terminated THEN RAISE EXCEPTION 'TEST FAILED: could not terminate idle metadata session'; END IF;
+        PERFORM dblink_exec('e85source', 'ROLLBACK');
+        PERFORM pg_temp.e85_wait(format($check$
+            SELECT pg_read_file(current_setting('test.e85_log'), log_offset, 1048576, true)
+                LIKE '%%origin database ' || split_part(engine_id, '-', 2) || ' stopped accepting metadata connections%%'
+            FROM _e85_cases WHERE name = %L
+        $check$, case_name), 'metadata reconnect observed disabled connections');
+        PERFORM dblink_exec('e85gate', 'ALTER DATABASE _e85_origin ALLOW_CONNECTIONS true');
     END IF;
     PERFORM pg_temp.e85_wait(format(
         'SELECT EXISTS (SELECT 1 FROM _e85_history WHERE name = %L AND outcome IS NOT NULL)', case_name),
@@ -169,12 +191,8 @@ SELECT dblink_exec('e85source',
 SELECT pg_temp.e85_finish('revoked-multipart', '%EXECUTE privilege%');
 SELECT pg_temp.e85_setup();
 
--- An idle metadata connection is no longer an installation-lifetime guard.
--- Losing it can reconnect only to the exact original installation.
 SELECT pg_temp.e85_start('reconnected', false);
-SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '_e85_origin'
-    AND application_name = 'pg_durable:worker:management' AND state = 'idle' AND query LIKE 'ROLLBACK%';
-SELECT pg_temp.e85_finish('reconnected');
+SELECT pg_temp.e85_finish('reconnected', reconnect => true);
 
 SELECT pg_temp.e85_start('same-oid-replacement', true);
 SELECT dblink_exec('e85source', 'DROP EXTENSION pg_durable CASCADE');
@@ -202,6 +220,6 @@ DELETE FROM df.instances WHERE id IN (SELECT control_id FROM _e85_cases);
 COMMIT;
 DROP VIEW _e85_history;
 DROP TABLE _e85_cases;
-DROP FUNCTION pg_temp.e85_setup(), pg_temp.e85_start(text, bool), pg_temp.e85_finish(text, text, bool),
+DROP FUNCTION pg_temp.e85_setup(), pg_temp.e85_start(text, bool), pg_temp.e85_finish(text, text, bool, bool),
     pg_temp.e85_wait(text, text);
 SELECT 'TEST PASSED: HTTP admission revalidates source identity and privileges after catalog waits' AS result;
