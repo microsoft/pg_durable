@@ -1739,30 +1739,17 @@ async fn origin_reclaim_candidates(
     crate::origin::configure_metadata_transaction(&mut tx)
         .await
         .map_err(|error| error.to_string())?;
-    let candidates: Vec<(String, String)> = sqlx::query_as(&format!(
-        "SELECT i.instance_id, e.status FROM {schema}.instances i
+    let candidates: Vec<(String, String, bool)> = sqlx::query_as(&format!(
+        "SELECT i.instance_id, e.status, i.instance_id OPERATOR(pg_catalog.~~) ANY ($3::pg_catalog.text[])
+         FROM {schema}.instances i
          JOIN {schema}.executions e ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
              AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
          WHERE i.instance_id OPERATOR(pg_catalog.>) $1 AND i.parent_instance_id IS NULL
              AND i.instance_id OPERATOR(pg_catalog.!~~) '%::%'
-             AND CASE WHEN i.instance_id OPERATOR(pg_catalog.~~) ANY ($3::pg_catalog.text[])
-                 THEN NOT EXISTS (
-                     -- The transaction creating an installation can also submit
-                     -- its first root before other sessions see the installation.
-                     SELECT 1 FROM (
-                         SELECT h.event_data FROM {schema}.history h
-                         WHERE h.instance_id OPERATOR(pg_catalog.=) i.instance_id
-                         ORDER BY h.execution_id, h.event_id LIMIT 1
-                     ) first_event
-                     WHERE NOT pg_catalog.pg_visible_in_snapshot(
-                         pg_catalog.json_extract_path_text(
-                             pg_catalog.json_extract_path_text(first_event.event_data::pg_catalog.json, 'input')::pg_catalog.json,
-                             'origin_xid')::pg_catalog.xid8,
-                         pg_catalog.pg_current_snapshot()))
-                 ELSE e.status OPERATOR(pg_catalog.=) 'Failed'
+             AND (i.instance_id OPERATOR(pg_catalog.~~) ANY ($3::pg_catalog.text[])
+                  OR (e.status OPERATOR(pg_catalog.=) 'Failed'
                       AND e.completed_at OPERATOR(pg_catalog.<)
-                          (pg_catalog.now() OPERATOR(pg_catalog.-) pg_catalog.make_interval(secs => $4))
-                 END
+                          (pg_catalog.now() OPERATOR(pg_catalog.-) pg_catalog.make_interval(secs => $4))))
              AND EXISTS (SELECT 1 FROM {schema}._origins o
                  WHERE i.instance_id OPERATOR(pg_catalog.~~) ('pgdf-' OPERATOR(pg_catalog.||)
                      o.database_oid::pg_catalog.text OPERATOR(pg_catalog.||) '-' OPERATOR(pg_catalog.||)
@@ -1777,8 +1764,8 @@ async fn origin_reclaim_candidates(
     .fetch_all(&mut *tx)
     .await
     .map_err(|error| format!("list registered origin engine roots: {error}"))?;
-    tx.commit().await.map_err(|error| error.to_string())?;
-    *cursor = if candidates.len() == ORIGIN_ENGINE_BATCH as usize {
+    // Advance over the scanned page even if every root must be deferred.
+    let next = if candidates.len() == ORIGIN_ENGINE_BATCH as usize {
         candidates
             .last()
             .expect("a full page has a last ID")
@@ -1787,7 +1774,49 @@ async fn origin_reclaim_candidates(
     } else {
         String::new()
     };
-    Ok(candidates)
+    // The first submission can precede the installation commit. Isolate
+    // each check so unreadable recorded history only defers its own root.
+    let visible = format!(
+        "SELECT COALESCE(pg_catalog.pg_visible_in_snapshot(
+             pg_catalog.json_extract_path_text(
+                 pg_catalog.json_extract_path_text(first_event.event_data::pg_catalog.json, 'input')::pg_catalog.json,
+                 'origin_xid')::pg_catalog.xid8,
+             pg_catalog.pg_current_snapshot()), false)
+         FROM (
+             SELECT h.event_data FROM {schema}.history h
+             WHERE h.instance_id OPERATOR(pg_catalog.=) $1
+             ORDER BY h.execution_id, h.event_id LIMIT 1
+         ) first_event"
+    );
+    let mut eligible = Vec::with_capacity(candidates.len());
+    for (id, status, removed) in candidates {
+        if removed {
+            let mut probe = sqlx::Acquire::begin(&mut tx)
+                .await
+                .map_err(|error| error.to_string())?;
+            match sqlx::query_scalar::<_, bool>(&visible)
+                .bind(&id)
+                .fetch_optional(&mut *probe)
+                .await
+            {
+                Ok(ready) => {
+                    probe.commit().await.map_err(|error| error.to_string())?;
+                    if ready != Some(true) {
+                        continue;
+                    }
+                }
+                Err(_) => {
+                    probe.rollback().await.map_err(|error| error.to_string())?;
+                    log!("pg_durable: deferring root {id} with unreadable recorded history");
+                    continue;
+                }
+            }
+        }
+        eligible.push((id, status));
+    }
+    tx.commit().await.map_err(|error| error.to_string())?;
+    *cursor = next;
+    Ok(eligible)
 }
 
 async fn reclaim_origin_instances(
@@ -2783,11 +2812,17 @@ mod tests {
             assert!(active[0].0.ends_with("00000dac"),"new failures must not consume the page");
             assert!(cursor.is_empty());
             let removed = ["pgdf-42-00000000000000000000000000000001-%".to_owned()];
+            sqlx::query("INSERT INTO maintenance_candidate_test.history
+                         SELECT instance_id,1,1,json_build_object('input',
+                            json_build_object('origin_xid',pg_current_xact_id()::text)::text)::text
+                         FROM maintenance_candidate_test.instances WHERE instance_id LIKE 'pgdf-%'")
+                .execute(&pool).await.unwrap();
             let mut installing = connection.begin().await.unwrap();
             let xid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text").fetch_one(&mut *installing).await.unwrap();
             let first = "pgdf-42-00000000000000000000000000000001-00000001";
-            sqlx::query("INSERT INTO maintenance_candidate_test.history VALUES
-                         ($1,1,1,json_build_object('input',json_build_object('origin_xid',$2::text)::text)::text)")
+            sqlx::query("UPDATE maintenance_candidate_test.history SET
+                         event_data=json_build_object('input',json_build_object('origin_xid',$2::text)::text)::text
+                         WHERE instance_id=$1")
                 .bind(first).bind(xid).execute(&pool).await.unwrap();
             let pending = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
             assert!(!pending.iter().any(|(id,_)| id==first));
@@ -2799,6 +2834,15 @@ mod tests {
             assert!(all.iter().any(|(_, status)| status == "Running"));
             assert!(all.iter().any(|(_, status)| status == "Completed"));
             assert!(!cursor.is_empty());
+            let boundary = std::mem::take(&mut cursor);
+            sqlx::query("UPDATE maintenance_candidate_test.history SET event_data=json_build_object('input','')::text
+                         WHERE instance_id IN ($1, $2)")
+                .bind(first).bind(&boundary).execute(&pool).await.unwrap();
+            let readable = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
+            assert_eq!(readable, all[1..all.len()-1], "defer only the roots with unreadable history");
+            assert_eq!(cursor,boundary,"the last unreadable root must not reset the scan");
+            let next = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
+            assert!(next[0].0 > boundary, "later roots must remain reachable");
             sqlx::query("DROP SCHEMA maintenance_candidate_test CASCADE").execute(&mut connection).await.unwrap();
             pool.close().await;
 
