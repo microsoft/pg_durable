@@ -410,12 +410,15 @@ END $$;
 DROP TABLE _t9;
 
 -- ===========================================================================
--- Test 10: unsupported type (bytea) → workflow fails loudly (no silent null)
+-- Test 10: reject an unsupported RETURNING type before the DELETE can commit.
 -- ===========================================================================
 
+DROP TABLE IF EXISTS test_typed_queue;
+CREATE TABLE test_typed_queue (payload bytea);
+INSERT INTO test_typed_queue VALUES ('hello');
 CREATE TEMP TABLE _t10 (instance_id TEXT);
 INSERT INTO _t10 SELECT df.start(
-    $$SELECT 'hello'::bytea AS b$$,
+    $$DELETE FROM test_typed_queue RETURNING payload$$,
     'test-typed-unsupported'
 );
 
@@ -432,17 +435,21 @@ BEGIN
         RAISE EXCEPTION 'TEST FAILED [typed-unsupported]: expected failed, got %', wf_status;
     END IF;
 
-    SELECT error INTO node_error FROM df.nodes
+    SELECT result::text INTO node_error FROM df.nodes
     WHERE instance_id = inst_id AND df.nodes.status = 'failed' LIMIT 1;
 
-    IF node_error NOT LIKE '%Unsupported column type%' AND node_error NOT LIKE '%unsupported%' THEN
+    IF node_error IS NULL OR node_error NOT LIKE '%Unsupported column type%' THEN
         RAISE EXCEPTION 'TEST FAILED [typed-unsupported]: expected unsupported-type error, got: %', node_error;
+    END IF;
+    IF (SELECT count(*) FROM test_typed_queue) <> 1 THEN
+        RAISE EXCEPTION 'TEST FAILED [typed-unsupported]: DELETE committed';
     END IF;
 
     RAISE NOTICE 'PASSED: unsupported type (bytea) → explicit error';
 END $$;
 
 DROP TABLE _t10;
+DROP TABLE test_typed_queue;
 
 -- ===========================================================================
 -- Test 11: NaN / Infinity float → JSON null (column present, value null)
@@ -530,6 +537,53 @@ END $$;
 
 DROP TABLE _t12;
 DROP TABLE test_typed_roundtrip;
+
+-- Test 13: non-finite numeric and temporal values must survive RETURNING.
+DROP TABLE IF EXISTS test_typed_special;
+CREATE TABLE test_typed_special (id integer);
+CREATE TEMP TABLE _t13 AS SELECT df.start(
+    $$INSERT INTO test_typed_special VALUES (1)
+      RETURNING 'NaN'::numeric AS n,
+                'infinity'::date AS d, '-infinity'::date AS nd,
+                'infinity'::timestamp AS ts, '-infinity'::timestamp AS nts,
+                'infinity'::timestamptz AS tz, '-infinity'::timestamptz AS ntz$$,
+    'test-typed-special'
+) AS id;
+
+DO $$
+DECLARE
+    inst_id text := (SELECT id FROM _t13);
+    state text := df.await_instance(inst_id);
+    row0 jsonb := df.result(inst_id)::jsonb #> '{rows,0}';
+BEGIN
+    IF state IS DISTINCT FROM 'completed' OR row0 IS DISTINCT FROM
+        '{"n":"NaN","d":"infinity","nd":"-infinity","ts":"infinity",
+          "nts":"-infinity","tz":"infinity","ntz":"-infinity"}'::jsonb
+        OR (SELECT count(*) FROM test_typed_special) <> 1 THEN
+        RAISE EXCEPTION 'TEST FAILED [typed-special]: status=%, row=%', state, row0;
+    END IF;
+END $$;
+
+DROP TABLE _t13, test_typed_special;
+
+-- PostgreSQL 14 added numeric infinities.
+SELECT current_setting('server_version_num')::int >= 140000 AS has_numeric_infinity \gset
+\if :has_numeric_infinity
+CREATE TEMP TABLE _t14 AS SELECT df.start(
+    $$SELECT 'Infinity'::numeric AS p, '-Infinity'::numeric AS n$$
+) AS id;
+DO $$
+DECLARE
+    inst_id text := (SELECT id FROM _t14);
+BEGIN
+    IF df.await_instance(inst_id) IS DISTINCT FROM 'completed' OR
+        df.result(inst_id)::jsonb #> '{rows,0}' IS DISTINCT FROM
+        '{"p":"Infinity","n":"-Infinity"}'::jsonb THEN
+        RAISE EXCEPTION 'TEST FAILED [typed-numeric-infinity]: %', df.result(inst_id);
+    END IF;
+END $$;
+DROP TABLE _t14;
+\endif
 
 RESET SESSION AUTHORIZATION;
 SELECT 'TEST PASSED' AS result;
