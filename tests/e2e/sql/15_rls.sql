@@ -200,6 +200,19 @@ BEGIN
     RESET SESSION AUTHORIZATION;
 END $$;
 
+-- Selective read-only grants cannot take the signal target's row lock.
+BEGIN;
+REVOKE UPDATE (status, updated_at) ON df.instances FROM rls_alice;
+SET LOCAL ROLE rls_alice;
+DO $$
+BEGIN
+    PERFORM df.signal((SELECT instance_id FROM _rls_alice_state), 'test-signal');
+    RAISE EXCEPTION 'TEST FAILED: signal accepted without UPDATE privilege';
+EXCEPTION WHEN insufficient_privilege THEN
+    NULL;
+END $$;
+ROLLBACK;
+
 -- Test 5: Monitoring functions respect RLS
 DO $$
 DECLARE

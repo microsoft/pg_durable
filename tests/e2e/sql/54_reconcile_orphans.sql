@@ -127,6 +127,8 @@ END $$;
 -- Keep df.signal's KEY SHARE lock while the target completes and becomes
 -- eligible for retention. Retiring a later peer proves a pass has run.
 CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT df.duroxide_schema() AS engine_schema \gset
+CREATE TEMP VIEW _signal_history AS SELECT instance_id FROM :"engine_schema".history;
 BEGIN;
 SELECT df.signal((SELECT id FROM _keep), 'keep-go');
 
@@ -147,19 +149,14 @@ BEGIN
         IF df.status(held) IS DISTINCT FROM 'completed' THEN
             RAISE EXCEPTION 'TEST FAILED: retention removed the signal target';
         END IF;
-        IF NOT EXISTS (SELECT FROM df.instances WHERE id = peer) THEN
-            IF NOT pg_temp.duroxide_has(held) THEN
+        IF NOT EXISTS (SELECT FROM df.instances WHERE id = peer)
+            AND NOT pg_temp.duroxide_has(peer)
+            AND NOT EXISTS (SELECT FROM _signal_history WHERE instance_id = peer) THEN
+            IF NOT pg_temp.duroxide_has(held)
+                OR NOT EXISTS (SELECT FROM _signal_history WHERE instance_id = held) THEN
                 RAISE EXCEPTION 'TEST FAILED: retention skipped metadata but removed engine history';
             END IF;
             RAISE NOTICE 'PASSED: retention removed the peer and kept the locked target and history';
-            RETURN;
-        END IF;
-        -- Before control retention claimed rows with SKIP LOCKED, the same
-        -- lock blocked its final metadata DELETE after engine retirement.
-        IF NOT pg_temp.duroxide_has(held) AND EXISTS (
-            SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
-        ) THEN
-            RAISE NOTICE 'PASSED: signal lock stopped the legacy metadata delete';
             RETURN;
         END IF;
         PERFORM pg_sleep(0.1);
@@ -173,7 +170,9 @@ DECLARE
     held text := (SELECT id FROM _keep);
 BEGIN
     FOR attempt IN 1..300 LOOP
-        IF NOT EXISTS (SELECT FROM df.instances WHERE id = held) AND NOT pg_temp.duroxide_has(held) THEN
+        IF NOT EXISTS (SELECT FROM df.instances WHERE id = held)
+            AND NOT pg_temp.duroxide_has(held)
+            AND NOT EXISTS (SELECT FROM _signal_history WHERE instance_id = held) THEN
             RETURN;
         END IF;
         PERFORM pg_sleep(0.1);
@@ -181,6 +180,7 @@ BEGIN
     RAISE EXCEPTION 'TEST FAILED: retention did not remove the released signal target';
 END $$;
 
+DROP VIEW _signal_history;
 DROP TABLE _keep;
 
 SELECT 'TEST PASSED: reconcile orphans' AS result;
