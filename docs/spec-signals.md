@@ -136,8 +136,9 @@ SELECT df.signal('...', 'mgmt_approval', '{"approved": true}');
 
 ### Webhook Callback Pattern
 
-A callback can arrive while the HTTP step is still running. In that case
-the wait can time out even if the job succeeded.
+A timeout means the wait received no matching signal before its timer fired.
+An early callback can be accepted and its signal dropped before subscription.
+Record the timeout, not a job failure: the external job may have succeeded.
 
 ```sql
 -- Start a job and wait for external callback
@@ -147,7 +148,7 @@ SELECT df.start(
     ~> df.if(
         'SELECT NOT ($result::jsonb->>''timed_out'')::boolean',
         'INSERT INTO completed_jobs VALUES ($job, $result)',
-        'INSERT INTO failed_jobs VALUES ($job, ''timeout'')'
+        'INSERT INTO callback_timeouts VALUES ($job, $result)'
     ),
     'webhook-job'
 );
@@ -177,7 +178,8 @@ SELECT df.start(
    without changing the root call's `OK` result.
 
 Each orchestration matches its own copy to a pending subscription of that
-name. An unmatched copy is not buffered for a later subscription.
+name. An unmatched event can remain in the orchestration history, but the
+engine does not buffer it for a later subscription.
 
 ## Error Handling
 
@@ -187,7 +189,7 @@ name. An unmatched copy is not buffered for a later subscription.
 | Engine rejects the send to the root | `df.signal()` raises an error. |
 | Completed, failed or cancelled instance | `df.signal()` can return `OK`; the signal does not restart the instance. |
 | No matching subscription yet, or wrong signal name | The engine drops the signal. An untimed wait can then wait indefinitely. |
-| Child branch not running at send time | The branch misses the signal. |
+| Child branch not found running during fan-out | The branch misses the signal. |
 | Parallel branches subscribed to the same name | One send can satisfy every matching branch. |
 | Multiple sends for one wait | One signal satisfies the wait. Extra signals are dropped unless another matching wait is subscribed when they are processed. |
 | Timer wins | The wait returns `timed_out: true` and `data: null`, not an error. |

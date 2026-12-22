@@ -1917,13 +1917,15 @@ SELECT df.signal('instance_id', 'signal_name', '{"data": "value"}');
 
 **`OK` means the engine accepted the signal, not that a wait received it.**
 If the engine processes a signal before the workflow has subscribed to that
-name, it drops the signal. It does not save it for the next wait. Even a
+name, it drops the signal. The event can remain in history, but the engine
+does not buffer it for the next wait. Even a
 [signal node marked `running`](#waiting-on-signals) may not be subscribed yet.
 You can also get `OK` for a completed, failed or cancelled instance.
 
 One signal can satisfy **every subscribed parallel branch** waiting for that
 name. Use different names for independent decisions. Delivery to child
-workflows is best effort: branches that haven't started yet miss the signal.
+workflows is best effort. After sending to the root, pg_durable forwards
+the signal only to branches it finds running.
 
 If a missed signal matters, use a timeout and check `timed_out`. For a
 decision that must survive an early callback, store it in a table and check
@@ -1998,9 +2000,10 @@ SELECT df.signal('a1b2c3d4', 'mgmt_approval', '{"approved": true}');
 
 ### Example: Webhook Callback Pattern
 
-A fast callback can arrive before the HTTP step finishes and the workflow
-subscribes. Here a timeout means no callback was received, not necessarily
-that the external job failed.
+A timeout means the wait received no matching signal before its timer fired.
+The callback may have arrived early, with `df.signal()` returning `OK`
+even though the engine dropped the signal before subscription. Record a
+callback timeout rather than marking the external job as failed.
 
 ```sql
 SELECT df.start(
@@ -2009,7 +2012,7 @@ SELECT df.start(
     ~> df.if(
         'SELECT NOT ($result::jsonb->>''timed_out'')::boolean',
         'INSERT INTO completed_jobs VALUES ($job, $result)',
-        'INSERT INTO failed_jobs VALUES ($job, ''timeout'')'
+        'INSERT INTO callback_timeouts VALUES ($job, $result)'
     ),
     'webhook-job'
 );

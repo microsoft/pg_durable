@@ -584,7 +584,8 @@ Sends a signal to an instance visible to the caller. A missing or inaccessible
 instance raises an error. `OK` confirms acceptance, not delivery: the engine
 can drop an early or unmatched signal or ignore one for a terminal instance.
 One signal can satisfy all parallel waits already subscribed to the same
-name. Branches that have not started miss it. See
+name. During fan-out, pg_durable tries to send a copy only to branches
+it finds running. See
 [Signal Delivery](../USER_GUIDE.md#signal-delivery).
 
 | Parameter | Type | Auto-wrap | Description |
