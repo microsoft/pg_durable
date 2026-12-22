@@ -635,9 +635,13 @@ pub fn start_in_new_transaction(
     })
 }
 
-/// Return false when the current execution has already finished. The caller
-/// holds the local status row until this separate transaction completes.
-pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<bool, String> {
+/// Prepare the client before locking the local row. Return false when a
+/// finalizer has already won, either locally or in the engine.
+pub fn cancel_durable_function(
+    instance_id: &str,
+    reason: &str,
+    lock_active: impl FnOnce() -> bool,
+) -> Result<bool, String> {
     let inst_id = crate::origin::backend_engine_id(instance_id)?;
     let work_item = serde_json::to_string(&WorkItem::CancelInstance {
         instance: inst_id.clone(),
@@ -646,6 +650,9 @@ pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<bool, 
     .map_err(|e| format!("Cannot serialize cancellation: {e}"))?;
 
     with_backend_client(|backend, rt| {
+        if !lock_active() {
+            return Ok(false);
+        }
         rt.block_on(async {
             let schema = backend.control.schema;
             let mut tx =

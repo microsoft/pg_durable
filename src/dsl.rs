@@ -1706,18 +1706,22 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
 pub fn cancel(instance_id: &str, reason: default!(&str, "'Cancelled by user'")) -> String {
     use crate::client::cancel_durable_function;
 
-    // Serialize with the final status write before sending a request on the
-    // engine's separate connection. RLS hides instances owned by other roles.
-    let terminal = Spi::get_one_with_args::<bool>(
-        "SELECT (SELECT COALESCE(status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled']), false)
-                 FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1 FOR UPDATE)",
-        &[instance_id.into()],
-    )
-    .unwrap_or_else(|e| pgrx::error!("Failed to lock instance for cancellation: {e}"))
-    .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {instance_id}"));
+    // Preserve RLS and terminal no-ops without requiring a ready engine.
+    // Recheck under lock after client setup to serialize with finalization.
+    let active = |lock: &str| {
+        Spi::get_one_with_args::<bool>(
+            &format!(
+                "SELECT (SELECT NOT COALESCE(status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled']), false)
+                         FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1 {lock})"
+            ),
+            &[instance_id.into()],
+        )
+        .unwrap_or_else(|e| pgrx::error!("Failed to check instance for cancellation: {e}"))
+        .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {instance_id}"))
+    };
 
-    if !terminal
-        && cancel_durable_function(instance_id, reason)
+    if active("")
+        && cancel_durable_function(instance_id, reason, || active("FOR UPDATE"))
             .unwrap_or_else(|e| pgrx::error!("Failed to cancel: {e}"))
     {
         let updated = Spi::get_one_with_args::<bool>(

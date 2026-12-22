@@ -64,7 +64,39 @@ END $$;
 
 -- Sanity: with readiness restored, a normal df.start() still works end-to-end.
 SELECT public._e2e_wait_for_worker_ready(30);
-SELECT df.cancel(id) FROM _ff_cancel;
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT dblink_connect('cold_cancel', format(
+    'host=localhost dbname=%L port=%s user=postgres application_name=cold_cancel',
+    current_database(), current_setting('port')));
+BEGIN;
+DO $$
+DECLARE
+    target text := (SELECT id FROM _ff_cancel);
+BEGIN
+    EXECUTE format('LOCK TABLE %I._worker_ready IN ACCESS EXCLUSIVE MODE', df.duroxide_schema());
+    PERFORM dblink_send_query('cold_cancel', format('SELECT df.cancel(%L)', target));
+    FOR attempt IN 1..300 LOOP
+        PERFORM pg_stat_clear_snapshot();
+        IF EXISTS (SELECT FROM pg_stat_activity WHERE application_name='cold_cancel'
+                   AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) THEN
+            -- The cold session must not hold the row while waiting for readiness.
+            PERFORM id FROM df.instances WHERE id=target FOR UPDATE NOWAIT;
+            IF NOT FOUND THEN RAISE EXCEPTION 'TEST FAILED: missing cancellation target'; END IF;
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: cold client never waited on readiness';
+END $$;
+COMMIT;
+SELECT * FROM dblink_get_result('cold_cancel') AS result(message text);
+SELECT * FROM dblink_get_result('cold_cancel') AS result(message text);
+SELECT dblink_disconnect('cold_cancel');
+DO $$ BEGIN
+    IF df.status((SELECT id FROM _ff_cancel)) IS DISTINCT FROM 'cancelled' THEN
+        RAISE EXCEPTION 'TEST FAILED: cancellation did not resume after readiness';
+    END IF;
+END $$;
 DROP TABLE _ff_cancel;
 
 CREATE TEMP TABLE _ff_state (instance_id TEXT);
@@ -90,7 +122,6 @@ END $$;
 DROP TABLE _ff_state;
 
 -- The start is durable in the queue but its first acknowledgement is fenced.
-CREATE EXTENSION IF NOT EXISTS dblink;
 SELECT dblink_connect('cancel_before_dispatch', format(
     'host=localhost dbname=%L port=%s user=postgres', current_database(), current_setting('port')));
 SELECT dblink_exec('cancel_before_dispatch', format(
