@@ -2558,6 +2558,10 @@ The background worker updates `last_seen_at` in control every
 `pg_durable.heartbeat_interval` seconds (5 by default). An empty satellite
 `df._worker_epoch` is normal; satellites do not have separate workers.
 
+If the worker receives `SIGTERM` while PostgreSQL stays up, the postmaster
+restarts it after a five-second delay. PostgreSQL does not restart the worker
+during server shutdown.
+
 Each heartbeat commits a small write, even when no workflows are running. To
 reduce that load on an idle server, raise the interval and scale your liveness
 threshold with it:

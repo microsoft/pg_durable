@@ -21,6 +21,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **Worker restart:** PostgreSQL now restarts the worker after a Tokio
+  initialization failure or a `SIGTERM` sent to the worker alone. Previously
+  it could accept workflows but leave them pending until the server restarted.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

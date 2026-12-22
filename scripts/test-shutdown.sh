@@ -12,6 +12,7 @@
 #   A — Idle worker:  worker ready, no running functions, clean stop
 #   B — Active work:  worker mid-execution, clean stop
 #   C — Rapid cycle:  back-to-back stop/start to detect postmaster.pid conflicts
+#   Standalone SIGTERM: verify the postmaster restarts the worker
 #
 # Usage: ./scripts/test-shutdown.sh [options]
 #
@@ -183,6 +184,37 @@ SELECT df.start(
 SQL
 }
 
+check_worker_restart() {
+    local postmaster worker previous current
+    postmaster=$(head -1 "$DATA_DIR/postmaster.pid")
+    worker=$(ps -axo pid=,ppid=,args= | awk -v parent="$postmaster" \
+        '$2 == parent && /pg_durable_worker[[:space:]]*$/ { print $1 }')
+    if ! [[ "$worker" =~ ^[1-9][0-9]*$ ]]; then
+        fail "Expected one pg_durable_worker child of the test postmaster"
+        return
+    fi
+    for _ in $(seq 1 100); do
+        previous=$("$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres \
+            -Atqc "SELECT epoch_id FROM df._worker_epoch")
+        [ -n "$previous" ] && break
+        sleep 0.1
+    done
+    if [ -z "$previous" ] || ! kill -TERM "$worker"; then
+        fail "Could not send SIGTERM to the initialized test worker"
+        return
+    fi
+    for _ in $(seq 1 200); do
+        current=$("$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres \
+            -Atqc "SELECT epoch_id FROM df._worker_epoch")
+        if [ -n "$current" ] && [ "$current" != "$previous" ]; then
+            ok "Postmaster restarted the worker after standalone SIGTERM"
+            return
+        fi
+        sleep 0.1
+    done
+    fail "No new worker epoch after standalone SIGTERM"
+}
+
 # ---------------------------------------------------------------------------
 # Build
 # ---------------------------------------------------------------------------
@@ -217,6 +249,10 @@ for cycle in $(seq 1 "$CYCLES"); do
     start_server
     ensure_extension
     wait_for_worker
+
+    if [ "$cycle" -eq 1 ]; then
+        check_worker_restart
+    fi
 
     elapsed_ms=$(timed_stop) && clean=true || clean=false
     elapsed=$(fmt_secs "$elapsed_ms")

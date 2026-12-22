@@ -113,16 +113,10 @@ pub extern "C-unwind" fn duroxide_worker_main(_arg: pg_sys::Datum) {
         ),
     });
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            log!("pg_durable: failed to create tokio runtime: {}", e);
-            return;
-        }
-    };
+        .unwrap_or_else(|e| error!("pg_durable: failed to create tokio runtime: {e}"));
 
     rt.block_on(async {
         run_duroxide_runtime(http_policy).await;
@@ -136,6 +130,12 @@ pub extern "C-unwind" fn duroxide_worker_main(_arg: pg_sys::Datum) {
     // will be terminated by the OS regardless.
     rt.shutdown_background();
     log!("pg_durable: duroxide background worker terminated cleanly");
+    if is_shutdown_requested() {
+        // Returning would unregister the worker after a standalone SIGTERM.
+        // Status 1 requests a restart, which PostgreSQL skips during shutdown.
+        // SAFETY: this is the worker main thread, after all runtime cleanup.
+        unsafe { pg_sys::proc_exit(1) }
+    }
 }
 
 /// Run the duroxide runtime with proper shutdown handling
