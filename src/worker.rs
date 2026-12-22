@@ -2422,6 +2422,10 @@ async fn retire_engine_records(
     .fetch_one(&mut **tx)
     .await?;
     if !tree.is_empty() {
+        // The provider's PL/pgSQL body has unqualified types and operators.
+        sqlx::query("SET LOCAL search_path = pg_catalog, pg_temp")
+            .execute(&mut **tx)
+            .await?;
         let deleted: i64 = sqlx::query_scalar(&format!(
             "SELECT instances_deleted FROM {schema}.delete_instances_atomic($1, false)"
         ))
