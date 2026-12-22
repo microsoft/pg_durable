@@ -87,6 +87,21 @@ fn incoming_stamp_is_superseded(incoming: &str, existing: Option<&str>) -> bool 
     }
     false
 }
+
+fn status_write_is_fenced(
+    status: &str,
+    incoming: &str,
+    current_status: Option<&str>,
+    existing: Option<&str>,
+) -> bool {
+    // A duplicate start can arrive after the outcome for this same execution.
+    // A later loop generation must still be able to run the node again.
+    incoming_stamp_is_superseded(incoming, existing)
+        || (existing == Some(incoming)
+            && matches!(current_status, Some("completed" | "failed"))
+            && !matches!(status, "completed" | "failed"))
+}
+
 fn push_status_update<'a>(
     update: &mut QueryBuilder<'a, Postgres>,
     status: &'a str,
@@ -127,7 +142,7 @@ pub(crate) async fn finish_fenced_status_update(
     tx.rollback()
         .await
         .map_err(|e| format!("Failed to roll back fenced node status update: {e}"))?;
-    Ok("Node status write fenced (superseded by newer generation)".to_string())
+    Ok("Node status write fenced".to_string())
 }
 
 /// Update the status and optionally the result of a node in df.nodes.
@@ -180,11 +195,11 @@ pub async fn execute(
     // Monotonic write fence: when status_details exists, first lock the row and compare the
     // incoming stamp against the existing stamp using the same scope-lineage semantics as
     // read-time status inference. A stale write is one whose own scope generation is older,
-    // or whose parent scope was spawned by an older ancestor generation. Equal-or-newer
-    // generations (including running -> terminal within the same generation) are accepted.
+    // or whose parent scope was spawned by an older ancestor generation. At equal stamps,
+    // also guard the terminal state and its result against a late running write.
     if write_details {
-        let existing_details = sqlx::query_scalar::<_, Option<serde_json::Value>>(
-            "SELECT status_details FROM df.nodes WHERE id OPERATOR(pg_catalog.=) $1 AND instance_id OPERATOR(pg_catalog.=) $2 FOR UPDATE",
+        let existing = sqlx::query_as::<_, (Option<String>, Option<serde_json::Value>)>(
+            "SELECT status, status_details FROM df.nodes WHERE id OPERATOR(pg_catalog.=) $1 AND instance_id OPERATOR(pg_catalog.=) $2 FOR UPDATE",
         )
         .bind(node_id)
         .bind(instance_id)
@@ -192,7 +207,7 @@ pub async fn execute(
         .await
         .map_err(|e| format!("Failed to lock node status row: {e}"))?;
 
-        let Some(existing_details) = existing_details else {
+        let Some((current_status, existing_details)) = existing else {
             let err_msg = format!(
                 "update_node_status affected 0 rows: node {node_id} \
                  not found in instance {instance_id}"
@@ -202,7 +217,12 @@ pub async fn execute(
         };
 
         let existing_execution_id = execution_id_from_details(existing_details.as_ref());
-        if incoming_stamp_is_superseded(execution_id.unwrap_or_default(), existing_execution_id) {
+        if status_write_is_fenced(
+            status,
+            execution_id.unwrap_or_default(),
+            current_status.as_deref(),
+            existing_execution_id,
+        ) {
             return finish_fenced_status_update(tx).await;
         }
 
@@ -295,6 +315,32 @@ mod tests {
             "root::1::loop::2",
             Some("root::1::loop::2")
         ));
+    }
+
+    #[test]
+    fn late_start_cannot_reopen_a_terminal_node_in_the_same_execution() {
+        let stamp = "root::1::loop::1";
+        for current in [Some("completed"), Some("failed")] {
+            assert!(status_write_is_fenced(
+                "running",
+                stamp,
+                current,
+                Some(stamp)
+            ));
+            assert!(!status_write_is_fenced(
+                "failed",
+                stamp,
+                current,
+                Some(stamp)
+            ));
+            assert!(!status_write_is_fenced("running", stamp, current, None));
+            assert!(!status_write_is_fenced(
+                "running",
+                "root::1::loop::2",
+                current,
+                Some(stamp)
+            ));
+        }
     }
 
     #[test]

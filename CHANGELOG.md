@@ -25,6 +25,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
   history tables, so its cost grew with retained history.
+- **Node status (#456):** A late `running` update can no longer reopen a
+  completed or failed node and erase its result for the same execution.
+  This requires execution stamps, available on schemas from 0.2.4 onward.
 
 ### Security
 
