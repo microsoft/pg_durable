@@ -117,6 +117,15 @@ pub extern "C-unwind" fn _PG_init() {
         );
     }
 
+    // SAFETY: Set the backend default in the single-threaded postmaster at
+    // preload, not when a backend first needs a client. Other extensions
+    // may already have started threads there. EXEC_BACKEND children inherit it.
+    unsafe {
+        if !pg_sys::IsUnderPostmaster {
+            std::env::set_var("DUROXIDE_PG_POOL_MAX", "1");
+        }
+    }
+
     GucRegistry::define_string_guc(
         c"pg_durable.worker_role",
         c"PostgreSQL role used by the pg_durable background worker",
@@ -3491,6 +3500,8 @@ mod tests {
             get_max_user_connections, get_new_transaction_start_timeout,
         };
 
+        // A backend must already have its provider limit before client setup.
+        assert_eq!(std::env::var("DUROXIDE_PG_POOL_MAX").as_deref(), Ok("1"));
         assert_eq!(get_max_management_connections(), 6);
         assert_eq!(get_max_duroxide_connections(), 10);
         assert_eq!(get_max_user_connections(), 10);

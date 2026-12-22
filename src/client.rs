@@ -95,13 +95,6 @@ async fn refresh_backend_control_state(
 /// Get or create the cached tokio runtime.
 fn get_client_runtime() -> &'static Runtime {
     CLIENT_RUNTIME.get_or_init(|| {
-        // Backends need only one provider connection. Set the limit once, not
-        // every time a cached client is replaced.
-        // SAFETY: The backend is single-threaded before this runtime starts
-        // its blocking pool, which can read the environment.
-        unsafe {
-            std::env::set_var("DUROXIDE_PG_POOL_MAX", "1");
-        }
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
