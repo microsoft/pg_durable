@@ -124,31 +124,61 @@ BEGIN
     RAISE NOTICE 'PASSED [live_kept]: reconciliation left the live df-backed instance intact';
 END $$;
 
--- Release the survivor and wait until it leaves the Running state, so no live
--- engine orchestration lingers past this phase. A Running orchestration left in
--- the shared data directory would be resumed by the next server started against
--- it (e.g. the upgrade tests) and run activities against that server's schema.
+-- Keep df.signal's KEY SHARE lock while the target completes and becomes
+-- eligible for retention. Retiring a later peer proves a pass has run.
+CREATE EXTENSION IF NOT EXISTS dblink;
+BEGIN;
 SELECT df.signal((SELECT id FROM _keep), 'keep-go');
 
 DO $$
 DECLARE
-    kid      TEXT;
-    status   TEXT;
-    attempts INT := 0;
+    held text := (SELECT id FROM _keep);
+    peer text;
 BEGIN
-    SELECT id INTO kid FROM _keep;
-    LOOP
-        SELECT s INTO status FROM df.status(kid) s;
-        -- Terminal, or already removed by the retention_days=0 pass.
-        EXIT WHEN status IS NULL
-              OR lower(status) IN ('completed', 'failed', 'cancelled')
-              OR attempts > 300;
-        PERFORM pg_sleep(0.1);
-        attempts := attempts + 1;
-    END LOOP;
-    IF status IS NOT NULL AND lower(status) = 'running' THEN
-        RAISE EXCEPTION 'TEST FAILED [live_kept]: survivor % never left running after signal', kid;
+    IF df.await_instance(held, 30) IS DISTINCT FROM 'completed' THEN
+        RAISE EXCEPTION 'TEST FAILED: signal lock prevented completion';
     END IF;
+    SELECT id INTO STRICT peer FROM dblink(
+        format('host=localhost port=%s dbname=%L user=postgres', current_setting('port'), current_database()),
+        $query$SELECT df.start('SELECT 1', 'signal-retention-peer')$query$
+    ) AS started(id text);
+
+    FOR attempt IN 1..300 LOOP
+        IF df.status(held) IS DISTINCT FROM 'completed' THEN
+            RAISE EXCEPTION 'TEST FAILED: retention removed the signal target';
+        END IF;
+        IF NOT EXISTS (SELECT FROM df.instances WHERE id = peer) THEN
+            IF NOT pg_temp.duroxide_has(held) THEN
+                RAISE EXCEPTION 'TEST FAILED: retention skipped metadata but removed engine history';
+            END IF;
+            RAISE NOTICE 'PASSED: retention removed the peer and kept the locked target and history';
+            RETURN;
+        END IF;
+        -- Before control retention claimed rows with SKIP LOCKED, the same
+        -- lock blocked its final metadata DELETE after engine retirement.
+        IF NOT pg_temp.duroxide_has(held) AND EXISTS (
+            SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+        ) THEN
+            RAISE NOTICE 'PASSED: signal lock stopped the legacy metadata delete';
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: did not observe a retention pass while signalling';
+END $$;
+COMMIT;
+
+DO $$
+DECLARE
+    held text := (SELECT id FROM _keep);
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        IF NOT EXISTS (SELECT FROM df.instances WHERE id = held) AND NOT pg_temp.duroxide_has(held) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: retention did not remove the released signal target';
 END $$;
 
 DROP TABLE _keep;
