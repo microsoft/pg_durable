@@ -90,8 +90,12 @@ BEGIN
 END
 $$;
 
--- A transient management-connection failure while probing an uncommitted graph
--- must be retried durably rather than recorded as a terminal activity failure.
+-- Keep the graph locked across commit. A connection failure must use the
+-- transient retry budget, but waiting for the transaction or lock must not.
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT dblink_connect('graph_ddl', format('host=localhost dbname=%L port=%s user=postgres application_name=graph_ddl',
+    current_database(), current_setting('port')));
+SELECT dblink_exec('graph_ddl', 'BEGIN');
 BEGIN;
 LOCK TABLE df.instances IN ACCESS EXCLUSIVE MODE;
 INSERT INTO _long_tx_state
@@ -100,6 +104,30 @@ SELECT df.start(
      VALUES (''{sys_instance_id}'', ''transient-retry'')',
     'graph-probe-transient-retry'
 ), 'transient-retry';
+
+SELECT dblink_send_query('graph_ddl', 'LOCK TABLE df.instances IN ACCESS EXCLUSIVE MODE');
+DO $$
+DECLARE
+    waiting BOOLEAN;
+    id TEXT := (SELECT instance_id FROM _long_tx_state WHERE scenario = 'transient-retry');
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXECUTE format('SELECT EXISTS (SELECT FROM %I.history
+            WHERE instance_id = $1 AND event_data::jsonb->>''type'' = ''ActivityCompleted''
+              AND event_data::jsonb->>''result'' LIKE ''%%in_progress%%'')', df.duroxide_schema())
+            INTO waiting USING id;
+        IF waiting AND EXISTS (SELECT FROM pg_stat_activity
+            WHERE application_name = 'graph_ddl' AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: no caller wait observed with DDL queued';
+END $$;
+COMMIT;
+SELECT * FROM dblink_get_result('graph_ddl') AS ddl(status text);
+SELECT * FROM dblink_get_result('graph_ddl') AS ddl(status text);
 
 DO $$
 DECLARE
@@ -111,6 +139,7 @@ DECLARE
     second_query_start TIMESTAMPTZ;
     third_pid INT;
     third_query_start TIMESTAMPTZ;
+    probe_states TEXT[];
     attempts INT := 0;
 BEGIN
     SELECT s.instance_id INTO v_instance_id
@@ -155,7 +184,7 @@ BEGIN
     -- wait - PostgreSQL's periodic deadlock-check wakeup clears it back to
     -- NULL for most of the actual wait even though the backend is still
     -- blocked making no progress (state stays 'active', the query text is
-    -- unchanged). Since our own transaction holds an ACCESS EXCLUSIVE lock
+    -- unchanged). Since the DDL session holds an ACCESS EXCLUSIVE lock
     -- on df.instances for this whole scenario, no backend anywhere can be
     -- genuinely, successfully executing this query against df.instances
     -- while we hold it, so "state = active" plus matching application_name
@@ -164,7 +193,7 @@ BEGIN
     -- pg_stat_activity's backing function takes a snapshot of all backend
     -- statuses that is cached for the lifetime of the current transaction;
     -- repeated reads within the same transaction (which this whole DO block
-    -- runs in, since it holds the ACCESS EXCLUSIVE lock throughout) would
+    -- runs in) would
     -- otherwise silently return the same frozen point-in-time view forever.
     -- pg_stat_clear_snapshot() must be called before every poll so each
     -- iteration observes genuinely live backend state.
@@ -245,9 +274,18 @@ BEGIN
             'TEST FAILED [transient retry]: no timeout-driven retry observed after %; the bounded query-timeout path did not execute',
             second_pid;
     END IF;
+    EXECUTE format('SELECT array_agg(state ORDER BY event_id DESC) FROM (
+        SELECT event_id, (event_data::jsonb->>''result'')::jsonb->>''state'' AS state
+        FROM %I.history WHERE instance_id = $1 AND event_data::jsonb->>''type'' = ''ActivityCompleted''
+        ORDER BY event_id DESC LIMIT 2) probes', df.duroxide_schema())
+        INTO probe_states USING v_instance_id;
+    IF probe_states IS DISTINCT FROM ARRAY['in_progress', 'retry'] THEN
+        RAISE EXCEPTION 'TEST FAILED: wrong graph admission outcomes after disconnect and lock timeout: %', probe_states;
+    END IF;
 END
 $$;
-COMMIT;
+SELECT dblink_exec('graph_ddl', 'ROLLBACK');
+SELECT dblink_disconnect('graph_ddl');
 
 DO $$
 DECLARE
