@@ -1733,6 +1733,7 @@ async fn origin_reclaim_candidates(
     schema: &str,
     cursor: &mut String,
     removed_origins: &[String],
+    retention: Duration,
 ) -> Result<Vec<(String, String)>, String> {
     let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
     crate::origin::configure_metadata_transaction(&mut tx)
@@ -1744,8 +1745,24 @@ async fn origin_reclaim_candidates(
              AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
          WHERE i.instance_id OPERATOR(pg_catalog.>) $1 AND i.parent_instance_id IS NULL
              AND i.instance_id OPERATOR(pg_catalog.!~~) '%::%'
-             AND (e.status OPERATOR(pg_catalog.=) 'Failed'
-                  OR i.instance_id OPERATOR(pg_catalog.~~) ANY ($3::pg_catalog.text[]))
+             AND CASE WHEN i.instance_id OPERATOR(pg_catalog.~~) ANY ($3::pg_catalog.text[])
+                 THEN NOT EXISTS (
+                     -- The transaction creating an installation can also submit
+                     -- its first root before other sessions see the installation.
+                     SELECT 1 FROM (
+                         SELECT h.event_data FROM {schema}.history h
+                         WHERE h.instance_id OPERATOR(pg_catalog.=) i.instance_id
+                         ORDER BY h.execution_id, h.event_id LIMIT 1
+                     ) first_event
+                     WHERE NOT pg_catalog.pg_visible_in_snapshot(
+                         pg_catalog.json_extract_path_text(
+                             pg_catalog.json_extract_path_text(first_event.event_data::pg_catalog.json, 'input')::pg_catalog.json,
+                             'origin_xid')::pg_catalog.xid8,
+                         pg_catalog.pg_current_snapshot()))
+                 ELSE e.status OPERATOR(pg_catalog.=) 'Failed'
+                      AND e.completed_at OPERATOR(pg_catalog.<)
+                          (pg_catalog.now() OPERATOR(pg_catalog.-) pg_catalog.make_interval(secs => $4))
+                 END
              AND EXISTS (SELECT 1 FROM {schema}._origins o
                  WHERE i.instance_id OPERATOR(pg_catalog.~~) ('pgdf-' OPERATOR(pg_catalog.||)
                      o.database_oid::pg_catalog.text OPERATOR(pg_catalog.||) '-' OPERATOR(pg_catalog.||)
@@ -1756,6 +1773,7 @@ async fn origin_reclaim_candidates(
     .bind(cursor.as_str())
     .bind(ORIGIN_ENGINE_BATCH)
     .bind(removed_origins)
+    .bind(retention.as_secs_f64())
     .fetch_all(&mut *tx)
     .await
     .map_err(|error| format!("list registered origin engine roots: {error}"))?;
@@ -1781,7 +1799,8 @@ async fn reclaim_origin_instances(
     cursor: &mut String,
     removed_origins: &[String],
 ) -> Result<(), String> {
-    let candidates = origin_reclaim_candidates(pool, schema, cursor, removed_origins).await?;
+    let candidates =
+        origin_reclaim_candidates(pool, schema, cursor, removed_origins, retention).await?;
     let mut by_origin = BTreeMap::<(u32, uuid::Uuid), Vec<(String, String)>>::new();
     for (engine_id, status) in candidates {
         if let Ok(Some(origin)) = Origin::from_engine_id(&engine_id) {
@@ -1798,7 +1817,7 @@ async fn reclaim_origin_instances(
         };
         let result = tokio::time::timeout(ORIGIN_OPERATION_TIMEOUT, async {
             if removed_origins.contains(&format!("{}%", origin.engine_id(""))) {
-                return reclaim_removed_origin(client, &origin, records, retention).await;
+                return reclaim_removed_origin(pool, client, &origin, records, retention).await;
             }
             let route = router.connect(&origin).await?;
             let result =
@@ -1870,11 +1889,18 @@ async fn reclaim_existing_origin(
 }
 
 async fn reclaim_removed_origin(
+    pool: &sqlx::PgPool,
     client: &Client,
     origin: &Origin,
     records: Vec<(String, String)>,
     retention: Duration,
 ) -> Result<u64, String> {
+    // The registration scan is only a selection hint, never authority to
+    // cancel a live root. Reconfirm again after any cancellation round trips.
+    if !origin_is_removed(pool, origin).await? {
+        return Ok(0);
+    }
+    let mut cancelled = false;
     let mut roots = Vec::new();
     for (engine_id, status) in records {
         if origin_local_id(origin, &engine_id).is_none() {
@@ -1885,10 +1911,11 @@ async fn reclaim_removed_origin(
                 .cancel_instance(&engine_id, "pg_durable origin installation removed")
                 .await
                 .map_err(|error| format!("cancel removed origin root: {error}"))?;
+            cancelled = true;
         }
         roots.push(engine_id);
     }
-    if roots.is_empty() {
+    if roots.is_empty() || (cancelled && !origin_is_removed(pool, origin).await?) {
         return Ok(0);
     }
     client
@@ -2641,9 +2668,9 @@ mod tests {
             sqlx::raw_sql(
                 "CREATE SCHEMA maintenance_candidate_test;
                  CREATE TABLE maintenance_candidate_test.instances(instance_id text PRIMARY KEY, current_execution_id bigint, parent_instance_id text);
-                 CREATE TABLE maintenance_candidate_test.executions(instance_id text, execution_id bigint, status text);
+                 CREATE TABLE maintenance_candidate_test.executions(instance_id text, execution_id bigint, status text, completed_at timestamptz);
                  CREATE TABLE maintenance_candidate_test._origins(database_oid bigint, installation_id uuid, PRIMARY KEY(database_oid,installation_id));
-                 CREATE TABLE maintenance_candidate_test.history(instance_id text);
+                 CREATE TABLE maintenance_candidate_test.history(instance_id text, execution_id bigint, event_id bigint, event_data text);
                  CREATE TABLE maintenance_candidate_test.worker_queue(instance_id text);
                  CREATE TABLE maintenance_candidate_test.orchestrator_queue(instance_id text);
                  CREATE TABLE maintenance_candidate_test.instance_locks(instance_id text);
@@ -2653,7 +2680,7 @@ mod tests {
                  INSERT INTO maintenance_candidate_test.instances
                  SELECT lpad(to_hex(n),8,'0'),1,NULL FROM generate_series(1,1300) n;
                  INSERT INTO maintenance_candidate_test.instances VALUES ('sub::legacy',1,NULL),('00000001::2::child',1,NULL);
-                 INSERT INTO maintenance_candidate_test.executions SELECT instance_id,1,'Failed' FROM maintenance_candidate_test.instances;",
+                 INSERT INTO maintenance_candidate_test.executions SELECT instance_id,1,'Failed',now() FROM maintenance_candidate_test.instances;",
             ).execute(&mut connection).await.unwrap();
             let mut cursor = String::new();
             let first = legacy_orphan_candidates(&pool, "maintenance_candidate_test", &mut cursor).await.unwrap();
@@ -2745,16 +2772,29 @@ mod tests {
             sqlx::raw_sql(
                 "INSERT INTO maintenance_candidate_test._origins VALUES (42,'00000000-0000-0000-0000-000000000001');
                  UPDATE maintenance_candidate_test.executions
-                 SET status = CASE WHEN instance_id LIKE '%00000dac' THEN 'Failed'
-                                   WHEN instance_id LIKE '%1' THEN 'Running' ELSE 'Completed' END;",
+                 SET status = CASE WHEN instance_id LIKE '%00000dac' OR instance_id LIKE '%2' THEN 'Failed'
+                                   WHEN instance_id LIKE '%1' THEN 'Running' ELSE 'Completed' END,
+                     completed_at = CASE WHEN instance_id LIKE '%00000dac' THEN now()-interval '2 days' ELSE now() END;",
             ).execute(&mut connection).await.unwrap();
             let mut cursor = String::new();
-            let active = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&[]).await.unwrap();
+            let retention = Duration::from_secs(86400);
+            let active = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&[],retention).await.unwrap();
             assert_eq!(active.len(),1,"active origins should only page failed roots");
-            assert_eq!(active[0].1,"Failed");
+            assert!(active[0].0.ends_with("00000dac"),"new failures must not consume the page");
             assert!(cursor.is_empty());
             let removed = ["pgdf-42-00000000000000000000000000000001-%".to_owned()];
-            let all = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed).await.unwrap();
+            let mut installing = connection.begin().await.unwrap();
+            let xid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text").fetch_one(&mut *installing).await.unwrap();
+            let first = "pgdf-42-00000000000000000000000000000001-00000001";
+            sqlx::query("INSERT INTO maintenance_candidate_test.history VALUES
+                         ($1,1,1,json_build_object('input',json_build_object('origin_xid',$2::text)::text)::text)")
+                .bind(first).bind(xid).execute(&pool).await.unwrap();
+            let pending = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
+            assert!(!pending.iter().any(|(id,_)| id==first));
+            installing.commit().await.unwrap();
+            cursor.clear();
+            let all = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
+            assert_eq!(all[0].0,first);
             assert_eq!(all.len(),ORIGIN_ENGINE_BATCH as usize);
             assert!(all.iter().any(|(_, status)| status == "Running"));
             assert!(all.iter().any(|(_, status)| status == "Completed"));
@@ -3026,6 +3066,21 @@ mod tests {
                  ALTER TABLE df.original_identity RENAME TO _installation",
             ).execute(&mut connection).await.unwrap();
             assert!(!origin_is_removed(&control, &origin).await.unwrap());
+            // The earlier absence observation is now stale. A batch selected
+            // from it must not send a cancellation to the restored installation.
+            let options = sqlx::postgres::PgConnectOptions::from_str(&postgres_connection_string()).unwrap()
+                .username(&admin).database(&database);
+            let url = sqlx::ConnectOptions::to_url_lossy(&options);
+            let mut config = crate::types::backend_provider_config(url.as_str(), "stale_origin_reclaim");
+            config.migration_policy = duroxide_pg::MigrationPolicy::ApplyAll;
+            let store = Arc::new(PostgresProvider::new_with_config(config).await.unwrap());
+            let client = Client::new(store.clone());
+            let records = vec![(origin.engine_id("00000001"),"Running".into())];
+            assert_eq!(reclaim_removed_origin(&control,&client,&origin,records,Duration::ZERO).await.unwrap(),0);
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM stale_origin_reclaim.orchestrator_queue")
+                .fetch_one(&mut connection).await.unwrap();
+            assert_eq!(count,0);
+            store.cleanup_schema().await.unwrap();
             control.close().await;
             sqlx::query("DROP SCHEMA origin_path_trap CASCADE").execute(&mut connection).await.unwrap();
             if !worker_exists {
