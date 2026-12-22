@@ -37,6 +37,8 @@ def case(shape="seq", waiting=False):
         "listed": True, "subscribed": waiting,
         "result": result,
         "marks": marks,
+        "continuations": [{"loop_iteration": n, "graph": '{"nodes":{}}'}
+                          for n in ([1] if waiting else [1, 2])] if shape == "root-restart" else None,
         "race_loser_id": "test::1::loser" if shape == "race" else None,
         "race_loser_status": "running" if waiting else "failed",
         "race_loser_timer_created": shape == "race",
@@ -130,6 +132,25 @@ class ValidationTests(unittest.TestCase):
         value["marks"][0]["value"] = 2
         self.assertIn("incorrect marker values at r.0",
                       "; ".join(lifecycle.case_problems(value, {})))
+
+    def test_rejects_new_named_result_behavior_on_legacy_histories(self):
+        for shape in ("join-rebind", "join-break-rebind", "root-restart"):
+            value = case(shape)
+            next(m for m in value["marks"] if m["path"] in ("r.after", "r.iter"))["value"] = 99
+            with self.subTest(shape=shape):
+                self.assertTrue(any("incorrect marker values" in problem
+                                    for problem in lifecycle.case_problems(value, {})))
+
+    def test_legacy_root_continuations_omit_new_fields_even_after_resume(self):
+        for change in ({"results": {}}, {"graph": '{"named_results_version":"v1"}'}, {"graph": None}):
+            value = case("root-restart")
+            value["continuations"][1].update(change)
+            with self.subTest(change=change):
+                self.assertTrue(any("legacy root continuation" in problem
+                                    for problem in lifecycle.case_problems(value, {})))
+        value = case("root-restart")
+        value["continuations"].pop()
+        self.assertIn("incorrect root-loop continuation sequence", lifecycle.case_problems(value, {}))
 
     def test_quoting_requires_exact_values_before_and_after_resume(self):
         for waiting in (True, False):

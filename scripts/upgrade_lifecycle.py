@@ -26,7 +26,8 @@ WORKER_ROLE = "pgd_nonsuper_worker"
 # structure and resumed under both the B1 (new binary / old schema) and B2
 # (new binary / new schema) boundaries. Every #410 combinator plus the explicit
 # else and break seeds is represented; df.sql is exercised by every shape.
-FAMILIES = ["seq", "if-then", "if-else", "loop", "break", "join", "race", "quoting"]
+FAMILIES = ["seq", "if-then", "if-else", "loop", "break", "join", "race", "quoting",
+            "join-rebind", "join-break-rebind", "root-restart"]
 
 # Exact marker counts per structural path while the instance is still suspended
 # ("before") and after it resumes and completes ("after"). Paths absent from a
@@ -44,6 +45,12 @@ SHAPES = {
     "break": {"before": {"r.0": 1}, "after": {"r.0": 3},
               "before_values": {"r.0": [1]}, "after_values": {"r.0": [1, 2, 3]}},
     "join": {"before": {"r.0": 1, "r.b": 1}, "after": {"r.0": 1, "r.b": 1, "r.1": 1}},
+    "join-rebind": {"before": {"r.before": 1}, "after": {"r.before": 1, "r.after": 1},
+                    "before_values": {"r.before": [1]}, "after_values": {"r.before": [1], "r.after": [1]}},
+    "join-break-rebind": {"before": {"r.sibling": 1}, "after": {"r.sibling": 1, "r.after": 1},
+                          "before_values": {"r.sibling": [2]}, "after_values": {"r.sibling": [2], "r.after": [1]}},
+    "root-restart": {"before": {"r.iter": 2}, "after": {"r.iter": 3},
+                     "before_values": {"r.iter": [7, 7]}, "after_values": {"r.iter": [7, 7, 7]}},
     "race": {"before": {"r.w": 1}, "after": {"r.w": 1, "r.w2": 1}},
     "quoting": {"before": {"r.0": 1}, "after": {"r.0": 2, "r.1": 2},
                 "before_values": {"r.0": [1]}, "after_values": {"r.0": [1, 1], "r.1": [1, 1]},
@@ -238,6 +245,11 @@ class Cluster:
                             WHERE l.instance_id=c.instance_id) AS listed,
                     lower(e.status) AS engine_status,
                     e.output AS engine_output,
+                    CASE WHEN c.shape='root-restart' THEN (
+                        SELECT jsonb_agg((h.event_data::jsonb->>'input')::jsonb ORDER BY h.execution_id)
+                        FROM {self.schema}.history h WHERE h.instance_id=c.instance_id
+                          AND h.event_data::jsonb->>'type'='OrchestrationContinuedAsNew'
+                    ) END AS continuations,
                     loser.instance_id AS race_loser_id,
                     lower(loser_e.status) AS race_loser_status,
                     EXISTS (SELECT FROM {self.schema}.history h
@@ -319,6 +331,14 @@ def case_problems(case, completed):
         values = [mark["value"] for mark in case["marks"] if mark["path"] == path]
         if values != expected:
             problems.append(f"incorrect marker values at {path}: {values} != {expected}")
+    if case["shape"] == "root-restart":
+        continuations = case["continuations"] or []
+        if [item.get("loop_iteration") for item in continuations] != ([1] if waiting else [1, 2]):
+            problems.append("incorrect root-loop continuation sequence")
+        for item in continuations:
+            graph = json.loads(item.get("graph") or "null")
+            if not isinstance(graph, dict) or "named_results_version" in graph or "results" in item:
+                problems.append("legacy root continuation must carry an unversioned graph without results")
     if case["shape"] == "race":
         if not case["race_loser_id"]:
             problems.append("race loser child is missing")

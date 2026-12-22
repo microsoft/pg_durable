@@ -116,7 +116,7 @@ The additional `seq-binary-b2` instance preserves the original lifecycle's
 new-binary/old-schema to new-binary/new-schema scenario. Together with the
 N-1 family instances, it verifies that histories created both before and after
 the binary swap survive the schema upgrade. Including the SQL quoting cases,
-the final phase validates 21 instances in each worker configuration.
+the final phase validates 27 instances in each worker configuration.
 
 #### Behavior-family coverage
 
@@ -135,6 +135,9 @@ every family:
 | `loop` | During the first iteration | Iteration state; later iterations run exactly once each |
 | `break` | During logical iteration 1, before breaking on iteration 3 | Captured iteration state and exactly one marker for each of iterations 1, 2, 3 |
 | `join` | One branch done, one suspended | The completed branch is not re-run on resume |
+| `join-rebind` | After downstream SQL has consumed the JOIN result | The legacy inherited value remains in the recorded SQL and the resumed query |
+| `join-break-rebind` | A sibling has rebound a name and is waiting after a break in the first branch | Legacy break propagation leaves the original value visible after the loop |
+| `root-restart` | Second root-loop execution, with an inline graph | Both continuations omit `results` and `named_results_version`, and no iteration sees the previous binding |
 | `race` | Winner suspended, loser on a durably recorded long timer | Race resolution; the loser reaches terminal cancellation and never marks |
 
 Each family records path-tagged marker rows with a `(label, path, occurrence)`
@@ -276,7 +279,7 @@ issue for any row the project intends to close, and link it here.
 | Dimension | Current evidence | Not yet covered |
 |-----------|------------------|-----------------|
 | Real binary history depth | Immediate predecessor (N-1) only | Real histories created by every supported older binary, and multi-hop upgrade chains |
-| Behavior-shape breadth | One suspended instance each for `seq`, both `if` branches, `loop`, `break`, `join`, `race` | Nested permutations and suspension at every durable boundary within a shape |
+| Behavior-shape breadth | Suspended sequences, both `if` branches, loops, breaks, JOIN, RACE, quoting, and [legacy named-result cases](#behavior-family-coverage) | Nested permutations and suspension at every durable boundary within a shape |
 | Node/activity breadth | `df.sql`, signals and timers are exercised | HTTP, multipart, table sinks, `wait_for_schedule`, retry/failure paths, and other specialized activity payloads |
 | Schema breadth | The candidate `.so` is checked against every supported schema (Guarantee B1); real old-binary history is N-1 only | Real old-binary histories replayed against every supported schema |
 | Provider-version changes | Provider startup and migrations run during the lifecycle | A deliberate old/new `duroxide-pg` provider-version transition matrix (see #398 findings) |
