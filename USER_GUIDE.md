@@ -2552,7 +2552,11 @@ SELECT started_at, last_seen_at,
 ```
 
 - `time_since_last_heartbeat` under three heartbeat intervals (15 seconds by default) → worker is alive
-- No rows in `df._worker_epoch` → worker hasn't initialized yet
+- No rows in `df._worker_epoch` → the worker hasn't published a heartbeat yet
+
+If the worker cannot write its initial heartbeat, it still detects extension
+replacement, but the timestamp can be missing or stale until the worker
+initializes again. Check the PostgreSQL log for `failed to write epoch sentinel`.
 
 The background worker updates `last_seen_at` in control every
 `pg_durable.heartbeat_interval` seconds (5 by default). An empty satellite

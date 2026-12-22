@@ -21,7 +21,8 @@
 #   2. The worker eventually becomes ready.
 #   3. `_worker_ready` describes the CURRENT provider epoch (a durable function runs).
 #   4. No stale runtime keeps polling provider objects that were dropped.
-#   5. Resumed SQL can start a child before final epoch revalidation on upgrade.
+#   5. A failed sentinel insert preserves the old row and does not hide a replacement.
+#   6. Resumed SQL can start a child before final epoch revalidation on upgrade.
 #
 # Usage: ./scripts/test-epoch-race.sh [options]
 #
@@ -342,6 +343,38 @@ fi
 if [ "$VERBOSE" = true ]; then
     info "--- Worker log (this restart) ---"
     log_since "$LOG_MARK" | grep "pg_durable:" || true
+fi
+
+info "=== Epoch fallback: replace the extension after a failed sentinel insert ==="
+PREVIOUS_EPOCH=$("$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres -Atqc \
+    "SELECT epoch_id FROM df._worker_epoch;")
+"$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres -v ON_ERROR_STOP=1 -q <<'SQL'
+CREATE FUNCTION reject_epoch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'test sentinel write failure';
+END $$;
+CREATE TRIGGER reject_epoch BEFORE INSERT ON df._worker_epoch
+    FOR EACH ROW EXECUTE FUNCTION reject_epoch();
+SQL
+stop_server
+LOG_MARK=$(wc -l < "$LOG_FILE")
+start_server ""
+if ! wait_for_log "failed to write epoch sentinel" "$LOG_MARK" ||
+   ! wait_for_log "processing durable functions" "$LOG_MARK"; then
+    fail "Worker did not enter the processing loop after a failed sentinel insert"
+    exit 1
+fi
+CURRENT_EPOCH=$("$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres -Atqc \
+    "SELECT epoch_id FROM df._worker_epoch;")
+if [ -n "$PREVIOUS_EPOCH" ] && [ "$CURRENT_EPOCH" = "$PREVIOUS_EPOCH" ]; then
+    ok "Failed sentinel replacement preserved the old row"
+else
+    fail "Failed sentinel replacement lost the old row"
+fi
+if replace_extension && wait_for_worker && run_durable_function; then
+    ok "Worker recovered after replacement without a sentinel"
+else
+    fail "Worker missed replacement after a failed sentinel insert"
 fi
 
 stop_server

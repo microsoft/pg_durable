@@ -274,14 +274,14 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
 
         // Write a sentinel so we can detect drop+recreate even if the
         // extension is always present in pg_extension between polls.
-        let epoch_id = match write_epoch_sentinel(&poll_pool).await {
+        let epoch = match write_epoch_sentinel(&poll_pool).await {
             Ok(id) => {
                 log!("pg_durable: epoch sentinel written ({})", id);
-                Some(id)
+                WorkerEpoch::Sentinel(id)
             }
             Err(e) => {
-                log!("pg_durable: failed to write epoch sentinel: {} — falling back to extension-exists polling", e);
-                None
+                log!("pg_durable: failed to write epoch sentinel: {e} — monitoring extension OID {epoch_oid}");
+                WorkerEpoch::Installation(epoch_oid)
             }
         };
 
@@ -309,7 +309,7 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             duroxide_store,
             heartbeat_interval,
             SHUTDOWN_CHECK_INTERVAL,
-            epoch_id.as_deref(),
+            epoch,
         )
         .await;
     }
@@ -899,17 +899,33 @@ async fn initialize_duroxide_runtime(
     Ok((duroxide_runtime, store_for_client))
 }
 
-/// Write the epoch sentinel after a successful runtime init.
+enum WorkerEpoch {
+    Sentinel(String),
+    Installation(i64),
+}
+
+impl WorkerEpoch {
+    async fn is_current(&self, pool: &sqlx::PgPool) -> bool {
+        match self {
+            Self::Sentinel(id) => check_epoch_sentinel(pool, id).await,
+            // Existence alone misses a DROP and CREATE committed between polls.
+            Self::Installation(oid) => !extension_epoch_replaced(pool, *oid).await,
+        }
+    }
+}
+
+/// Replace the epoch sentinel atomically after a successful runtime init.
 /// Returns the generated epoch_id on success.
 async fn write_epoch_sentinel(pool: &sqlx::PgPool) -> Result<String, sqlx::Error> {
     let epoch_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("DELETE FROM df._worker_epoch")
-        .execute(pool)
-        .await?;
-    sqlx::query("INSERT INTO df._worker_epoch (epoch_id, started_at, last_seen_at) VALUES ($1::pg_catalog.uuid, pg_catalog.now(), pg_catalog.now())")
-        .bind(&epoch_id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "WITH previous AS (DELETE FROM df._worker_epoch)
+         INSERT INTO df._worker_epoch (epoch_id, started_at, last_seen_at)
+         VALUES ($1::pg_catalog.uuid, pg_catalog.now(), pg_catalog.now())",
+    )
+    .bind(&epoch_id)
+    .execute(pool)
+    .await?;
     Ok(epoch_id)
 }
 
@@ -1257,7 +1273,7 @@ async fn run_until_extension_dropped_or_shutdown(
     duroxide_store: Arc<PostgresProvider>,
     drop_poll_interval: Duration,
     shutdown_check_interval: Duration,
-    epoch_id: Option<&str>,
+    epoch: WorkerEpoch,
 ) {
     log!("pg_durable: processing durable functions...");
 
@@ -1296,11 +1312,7 @@ async fn run_until_extension_dropped_or_shutdown(
                 }
             }
             _ = drop_check.tick() => {
-                let still_valid = match epoch_id {
-                    Some(eid) => check_epoch_sentinel(poll_pool, eid).await,
-                    None => check_extension_exists(poll_pool).await,
-                };
-                if !still_valid {
+                if !epoch.is_current(poll_pool).await {
                     log!("pg_durable: worker health check failed; stopping runtime");
                     break;
                 }
@@ -1407,11 +1419,7 @@ async fn run_until_extension_dropped_or_shutdown(
                         },
                         _ = wait_for_shutdown() => break 'processing,
                         _ = drop_check.tick() => {
-                            let still_valid = match epoch_id {
-                                Some(eid) => check_epoch_sentinel(poll_pool, eid).await,
-                                None => check_extension_exists(poll_pool).await,
-                            };
-                            if !still_valid {
+                            if !epoch.is_current(poll_pool).await {
                                 log!("pg_durable: worker health check failed during maintenance");
                                 break 'processing;
                             }

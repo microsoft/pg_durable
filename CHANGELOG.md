@@ -21,6 +21,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **Extension replacement:** If the worker cannot write its epoch sentinel,
+  it now checks the installation OID. A `DROP EXTENSION` and `CREATE EXTENSION`
+  between polls no longer leave the replacement waiting for a worker restart.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

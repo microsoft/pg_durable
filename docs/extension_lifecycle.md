@@ -199,7 +199,10 @@ Pure `pg_extension` polling can miss a DROP → CREATE cycle if both happen betw
 The **epoch sentinel** solves this:
 
 - Extension SQL declares `df._worker_epoch (epoch_id UUID PRIMARY KEY, started_at TIMESTAMPTZ, last_seen_at TIMESTAMPTZ)`.
-- After init, the BGW inserts a row with a fresh UUID.
+- After init, the BGW replaces the previous row with a fresh UUID in one statement.
+  If the write fails, it compares `pg_extension.oid` with the OID captured before
+  initialization on each poll instead. A failed OID read leaves the runtime in
+  place until the next poll.
 - The running-state poll checks: "does my UUID still exist?" instead of "does the extension exist?"
 - Three outcomes:
   - **Row exists** → keep running.
