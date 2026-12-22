@@ -21,6 +21,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **`df.explain()`:** Long output, SQL, URL and `df.break()` previews no
+  longer fail when the display limit falls inside a multibyte character.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

@@ -136,6 +136,25 @@ END $$;
 
 DROP TABLE _test_state;
 
+CREATE TEMP TABLE _utf8_explain AS
+    SELECT df.start('SELECT repeat(''🚀'', 20) AS x', 'utf8-explain') AS id;
+DO $$
+DECLARE
+    inst_id TEXT := (SELECT id FROM _utf8_explain);
+    preview TEXT;
+BEGIN
+    PERFORM df.await_instance(inst_id);
+    FOR attempt IN 1..100 LOOP
+        preview := split_part(split_part(df.explain(inst_id), 'Output:   ', 2), E'\n', 1);
+        EXIT WHEN preview <> '';
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF preview IS NULL OR preview NOT LIKE '%🚀...' OR octet_length(preview) > 60 THEN
+        RAISE EXCEPTION 'TEST FAILED: unexpected UTF-8 output preview: %', preview;
+    END IF;
+END $$;
+DROP TABLE _utf8_explain;
+
 -- Test live RACE explain shows the skipped losing branch
 CREATE TEMP TABLE _test_race_explain_state (instance_id TEXT);
 
