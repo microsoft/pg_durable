@@ -113,16 +113,10 @@ pub extern "C-unwind" fn duroxide_worker_main(_arg: pg_sys::Datum) {
         ),
     });
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            log!("pg_durable: failed to create tokio runtime: {}", e);
-            return;
-        }
-    };
+        .unwrap_or_else(|e| error!("pg_durable: failed to create tokio runtime: {e}"));
 
     rt.block_on(async {
         run_duroxide_runtime(http_policy).await;
@@ -135,6 +129,8 @@ pub extern "C-unwind" fn duroxide_worker_main(_arg: pg_sys::Datum) {
     // The BGW process is about to exit via proc_exit() anyway, so those threads
     // will be terminated by the OS regardless.
     rt.shutdown_background();
+    // Return normally after SIGTERM. A replacement worker could replay steps
+    // whose SQL is still running in orphaned backends on a live server.
     log!("pg_durable: duroxide background worker terminated cleanly");
 }
 
@@ -159,12 +155,11 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
     let user_conns = get_max_user_connections();
 
     if duroxide_conns < 2 {
-        log!(
+        error!(
             "pg_durable: max_duroxide_connections={} is below minimum 2 \
              (listener requires at least 1 slot). Worker refusing to start.",
             duroxide_conns
         );
-        return;
     }
 
     if mgmt_conns == 1 {
