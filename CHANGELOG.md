@@ -21,6 +21,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **Reconciliation:** Replacing the runtime no longer restarts the idle timer
+  and postpones cleanup. When enabled, the first scan after worker startup
+  is scheduled within 60 seconds.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

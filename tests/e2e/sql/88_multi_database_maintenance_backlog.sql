@@ -111,8 +111,10 @@ BEGIN
         RAISE EXCEPTION 'TEST FAILED: persistent retirement failure was not exercised';
     END IF;
 END $$;
--- The short scan must stay exhausted after its cursor reaches the end, but
--- become eligible again once the worker starts its next scheduled cycle.
+-- Restart the runtime partway through its idle interval. The exhausted origin
+-- should be retried on the original schedule, not a full interval from restart.
+SELECT pg_sleep(20);
+DELETE FROM df._worker_epoch;
 DO $$
 DECLARE deadline timestamptz := clock_timestamp()+interval '90 seconds'; attempts bigint;
 BEGIN
@@ -124,6 +126,10 @@ BEGIN
             IF attempts <> 2 OR clock_timestamp() <
                 (SELECT first_attempt+interval '55 seconds' FROM _e88_progress) THEN
                 RAISE EXCEPTION 'TEST FAILED: failed origin retried before next scheduled cycle: %', attempts;
+            END IF;
+            IF NOT EXISTS (SELECT FROM df._worker_epoch
+                           WHERE started_at > clock_timestamp() - interval '55 seconds') THEN
+                RAISE EXCEPTION 'TEST FAILED: runtime replacement postponed the next scan';
             END IF;
             UPDATE _e88_progress SET next_cycle_attempt=clock_timestamp();
             EXIT;

@@ -2623,6 +2623,12 @@ Confirmed removed/replaced registrations are eventually deleted only when no
 matching engine instances, executions, history, queues or locks remain. Concurrent
 activity registration is serialized with that deletion.
 
+With reconciliation enabled, the first scan is due one interval or 60 seconds
+after worker startup, whichever comes first. Connection retries count toward
+that time. Reinitializing the runtime in the same worker process keeps the
+scheduled deadline. If it has passed, the worker starts a new scan once the
+runtime is ready.
+
 Two Postmaster-context GUCs govern it (set in `postgresql.conf`, restart to apply):
 
 ```ini
