@@ -3223,7 +3223,7 @@ The main connection categories are:
 |----------|---------|-----|---------|
 | **Management pool** | Control metadata, origin lookup and registration | `pg_durable.max_management_connections` | 6 |
 | **Origin routes** | Satellite metadata connections, shared by activities and maintenance | `pg_durable.max_origin_connections` | 12 |
-| **Duroxide pool** | Orchestration state, LISTEN/NOTIFY for work dispatch | `pg_durable.max_duroxide_connections` | 10 |
+| **Duroxide pool** | Orchestration history and work queues | `pg_durable.max_duroxide_connections` | 10 |
 | **User-execution** | SQL execution and HTTP credential catalog reads, authenticated as the submitting user | `pg_durable.max_user_connections` | 10 |
 | **New-start loopback** | Extra launch sessions in the caller's database, capped per database | `pg_durable.max_new_transaction_starts` | 2 |
 
@@ -3249,8 +3249,7 @@ pg_durable.max_management_connections = 6
 # Range: 2..1000. Each active route reserves 1 metadata slot.
 pg_durable.max_origin_connections = 12
 
-# Duroxide provider pool: orchestration state + LISTEN/NOTIFY
-# Minimum: 2 (1 reserved for listener). Worker refuses to start if < 2.
+# Duroxide provider pool: the worker requires at least 2 connections.
 pg_durable.max_duroxide_connections = 10
 
 # Maximum concurrent SQL execution and HTTP catalog connections
@@ -3308,7 +3307,11 @@ do not limit user SQL or HTTP duration. Remote control-state probes have 1.5-sec
 server deadlines and a 5-second overall deadline. An unavailable control
 installation returns an error instead of reusing stale readiness.
 
-SQL execution and HTTP credential lookup share user-execution slots. When all slots
+By default, all roles share two worker activity slots. Two long-running SQL
+steps can delay other activities even when user connections are available.
+Increasing `pg_durable.max_user_connections` does not add activity slots.
+
+SQL execution and HTTP credential lookup share user-connection slots. When all slots
 are occupied, additional work **queues** before opening a caller connection. The
 semaphore-based backpressure ensures:
 
@@ -3345,7 +3348,7 @@ For `df.start(..., transaction_mode => 'new')`, admission control applies
 
 The background worker validates GUC values at startup:
 
-- `max_duroxide_connections < 2` → worker **refuses to start** (logs error and exits)
+- PostgreSQL accepts `max_duroxide_connections = 1`, but the worker logs a message and exits. Set it to at least `2` and restart PostgreSQL.
 - `max_management_connections = 1` → worker starts but logs a **warning**
 - `max_origin_connections` accepts `2` through `1000` (default `12`)
 - Invalid values are caught before any connections are created

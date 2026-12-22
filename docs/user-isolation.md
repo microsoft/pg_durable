@@ -75,7 +75,7 @@ The connection authenticates directly as `submitted_by`. `RESET ROLE` reverts to
 **Not protected:**
 - **Superusers**: By default, `df.start()` rejects superuser callers and the worker rejects a superuser `submitted_by` role when it first loads the graph. The worker does not repeat this check before each step. Changing [pg_durable.enable_superuser_instances](superuser_guc.md) requires a PostgreSQL restart.
 - **SECURITY DEFINER**: Runs as definer, not caller (expected; documented above).
-- **DoS**: No rate limiting on durable function submissions.
+- **Submission rate**: [Instance quotas](../USER_GUIDE.md#instance-limits) limit active and retained instances per submitting role in each origin database, not starts per second. Superuser identities are exempt.
 
 **Trust model:**
 - Extension installation requires superuser.

@@ -29,6 +29,10 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   explain that changing `pg_durable.enable_superuser_instances` requires
   a restart. The worker checks this policy when loading the graph, not
   before each step.
+- **Worker configuration (#456):** The connection settings and startup
+  message no longer describe a reserved listener connection. The guide
+  distinguishes connection limits from shared activity slots and notes
+  that the worker refuses to start with a provider pool of one.
 
 ### Security
 

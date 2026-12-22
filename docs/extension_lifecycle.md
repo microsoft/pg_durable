@@ -188,8 +188,8 @@ See `src/worker.rs` for the full implementation. The main loop in `run_duroxide_
 
 1. `wait_for_extension_creation()` polls `pg_extension` via a reusable `sqlx::PgPool` (max 1 connection) every `pg_durable.heartbeat_interval` seconds (default 5).
 2. `capture_extension_epoch()` records `pg_extension.oid` before anything reads the extension's objects. Every step below describes that one epoch (see "Epoch identity" below).
-3. `initialize_duroxide_runtime()` first checks that the `duroxide` schema is owned by the `pg_durable` extension (via `pg_depend`). If not, it logs a warning and retries after the poll interval. It then releases extension ownership of any duroxide objects (no-op on fresh installs; needed for upgrades from ≤0.1.1). Then it creates a `PostgresProvider` using `worker_provider_config()` (from `src/types.rs`) which sets `ApplyAll`. Unknown-migration rejection is always enforced unconditionally by the provider.
-4. After the runtime starts, the BGW writes a **readiness record** (`duroxide._worker_ready`) with the current `WORKER_SCHEMA_VERSION`, then writes an **epoch sentinel** (`df._worker_epoch`) with a fresh UUID. The readiness record signals backend sessions that the duroxide schema is fully initialized; the epoch sentinel detects drop+recreate scenarios (see below). The captured OID is revalidated before this step and again after it; a mismatch tears the runtime down instead of publishing it.
+3. `initialize_duroxide_runtime()` verifies that the control provider schema (`_duroxide` on fresh installs, `duroxide` on legacy installs) belongs to the extension. It releases legacy provider objects from extension ownership and creates a `PostgresProvider` with `ApplyAll` to apply pending migrations. The provider rejects unknown migrations.
+4. Before starting the runtime, the worker writes a **readiness record** in the provider's `_worker_ready` table with the current `WORKER_SCHEMA_VERSION`. This records schema readiness, not worker liveness. After starting the runtime, it writes an **epoch sentinel** (`df._worker_epoch`) with a fresh UUID to detect drop+recreate scenarios (see below).
 5. `run_until_extension_dropped_or_shutdown()` uses `tokio::select!` to interleave shutdown checks (every 1 second, via direct volatile read) with epoch-sentinel checks (every `pg_durable.heartbeat_interval` seconds via the shared polling pool).
 
 #### Epoch sentinel: detecting drop+recreate
@@ -215,7 +215,7 @@ The sentinel is written *after* initialization, so it identifies whichever epoch
 `pg_extension.oid` closes that gap. It is a fresh value for every `CREATE EXTENSION`, so it distinguishes epochs even when the extension appears continuously present:
 
 - The OID is captured before schema resolution and runtime construction.
-- It is revalidated twice: after initialization and before the readiness/sentinel writes, and again after those writes before entering the processing loop. The second check is what catches a replacement whose sentinel would otherwise look valid.
+- The worker checks the OID in the transaction that publishes readiness and again before and after writing the sentinel. The final check catches a replacement whose sentinel would otherwise look valid.
 - A mismatch tears the just-built runtime down and retries against the current epoch, paced so a persistent mismatch cannot spin on initialization.
 - A *failed* OID read is treated as "unchanged" rather than "replaced": discarding a healthy runtime over a transient poll error is the more expensive mistake, and the sentinel poll still backstops a genuine replacement.
 
@@ -231,33 +231,37 @@ Key design choices vs. the original sketch:
 
 **Change:** df functions should fail gracefully if called before the extension has been created, and must never create schema/tables implicitly.
 
-**Implemented:** all call sites use `MigrationPolicy::VerifyOnly`, so they will not execute DDL.
+**Implemented:** backend sessions never apply provider migrations. The background
+worker owns that DDL.
 
 #### Client Functions (src/client.rs)
 
-All backend call sites (client, monitoring, explain) use `new_backend_provider()` from `src/types.rs`, which applies `backend_provider_config()` settings:
-- `VerifyOnly`: never create schema/tables
+`new_backend_provider()` in `src/types.rs` sets `MigrationPolicy::VerifyOnly`.
+The provider verifies migrations without creating schemas or tables and
+rejects unknown migrations.
 
-Unknown-migration rejection is enforced unconditionally by the provider (not a config flag).
+Before creating or reusing a cached client, `with_backend_client()` checks the
+control installation. It resolves the provider schema with `df.duroxide_schema()`
+(falling back to `duroxide` on older installations without the helper) and
+checks that `_worker_ready.schema_version` is at least `WORKER_SCHEMA_VERSION`.
+Control sessions use SPI; satellite sessions query the control database over SQLx.
+If the readiness record is missing or too old, the client reports:
 
-Additionally, backend sessions check `duroxide._worker_ready` before instantiating the duroxide client. If the BGW has not yet initialized the schema for the current binary's expected version, the function raises a clear error: `"pg_durable background worker not yet initialized — try again in a moment"`.
+```text
+pg_durable control background worker not yet initialized - try again in a moment
+```
 
-See `src/client.rs::get_duroxide_client()` for the cached-client implementation.
-
-**Rationale:**
-- (Future) Check extension existence before attempting duroxide connection
-- Use `VerifyOnly` policy to ensure no schema creation from client code
-- Fail with clear, actionable error messages for different failure scenarios
-- Note on caching: after `DROP EXTENSION`, the `df.*` entrypoints disappear, so cached clients are not reachable through SQL. However, if the extension is later re-created while a backend session remains alive, a previously cached client may be stale; this can be handled later by recreating the client on specific errors.
+The backend discards the cached client if the control lookup fails or the
+worker schema is not ready. It also replaces the client when the connection
+string, extension OID or provider schema changes, including after a drop and
+recreation in a long-lived session.
 
 #### Monitoring Functions (src/monitoring.rs, src/explain.rs)
 
-Apply the same pattern: use `new_backend_provider()` from `src/types.rs`. See `src/monitoring.rs` and `src/explain.rs` for the full implementations.
-
-**Rationale:**
-- Same benefits as client functions: no schema creation
-- Monitoring functions are also request/response operations
-- Graceful degradation: return empty results if schema not initialized yet
+Monitoring and explain functions that construct a provider also use
+`new_backend_provider()`. `df.list_instances()` reads engine metadata
+directly over SQLx. A failed lookup can return no rows; see
+[Monitoring](../USER_GUIDE.md#monitoring) for the behavior of each API.
 
 ### 5. Extension Lifecycle Detection: sqlx polling (now) vs utility hooks (later)
 
@@ -308,9 +312,9 @@ This design uses `sqlx` polling (checking `pg_extension` table every `pg_durable
     - Only after extension creation does the BGW verify duroxide schema ownership, then apply pending migrations via `ApplyAll`, initialize pools, and start the duroxide runtime.
 
 2. **Migrations are applied by the BGW**
-    - `CREATE EXTENSION pg_durable;` creates the `duroxide` schema as an extension-owned object.
+    - `CREATE EXTENSION pg_durable;` creates the extension-owned provider schema in the control database.
     - The BGW applies the Duroxide provider table DDL at startup via `MigrationPolicy::ApplyAll`.
-    - Poll `duroxide._worker_ready` to check that the BGW has fully initialized.
+    - Check `_worker_ready` in that schema for the required schema version, not for worker liveness.
 
 3. **Strict runtime behavior (simple and conservative)**
     - Background worker uses `MigrationPolicy::ApplyAll` to apply pending migrations; all `df.*` backend functions use `MigrationPolicy::VerifyOnly`.

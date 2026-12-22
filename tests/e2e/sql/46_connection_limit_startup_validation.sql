@@ -3,11 +3,10 @@
 
 -- Test: Startup validation rejects invalid GUC values
 -- Requires: pg_durable.max_duroxide_connections = 1 (below minimum of 2)
--- Verifies that the background worker refuses to start when duroxide
--- connections are below the required minimum for the LISTEN/NOTIFY slot.
+-- PostgreSQL accepts 1, but the background worker requires at least 2.
 
 -- The worker should have logged the error message and exited.
--- The duroxide._worker_ready table should never appear (or have a valid row).
+-- The provider's _worker_ready table should never appear (or have a valid row).
 DO $$
 DECLARE
     ready        BOOLEAN;
