@@ -1199,50 +1199,60 @@ async fn delete_expired_instances_tx(
     })
 }
 
+struct ControlRetentionPage {
+    after_id: Option<String>,
+    limit: i64,
+}
+
 async fn retire_control_instances(
     pool: &sqlx::PgPool,
     schema: &str,
     retention_days: i32,
-    after_id: &mut Option<String>,
+    next: &mut Option<ControlRetentionPage>,
 ) -> Result<ExpiredDeletion, sqlx::Error> {
-    let previous_id = after_id.take();
+    let page = next.take().unwrap_or(ControlRetentionPage {
+        after_id: None,
+        limit: i64::from(RECLAIM_BATCH),
+    });
     let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
     crate::origin::configure_metadata_transaction(&mut tx).await?;
     let ids = select_expired_instance_ids_tx(
         &mut tx,
         retention_days,
         TERMINAL_INSTANCE_MAX_KEEP,
-        previous_id.as_deref(),
-        Some(i64::from(RECLAIM_BATCH)),
+        page.after_id.as_deref(),
+        Some(page.limit),
     )
     .await?;
-    // Progress depends on scanned rows, including roots the engine cannot retire.
-    *after_id = if ids.len() == RECLAIM_BATCH as usize {
-        ids.last().cloned()
-    } else {
-        None
-    };
-    let retired = retire_engine_records(&mut tx, schema, &ids).await?;
-    let stats = delete_expired_instances_tx(&mut tx, &retired).await?;
-    if stats.deleted_ids.len() != retired.len() {
-        return Err(sqlx::Error::Protocol(
-            "incomplete control instance deletion".into(),
-        ));
+    let result = async {
+        let retired = retire_engine_records(&mut tx, schema, &ids).await?;
+        let stats = delete_expired_instances_tx(&mut tx, &retired).await?;
+        if stats.deleted_ids.len() != retired.len() {
+            return Err(sqlx::Error::Protocol(
+                "incomplete control instance deletion".into(),
+            ));
+        }
+        tx.commit().await?;
+        Ok(stats)
     }
-    tx.commit().await?;
-    Ok(stats)
-}
-
-/// Satellite engine records live in a different database from the df rows.
-async fn delete_expired_instances(
-    pool: &sqlx::PgPool,
-    ids: &[String],
-    origin: &Origin,
-) -> Result<ExpiredDeletion, sqlx::Error> {
-    let mut tx = crate::origin::begin_metadata(pool, Some(origin)).await?;
-    let stats = delete_expired_instances_tx(&mut tx, ids).await?;
-    tx.commit().await?;
-    Ok(stats)
+    .await;
+    // Retry from the same boundary in a fresh transaction on the next slice.
+    // A single failing tree must not prevent progress through the rest.
+    if result.is_err() && ids.len() > 1 {
+        *next = Some(ControlRetentionPage {
+            after_id: page.after_id,
+            limit: ids.len() as i64 / 2,
+        });
+    } else if ids.len() == page.limit as usize {
+        *next = Some(ControlRetentionPage {
+            after_id: ids.last().cloned(),
+            limit: (page.limit * 2).min(i64::from(RECLAIM_BATCH)),
+        });
+    }
+    result
 }
 
 /// Exercise df retention policy without requiring engine fixtures.
@@ -1628,9 +1638,13 @@ async fn retire_origin_instances(
             }
             match client.delete_instance(&engine_id, false).await {
                 Ok(_) | Err(ClientError::InstanceNotFound { .. }) => {
-                    delete_expired_instances(pool, &[local_id], origin)
+                    let mut tx = crate::origin::begin_metadata(pool, Some(origin))
                         .await
                         .map_err(|error| error.to_string())?;
+                    delete_expired_instances_tx(&mut tx, &[local_id])
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    tx.commit().await.map_err(|error| error.to_string())?;
                 }
                 Err(ClientError::InstanceStillRunning { .. }) => {}
                 Err(error) => return Err(format!("retire origin engine record: {error}")),
@@ -2391,34 +2405,53 @@ async fn retire_engine_records(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    // A missing root can be left over from an interrupted cleanup, or it can
-    // still be waiting for its first dispatch. Only the former is removable.
-    let (roots, tree): (Vec<String>, Vec<String>) = sqlx::query_as(&format!(
-        "WITH RECURSIVE trees(root, id, execution) AS (
-             SELECT d.id, i.instance_id, i.current_execution_id
-             FROM pg_catalog.unnest($1::pg_catalog.text[]) AS d(id)
-             LEFT JOIN {schema}.instances i ON i.instance_id OPERATOR(pg_catalog.=) d.id
-             WHERE i.parent_instance_id IS NULL
-               AND (i.instance_id IS NOT NULL OR (
-                   NOT EXISTS (SELECT 1 FROM {schema}.orchestrator_queue q
-                               WHERE q.instance_id OPERATOR(pg_catalog.=) d.id)
-                   AND NOT EXISTS (SELECT 1 FROM {schema}.instance_locks l
-                                   WHERE l.instance_id OPERATOR(pg_catalog.=) d.id)))
-             UNION ALL
-             SELECT t.root, i.instance_id, i.current_execution_id
+    let trees = format!(
+        "WITH RECURSIVE trees(root, id) AS (
+             SELECT d.id, d.id FROM pg_catalog.unnest($1::pg_catalog.text[]) AS d(id)
+             UNION
+             SELECT t.root, i.instance_id
              FROM trees t JOIN {schema}.instances i ON i.parent_instance_id OPERATOR(pg_catalog.=) t.id
-         ), removable AS (
-             SELECT * FROM trees t WHERE NOT EXISTS (
-                 SELECT 1 FROM trees member JOIN {schema}.executions e
-                   ON e.instance_id OPERATOR(pg_catalog.=) member.id
-                  AND e.execution_id OPERATOR(pg_catalog.=) member.execution
-                 WHERE member.root OPERATOR(pg_catalog.=) t.root
-                   AND e.status OPERATOR(pg_catalog.=) 'Running')
-         )
-         SELECT ARRAY(SELECT root FROM removable WHERE id IS NULL OR id OPERATOR(pg_catalog.=) root),
-                ARRAY(SELECT id FROM removable WHERE id IS NOT NULL)"
+         )"
+    );
+    // Match fetch_orchestration_item's advisory key. Re-read under a fresh
+    // READ COMMITTED snapshot: a previous fetch can have published a token
+    // while we were acquiring locks, or a new child can have appeared.
+    let locked: Vec<String> = sqlx::query_scalar(&format!(
+        "{trees}
+         SELECT id FROM trees
+         WHERE pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtext(id)::pg_catalog.int8)"
     ))
     .bind(ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    // A queued child may not yet have an instances row. Both composed and
+    // legacy child names carry the root before the first `::`.
+    let (roots, tree): (Vec<String>, Vec<String>) = sqlx::query_as(&format!(
+        "{trees}, busy AS (
+             SELECT pg_catalog.split_part(instance_id, '::', 1) AS id FROM {schema}.orchestrator_queue
+             UNION ALL
+             SELECT pg_catalog.split_part(instance_id, '::', 1) FROM {schema}.worker_queue
+             UNION ALL
+             SELECT pg_catalog.split_part(instance_id, '::', 1) FROM {schema}.instance_locks
+         ), checked AS (
+             SELECT t.root, t.id, i.instance_id,
+                    pg_catalog.bool_and(
+                        (t.id OPERATOR(pg_catalog.=) ANY($2::pg_catalog.text[]))
+                        AND NOT EXISTS (SELECT 1 FROM busy b WHERE b.id OPERATOR(pg_catalog.=) t.id)
+                        AND (t.id OPERATOR(pg_catalog.<>) t.root OR i.parent_instance_id IS NULL)
+                        AND (i.instance_id IS NULL OR COALESCE(
+                             e.status OPERATOR(pg_catalog.=) ANY(ARRAY['Completed', 'Failed']), false))
+                    ) OVER (PARTITION BY t.root) AS ready
+             FROM trees t
+             LEFT JOIN {schema}.instances i ON i.instance_id OPERATOR(pg_catalog.=) t.id
+             LEFT JOIN {schema}.executions e ON e.instance_id OPERATOR(pg_catalog.=) t.id
+                  AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+         )
+         SELECT ARRAY(SELECT root FROM checked WHERE ready AND id OPERATOR(pg_catalog.=) root),
+                ARRAY(SELECT instance_id FROM checked WHERE ready AND instance_id IS NOT NULL)"
+    ))
+    .bind(ids)
+    .bind(&locked)
     .fetch_one(&mut **tx)
     .await?;
     if !tree.is_empty() {
@@ -2846,7 +2879,7 @@ mod tests {
                 let mut cursor = None;
                 let first = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
                 assert!(first.deleted_ids.is_empty());
-                assert_eq!(cursor.as_deref(),Some("000003e8"));
+                assert_eq!(cursor.as_ref().unwrap().after_id.as_deref(),Some("000003e8"));
 
                 let mut lock = pool.begin().await.unwrap();
                 sqlx::query("SELECT id FROM df.instances WHERE id='000003e9' FOR UPDATE")
@@ -2855,14 +2888,53 @@ mod tests {
                 assert!(second.deleted_ids.is_empty(),"locked, queued and running trees must all survive");
                 assert!(cursor.is_none(),"a partial page must finish this round");
 
+                let mut checks = pool.begin().await.unwrap();
+                let root = ["000003eb".to_string()];
+                for status in ["ContinuedAsNew", "Unknown"] {
+                    sqlx::query("UPDATE retention_engine.executions SET status=$1 WHERE instance_id='grandchild'")
+                        .bind(status).execute(&mut *checks).await.unwrap();
+                    assert!(retire_engine_records(&mut checks,"retention_engine",&root).await.unwrap().is_empty());
+                }
                 sqlx::raw_sql(
                     "UPDATE retention_engine.executions SET status='Completed' WHERE instance_id='grandchild';
-                     DELETE FROM retention_engine.orchestrator_queue WHERE instance_id='000003ea';"
+                     INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
+                     VALUES ('000003eb::1::deadbeef','{}',now(),now());"
+                ).execute(&mut *checks).await.unwrap();
+                assert!(retire_engine_records(&mut checks,"retention_engine",&root).await.unwrap().is_empty());
+                sqlx::raw_sql(
+                    "DELETE FROM retention_engine.orchestrator_queue;
+                     INSERT INTO retention_engine.instance_locks(instance_id,lock_token,locked_at,locked_until)
+                     VALUES ('grandchild','held',1,2);"
+                ).execute(&mut *checks).await.unwrap();
+                assert!(retire_engine_records(&mut checks,"retention_engine",&root).await.unwrap().is_empty());
+                sqlx::query("DELETE FROM retention_engine.instance_locks").execute(&mut *checks).await.unwrap();
+                checks.commit().await.unwrap();
+
+                sqlx::raw_sql("SAVEPOINT fetching; SELECT pg_advisory_xact_lock(hashtext('grandchild'))")
+                    .execute(&mut *lock).await.unwrap();
+                let mut checks = pool.begin().await.unwrap();
+                assert!(retire_engine_records(&mut checks,"retention_engine",&root).await.unwrap().is_empty());
+                checks.rollback().await.unwrap();
+                sqlx::query("ROLLBACK TO fetching").execute(&mut *lock).await.unwrap();
+
+                sqlx::raw_sql(
+                    "CREATE FUNCTION retention_engine.reject_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN
+                         IF (SELECT count(*) FROM removed) > 1 THEN RAISE EXCEPTION 'batch too large'; END IF;
+                         RETURN NULL;
+                     END $$;
+                     CREATE TRIGGER reject_batch AFTER DELETE ON df.instances
+                     REFERENCING OLD TABLE AS removed FOR EACH STATEMENT
+                     EXECUTE FUNCTION retention_engine.reject_batch();"
                 ).execute(&pool).await.unwrap();
-                cursor = Some("000003e8".into());
-                let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
-                assert_eq!(stats.instances_deleted,2,"a missing engine record must permit df cleanup");
-                assert_eq!(stats.nodes_deleted,2);
+                cursor = Some(ControlRetentionPage { after_id: Some("000003e8".into()), limit: 1000 });
+                let error = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap_err();
+                assert!(error.to_string().contains("batch too large"),"{error}");
+                for expected in ["000003ea", "000003eb"] {
+                    let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
+                    assert_eq!(stats.deleted_ids, vec![expected]);
+                    assert_eq!(stats.nodes_deleted,1);
+                }
                 let retained: Vec<String> = sqlx::query_scalar(
                     "SELECT instance_id FROM retention_engine.instances
                      WHERE instance_id IN ('000003e9','000003eb','child','grandchild')",
@@ -2889,7 +2961,7 @@ mod tests {
                 ).execute(&pool).await.unwrap();
                 let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
                 assert_eq!(stats.deleted_ids,vec!["00000001"]);
-                assert_eq!(cursor.as_deref(),Some("000003e8"));
+                assert_eq!(cursor.as_ref().unwrap().after_id.as_deref(),Some("000003e8"));
                 let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
                 assert_eq!(stats.deleted_ids,vec!["000003e9"],"the next round must revisit skipped roots");
                 assert_eq!(stats.instances_deleted,1);

@@ -2655,8 +2655,11 @@ Notes:
   used, because it is user-writable and would let a low-privilege user influence
   what is removed.
 - In the control database, retention skips locked instances until a later pass.
-  The worker deletes engine records and `df` rows in one transaction, so a
-  failed delete leaves both intact. For satellites, the two stores are in
+  It waits for every known execution in the tree to finish and for queued
+  work and dispatch locks to clear. A delayed timer can therefore postpone
+  removal. The worker deletes engine records and `df` rows in one transaction.
+  A failed batch rolls back and is retried in smaller pages; an individual
+  failure is deferred until the next scan. For satellites, the two stores are in
   different databases. The worker deletes engine records first; if the
   satellite delete fails, `df` rows can remain without their engine records
   until a later pass succeeds.
