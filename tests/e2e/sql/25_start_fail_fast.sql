@@ -89,4 +89,25 @@ END $$;
 
 DROP TABLE _ff_state;
 
+-- The start is durable in the queue but its first acknowledgement is fenced.
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT dblink_connect('cancel_before_dispatch', format(
+    'host=localhost dbname=%L port=%s user=postgres', current_database(), current_setting('port')));
+SELECT dblink_exec('cancel_before_dispatch', format(
+    'BEGIN; LOCK TABLE %I.instances IN SHARE MODE', df.duroxide_schema()));
+CREATE TEMP TABLE _queued_cancel AS SELECT df.start(df.wait_for_signal('queued-cancel')) AS id;
+SELECT df.cancel(id) FROM _queued_cancel;
+SELECT dblink_exec('cancel_before_dispatch', 'ROLLBACK');
+SELECT dblink_disconnect('cancel_before_dispatch');
+DO $$
+DECLARE
+    id TEXT := (SELECT q.id FROM _queued_cancel q);
+BEGIN
+    IF df.status(id) IS DISTINCT FROM 'cancelled'
+        OR public._e2e_wait_for_engine_terminal(id) IS DISTINCT FROM 'Failed' THEN
+        RAISE EXCEPTION 'TEST FAILED: queued cancellation was not accepted';
+    END IF;
+END $$;
+DROP TABLE _queued_cancel;
+
 SELECT 'TEST PASSED: start fail-fast' AS result;

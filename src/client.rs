@@ -635,19 +635,73 @@ pub fn start_in_new_transaction(
     })
 }
 
-/// Cancel a durable function.
-pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<(), String> {
+/// Return false when the current execution has already finished. The caller
+/// holds the local status row until this separate transaction completes.
+pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<bool, String> {
     let inst_id = crate::origin::backend_engine_id(instance_id)?;
-    let rsn = reason.to_string();
+    let work_item = serde_json::to_string(&WorkItem::CancelInstance {
+        instance: inst_id.clone(),
+        reason: reason.to_string(),
+    })
+    .map_err(|e| format!("Cannot serialize cancellation: {e}"))?;
 
     with_backend_client(|backend, rt| {
         rt.block_on(async {
-            backend
-                .client
-                .cancel_instance(&inst_id, &rsn)
-                .await
-                .map_err(|e| format!("Failed to cancel durable function: {e:?}"))?;
-            Ok(())
+            let schema = backend.control.schema;
+            let mut tx =
+                tokio::time::timeout(CONTROL_LOOKUP_TIMEOUT, backend.provider.pool().begin())
+                    .await
+                    .map_err(|_| "Cancellation connection timed out".to_string())?
+                    .map_err(|e| format!("Cannot start cancellation: {e}"))?;
+            let result = async {
+                crate::origin::configure_metadata_transaction(&mut tx).await?;
+                // The first dispatch replaces queued work with engine state.
+                // Inspect both in one snapshot, locking a materialized execution
+                // against its final acknowledgement until the enqueue commits.
+                let active: Option<bool> = sqlx::query_scalar(&format!(
+                    "SELECT COALESCE(
+                         (SELECT e.status OPERATOR(pg_catalog.<>) ALL(ARRAY['Completed','Failed'])
+                          FROM {schema}.instances i JOIN {schema}.executions e
+                            ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
+                           AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+                          WHERE i.instance_id OPERATOR(pg_catalog.=) $1
+                          FOR UPDATE OF i, e),
+                         (SELECT true FROM {schema}.orchestrator_queue q
+                          WHERE q.instance_id OPERATOR(pg_catalog.=) $1 LIMIT 1))"
+                ))
+                .bind(&inst_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let active = active.ok_or(sqlx::Error::RowNotFound)?;
+                if active {
+                    // Same provider call as Client::cancel_instance, on the
+                    // connection with the transaction-local server deadlines.
+                    sqlx::query(&format!(
+                        "SELECT {schema}.enqueue_orchestrator_work(
+                             $1, $2, pg_catalog.clock_timestamp(), NULL, NULL, NULL)"
+                    ))
+                    .bind(&inst_id)
+                    .bind(&work_item)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                Ok::<_, sqlx::Error>(active)
+            }
+            .await;
+            match result {
+                Ok(active) => {
+                    tx.commit()
+                        .await
+                        .map_err(|e| format!("Cannot commit cancellation: {e}"))?;
+                    Ok(active)
+                }
+                Err(error) => {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("{error}; cancellation rollback failed: {e}"))?;
+                    Err(error.to_string())
+                }
+            }
         })
     })
 }

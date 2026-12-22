@@ -135,6 +135,24 @@ BEGIN
         END IF;
         PERFORM dblink_exec('quota_trust_fence', 'COMMIT');
 
+        PERFORM dblink_exec('quota_trust_user', format(
+            'UPDATE df.instances SET status = ''running'' WHERE id = %L', instance));
+
+        -- An enqueue timeout must roll back both the provider transaction and
+        -- the caller's row lock, so the next cancellation can still succeed.
+        PERFORM dblink_exec('quota_trust_fence', format(
+            'BEGIN; LOCK TABLE %I.orchestrator_queue IN SHARE MODE', df.duroxide_schema()));
+        BEGIN
+            PERFORM * FROM dblink('quota_trust_user',
+                format('SELECT df.cancel(%L)', instance)) AS cancelled(message TEXT);
+            RAISE EXCEPTION 'TEST FAILED: cancellation ignored the enqueue lock';
+        EXCEPTION WHEN OTHERS THEN
+            IF SQLERRM NOT LIKE 'Failed to cancel:%lock timeout%' THEN RAISE; END IF;
+        END;
+        PERFORM * FROM dblink('quota_trust_fence', format(
+            'SELECT id FROM df.instances WHERE id = %L FOR UPDATE NOWAIT', instance)) AS locked(id text);
+        PERFORM dblink_exec('quota_trust_fence', 'COMMIT');
+
         -- Hold engine acknowledgment, not enqueue, so cancellation is definitely
         -- requested but not yet terminal when admission is checked.
         PERFORM dblink_exec('quota_trust_fence', format(
@@ -164,6 +182,16 @@ BEGIN
         IF engine_status <> 'Completed' THEN
             RAISE EXCEPTION 'TEST FAILED: capacity did not recover after cancellation';
         END IF;
+        PERFORM dblink_exec('quota_trust_user', format(
+            'UPDATE df.instances SET status = ''running'' WHERE id = %L', replacement));
+        PERFORM * FROM dblink('quota_trust_user',
+            format('SELECT df.cancel(%L)', replacement)) AS cancelled(message TEXT);
+        IF (SELECT status FROM dblink('quota_trust_user',
+            format('SELECT df.status(%L)', replacement)) AS local_row(status text)) IS DISTINCT FROM 'running' THEN
+            RAISE EXCEPTION 'TEST FAILED: cancellation relabelled an engine completion';
+        END IF;
+        PERFORM dblink_exec('quota_trust_user', format(
+            'UPDATE df.instances SET status = ''completed'' WHERE id = %L', replacement));
     END LOOP;
     PERFORM dblink_disconnect('quota_trust_user');
     PERFORM dblink_disconnect('quota_trust_attacker');

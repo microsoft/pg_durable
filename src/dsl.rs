@@ -1716,9 +1716,10 @@ pub fn cancel(instance_id: &str, reason: default!(&str, "'Cancelled by user'")) 
     .unwrap_or_else(|e| pgrx::error!("Failed to lock instance for cancellation: {e}"))
     .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {instance_id}"));
 
-    if !terminal {
-        cancel_durable_function(instance_id, reason)
-            .unwrap_or_else(|e| pgrx::error!("Failed to cancel: {e}"));
+    if !terminal
+        && cancel_durable_function(instance_id, reason)
+            .unwrap_or_else(|e| pgrx::error!("Failed to cancel: {e}"))
+    {
         let updated = Spi::get_one_with_args::<bool>(
             "UPDATE df.instances SET status = 'cancelled', updated_at = pg_catalog.now()
              WHERE id OPERATOR(pg_catalog.=) $1
