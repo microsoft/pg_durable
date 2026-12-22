@@ -2618,7 +2618,9 @@ in SQL before their bounded page is loaded into memory.
 Metadata queries have server-side deadlines and satellite operations have a
 15-second overall deadline. The candidate limit bounds materialized rows, not
 every row PostgreSQL might examine when determining the newest retained set.
-Slow or unavailable origins are deferred without being presumed removed.
+Satellite retention skips locked rows and leaves metadata in place while a
+start or cancellation is awaiting its first dispatch. Slow or unavailable
+origins are deferred without being presumed removed.
 Confirmed removed/replaced registrations are eventually deleted only when no
 matching engine instances, executions, history, queues or locks remain. Concurrent
 activity registration is serialized with that deletion.

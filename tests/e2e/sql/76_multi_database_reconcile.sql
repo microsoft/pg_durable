@@ -195,12 +195,49 @@ SELECT '00000073', local_id, 'SQL', 'SELECT 73', 'postgres'::regrole, 'running'
 FROM _e2e73_ids WHERE origin = '_e2e73_origin' AND scenario = 'completed';
 COMMIT;
 
+SELECT dblink_exec('_e2e73_origin', 'DROP TRIGGER e2e73_hold_metadata ON df.instances');
+SELECT dblink_connect('_e2e73_reader', format(
+    'host=localhost port=%s dbname=_e2e73_origin user=postgres', current_setting('port')));
+SELECT dblink_exec('_e2e73_reader', 'BEGIN');
+SELECT * FROM dblink('_e2e73_reader',
+    'SELECT id FROM df.instances WHERE label = ''e2e73-held-completed'' FOR KEY SHARE') AS held(id text);
+INSERT INTO _e2e73_ids
+SELECT origin, 'queued', '00000000', left(engine_id, -8) || '00000000'
+FROM _e2e73_ids WHERE origin = '_e2e73_origin' AND scenario = 'completed';
+DO $$
+BEGIN
+    EXECUTE format('INSERT INTO %I.orchestrator_queue(instance_id, work_item, visible_at, created_at)
+        VALUES ($1, ''{}'', now() + interval ''1 day'', now())', df.duroxide_schema())
+        USING (SELECT engine_id FROM _e2e73_ids WHERE scenario = 'queued');
+END $$;
 SELECT dblink_exec('_e2e73_origin', $remote$
-    DROP TRIGGER e2e73_hold_metadata ON df.instances;
+    BEGIN;
+    INSERT INTO df.instances(id, root_node, submitted_by, status, label)
+        VALUES ('00000000', '00000000', current_user::regrole, 'cancelled', 'e2e73-held-queued');
+    INSERT INTO df.nodes(id, instance_id, node_type, query, submitted_by)
+        VALUES ('00000000', '00000000', 'SQL', 'SELECT 1', current_user::regrole);
     UPDATE df.instances SET created_at = clock_timestamp() - interval '1 minute',
         completed_at = clock_timestamp() - interval '1 minute'
     WHERE label LIKE 'e2e73-held-%';
+    COMMIT;
 $remote$);
+SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids
+WHERE origin = '_e2e73_origin' AND scenario IN ('failed', 'cancelled');
+DO $$
+BEGIN
+    IF pg_temp.engine_status((SELECT engine_id FROM _e2e73_ids
+        WHERE origin = '_e2e73_origin' AND scenario = 'completed')) IS DISTINCT FROM 'Completed' THEN
+        RAISE EXCEPTION 'TEST FAILED: locked satellite lost its engine history';
+    END IF;
+    IF NOT EXISTS (SELECT FROM dblink('_e2e73_origin',
+        'SELECT id FROM df.instances WHERE id = ''00000000''') AS queued(id text)) THEN
+        RAISE EXCEPTION 'TEST FAILED: queued satellite work lost its metadata';
+    END IF;
+    EXECUTE format('DELETE FROM %I.orchestrator_queue WHERE instance_id = $1', df.duroxide_schema())
+        USING (SELECT engine_id FROM _e2e73_ids WHERE scenario = 'queued');
+END $$;
+SELECT dblink_exec('_e2e73_reader', 'ROLLBACK');
+SELECT dblink_disconnect('_e2e73_reader');
 SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids
 WHERE origin = '_e2e73_origin' AND scenario IN ('completed', 'failed', 'cancelled');
 SELECT dblink_exec('_e2e73_origin', $remote$

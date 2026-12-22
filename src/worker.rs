@@ -1590,7 +1590,9 @@ async fn sweep_registered_origins(
             let route = router.connect(&origin).await?;
             let result = retire_origin_instances(
                 &route.pool,
+                pool,
                 client,
+                schema,
                 &origin,
                 retention_days,
                 &mut cursor.after_id,
@@ -1612,7 +1614,9 @@ async fn sweep_registered_origins(
 
 async fn retire_origin_instances(
     pool: &sqlx::PgPool,
+    control: &sqlx::PgPool,
     client: &Client,
+    schema: &str,
     origin: &Origin,
     retention_days: i32,
     after_id: &mut Option<String>,
@@ -1640,20 +1644,40 @@ async fn retire_origin_instances(
             if origin_local_id(origin, &engine_id).is_none() {
                 return Ok(());
             }
-            match client.delete_instance(&engine_id, false).await {
-                Ok(_) | Err(ClientError::InstanceNotFound { .. }) => {
-                    let mut tx = crate::origin::begin_metadata(pool, Some(origin))
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    delete_expired_instances_tx(&mut tx, &[local_id])
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    tx.commit().await.map_err(|error| error.to_string())?;
-                }
-                Err(ClientError::InstanceStillRunning { .. }) => {}
-                Err(error) => return Err(format!("retire origin engine record: {error}")),
+            // Keep the origin row locked across the control-database call,
+            // not across an entire page of unrelated engine deletions.
+            let mut tx = crate::origin::begin_metadata(pool, Some(origin))
+                .await
+                .map_err(|error| error.to_string())?;
+            let locked = sqlx::query(
+                "SELECT id FROM df.instances
+                 WHERE id OPERATOR(pg_catalog.=) $1
+                   AND status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled'])
+                 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(&local_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+            if locked.is_none() {
+                return tx.commit().await.map_err(|error| error.to_string());
             }
-            Ok(())
+            let retired = match client.delete_instance(&engine_id, false).await {
+                Ok(_) => true,
+                Err(ClientError::InstanceNotFound { .. }) => {
+                    origin_root_absent(control, schema, &engine_id)
+                        .await
+                        .map_err(|error| format!("check queued origin work: {error}"))?
+                }
+                Err(ClientError::InstanceStillRunning { .. }) => false,
+                Err(error) => return Err(format!("retire origin engine record: {error}")),
+            };
+            if retired {
+                delete_expired_instances_tx(&mut tx, &[local_id])
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            tx.commit().await.map_err(|error| error.to_string())
         },
     )
     .await?;
@@ -1661,6 +1685,30 @@ async fn retire_origin_instances(
         *after_id = None;
     }
     Ok(())
+}
+
+/// A first dispatch can turn a queued start into an instance after the
+/// client's lookup. Check both states in the same control snapshot.
+async fn origin_root_absent(
+    control: &sqlx::PgPool,
+    schema: &str,
+    engine_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = control.begin().await?;
+    crate::origin::configure_metadata_transaction(&mut tx).await?;
+    let absent = sqlx::query_scalar(&format!(
+        "SELECT NOT EXISTS (SELECT FROM {schema}.instances
+                           WHERE instance_id OPERATOR(pg_catalog.=) $1)
+            AND NOT EXISTS (SELECT FROM {schema}.orchestrator_queue
+                           WHERE instance_id OPERATOR(pg_catalog.=) $1)
+            AND NOT EXISTS (SELECT FROM {schema}.instance_locks
+                           WHERE instance_id OPERATOR(pg_catalog.=) $1)"
+    ))
+    .bind(engine_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(absent)
 }
 
 async fn origin_retention_candidates(
@@ -2753,6 +2801,9 @@ mod tests {
                     .execute(&mut connection).await.unwrap();
                 sqlx::query(&format!("INSERT INTO maintenance_candidate_test.{table}(instance_id) VALUES ('quota-guard')"))
                     .execute(&mut connection).await.unwrap();
+                if matches!(table, "instances" | "orchestrator_queue" | "instance_locks") {
+                    assert!(!origin_root_absent(&pool,"maintenance_candidate_test","quota-guard").await.unwrap());
+                }
                 assert!(!cleanup_submissions(&pool, "maintenance_candidate_test", &mut submission_cursor).await.unwrap());
                 let count: i64 = sqlx::query_scalar("SELECT count(*) FROM maintenance_candidate_test._submissions")
                     .fetch_one(&mut connection).await.unwrap();
@@ -2764,6 +2815,7 @@ mod tests {
                     .fetch_one(&mut connection).await.unwrap();
                 assert_eq!(count, 0);
             }
+            assert!(origin_root_absent(&pool,"maintenance_candidate_test","quota-guard").await.unwrap());
 
             let removed = Origin { database_oid: u32::MAX, installation_id: uuid::Uuid::from_u128(9) };
             sqlx::query("INSERT INTO maintenance_candidate_test._origins VALUES ($1,$2)")
