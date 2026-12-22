@@ -1268,6 +1268,7 @@ async fn run_until_extension_dropped_or_shutdown(
     let mut engine_cursor = String::new();
     let mut legacy_cursor = String::new();
     let mut registration_cursor = (0i64, uuid::Uuid::nil());
+    let mut removed_origins = Vec::new();
     let mut submission_cursor = String::new();
     let mut pending = MaintenanceProgress::new();
 
@@ -1371,19 +1372,31 @@ async fn run_until_extension_dropped_or_shutdown(
                         Ok(more) => pending.origins = more,
                         Err(error) => { pending.origins = false; origin_cursor = OriginRetentionCursor::default(); log!("pg_durable: origin retention failed: {error}"); },
                     } }
-                    if pending.engine {
+                    // Registration cleanup already checks for removal. Finish
+                    // that scan before choosing which engine roots need a visit.
+                    if pending.registrations {
+                        let previous = registration_cursor;
+                        match cleanup_origin_registrations(
+                            maintenance_pool, &schema, &mut registration_cursor, &mut removed_origins,
+                        ).await {
+                            Ok(more) => pending.registrations = more,
+                            Err(error) => {
+                                pending.registrations = previous != registration_cursor;
+                                log!("pg_durable: registration cleanup deferred: {error}");
+                            }
+                        }
+                    }
+                    if pending.engine && !pending.registrations {
                     if let Err(error) = reclaim_origin_instances(
-                        maintenance_pool, &client, &router, &schema, retention, &mut engine_cursor,
+                        maintenance_pool, &client, &router, &schema, retention, &mut engine_cursor, &removed_origins,
                     ).await {
                         engine_cursor.clear();
                         log!("pg_durable: origin reconciliation failed: {error}");
                     }
-                    pending.engine = !engine_cursor.is_empty(); }
-                    if pending.registrations { match cleanup_origin_registrations(
-                        maintenance_pool, &schema, &mut registration_cursor,
-                    ).await {
-                        Ok(more) => pending.registrations = more,
-                        Err(error) => { pending.registrations = registration_cursor.0 != 0; log!("pg_durable: registration cleanup deferred: {error}"); },
+                    pending.engine = !engine_cursor.is_empty();
+                    if !pending.engine {
+                        removed_origins.clear();
+                        registration_cursor = (0, uuid::Uuid::nil());
                     } }
                     if pending.submissions { match cleanup_submissions(
                         maintenance_pool, &schema, &mut submission_cursor,
@@ -1715,14 +1728,12 @@ fn select_origin_orphans(
         .collect()
 }
 
-async fn reclaim_origin_instances(
+async fn origin_reclaim_candidates(
     pool: &sqlx::PgPool,
-    client: &Client,
-    router: &Router,
     schema: &str,
-    retention: Duration,
     cursor: &mut String,
-) -> Result<(), String> {
+    removed_origins: &[String],
+) -> Result<Vec<(String, String)>, String> {
     let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
     crate::origin::configure_metadata_transaction(&mut tx)
         .await
@@ -1733,6 +1744,8 @@ async fn reclaim_origin_instances(
              AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
          WHERE i.instance_id OPERATOR(pg_catalog.>) $1 AND i.parent_instance_id IS NULL
              AND i.instance_id OPERATOR(pg_catalog.!~~) '%::%'
+             AND (e.status OPERATOR(pg_catalog.=) 'Failed'
+                  OR i.instance_id OPERATOR(pg_catalog.~~) ANY ($3::pg_catalog.text[]))
              AND EXISTS (SELECT 1 FROM {schema}._origins o
                  WHERE i.instance_id OPERATOR(pg_catalog.~~) ('pgdf-' OPERATOR(pg_catalog.||)
                      o.database_oid::pg_catalog.text OPERATOR(pg_catalog.||) '-' OPERATOR(pg_catalog.||)
@@ -1742,15 +1755,33 @@ async fn reclaim_origin_instances(
     ))
     .bind(cursor.as_str())
     .bind(ORIGIN_ENGINE_BATCH)
+    .bind(removed_origins)
     .fetch_all(&mut *tx)
     .await
     .map_err(|error| format!("list registered origin engine roots: {error}"))?;
     tx.commit().await.map_err(|error| error.to_string())?;
-    if let Some((last_id, _)) = candidates.last() {
-        *cursor = last_id.clone();
+    *cursor = if candidates.len() == ORIGIN_ENGINE_BATCH as usize {
+        candidates
+            .last()
+            .expect("a full page has a last ID")
+            .0
+            .clone()
     } else {
-        cursor.clear();
-    }
+        String::new()
+    };
+    Ok(candidates)
+}
+
+async fn reclaim_origin_instances(
+    pool: &sqlx::PgPool,
+    client: &Client,
+    router: &Router,
+    schema: &str,
+    retention: Duration,
+    cursor: &mut String,
+    removed_origins: &[String],
+) -> Result<(), String> {
+    let candidates = origin_reclaim_candidates(pool, schema, cursor, removed_origins).await?;
     let mut by_origin = BTreeMap::<(u32, uuid::Uuid), Vec<(String, String)>>::new();
     for (engine_id, status) in candidates {
         if let Ok(Some(origin)) = Origin::from_engine_id(&engine_id) {
@@ -1766,22 +1797,14 @@ async fn reclaim_origin_instances(
             installation_id,
         };
         let result = tokio::time::timeout(ORIGIN_OPERATION_TIMEOUT, async {
-            match router.connect(&origin).await {
-                Ok(route) => {
-                    let result =
-                        reclaim_existing_origin(&route.pool, client, &origin, records, retention)
-                            .await;
-                    route.close().await;
-                    result
-                }
-                Err(route_error) => {
-                    if origin_is_removed(pool, &origin).await? {
-                        reclaim_removed_origin(client, &origin, records, retention).await
-                    } else {
-                        Err(route_error)
-                    }
-                }
+            if removed_origins.contains(&format!("{}%", origin.engine_id(""))) {
+                return reclaim_removed_origin(client, &origin, records, retention).await;
             }
+            let route = router.connect(&origin).await?;
+            let result =
+                reclaim_existing_origin(&route.pool, client, &origin, records, retention).await;
+            route.close().await;
+            result
         })
         .await;
         match result {
@@ -2154,6 +2177,7 @@ async fn cleanup_origin_registrations(
     pool: &sqlx::PgPool,
     schema: &str,
     cursor: &mut (i64, uuid::Uuid),
+    removed_origins: &mut Vec<String>,
 ) -> Result<bool, String> {
     let mut scan = pool.begin().await.map_err(|error| error.to_string())?;
     crate::origin::configure_metadata_transaction(&mut scan)
@@ -2185,6 +2209,8 @@ async fn cleanup_origin_registrations(
     if !removed {
         return Ok(true);
     }
+    let prefix = format!("{}%", origin.engine_id(""));
+    removed_origins.push(prefix.clone());
     let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
     sqlx::query("SET LOCAL lock_timeout = '1500ms'")
         .execute(&mut *tx)
@@ -2206,7 +2232,6 @@ async fn cleanup_origin_registrations(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|error| format!("lock origin registration: {error}"))?;
-    let prefix = format!("{}%", origin.engine_id(""));
     let no_work = [
         "instances",
         "executions",
@@ -2676,17 +2701,19 @@ mod tests {
                 sqlx::query(&format!("INSERT INTO maintenance_candidate_test.{table}(instance_id) VALUES ($1)"))
                     .bind(format!("{}::1::child", removed.engine_id("deadbeef"))).execute(&mut connection).await.unwrap();
                 let mut registration_cursor = (0,uuid::Uuid::nil());
-                assert!(cleanup_origin_registrations(&pool,"maintenance_candidate_test",&mut registration_cursor).await.unwrap());
+                let mut absent = Vec::new();
+                assert!(cleanup_origin_registrations(&pool,"maintenance_candidate_test",&mut registration_cursor,&mut absent).await.unwrap());
+                assert_eq!(absent,vec![format!("{}%",removed.engine_id(""))]);
                 let count: i64 = sqlx::query_scalar("SELECT count(*) FROM maintenance_candidate_test._origins").fetch_one(&mut connection).await.unwrap();
                 assert_eq!(count,1,"must retain registration for {table}");
                 sqlx::query(&format!("DELETE FROM maintenance_candidate_test.{table} WHERE instance_id = $1"))
                     .bind(format!("{}::1::child", removed.engine_id("deadbeef"))).execute(&mut connection).await.unwrap();
             }
             let mut registration_cursor = (0,uuid::Uuid::nil());
-            cleanup_origin_registrations(&pool,"maintenance_candidate_test",&mut registration_cursor).await.unwrap();
+            cleanup_origin_registrations(&pool,"maintenance_candidate_test",&mut registration_cursor,&mut Vec::new()).await.unwrap();
             let count: i64 = sqlx::query_scalar("SELECT count(*) FROM maintenance_candidate_test._origins").fetch_one(&mut connection).await.unwrap();
             assert_eq!(count,0);
-            assert!(!cleanup_origin_registrations(&pool,"maintenance_candidate_test",&mut registration_cursor).await.unwrap());
+            assert!(!cleanup_origin_registrations(&pool,"maintenance_candidate_test",&mut registration_cursor,&mut Vec::new()).await.unwrap());
             register_origin_in_schema(&pool,"maintenance_candidate_test",&removed).await.unwrap();
             let mut gc = connection.begin().await.unwrap();
             sqlx::query("SELECT database_oid FROM maintenance_candidate_test._origins FOR UPDATE")
@@ -2715,6 +2742,23 @@ mod tests {
             registration.await.unwrap();
             let count: i64 = sqlx::query_scalar("SELECT count(*) FROM maintenance_candidate_test._origins").fetch_one(&mut connection).await.unwrap();
             assert_eq!(count,1,"registration must survive concurrent GC deletion");
+            sqlx::raw_sql(
+                "INSERT INTO maintenance_candidate_test._origins VALUES (42,'00000000-0000-0000-0000-000000000001');
+                 UPDATE maintenance_candidate_test.executions
+                 SET status = CASE WHEN instance_id LIKE '%00000dac' THEN 'Failed'
+                                   WHEN instance_id LIKE '%1' THEN 'Running' ELSE 'Completed' END;",
+            ).execute(&mut connection).await.unwrap();
+            let mut cursor = String::new();
+            let active = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&[]).await.unwrap();
+            assert_eq!(active.len(),1,"active origins should only page failed roots");
+            assert_eq!(active[0].1,"Failed");
+            assert!(cursor.is_empty());
+            let removed = ["pgdf-42-00000000000000000000000000000001-%".to_owned()];
+            let all = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed).await.unwrap();
+            assert_eq!(all.len(),ORIGIN_ENGINE_BATCH as usize);
+            assert!(all.iter().any(|(_, status)| status == "Running"));
+            assert!(all.iter().any(|(_, status)| status == "Completed"));
+            assert!(!cursor.is_empty());
             sqlx::query("DROP SCHEMA maintenance_candidate_test CASCADE").execute(&mut connection).await.unwrap();
             pool.close().await;
 

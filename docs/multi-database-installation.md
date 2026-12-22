@@ -296,8 +296,11 @@ guarantee of constant server work: catalog/metadata queries and origin operation
 still have deadlines. An unreachable origin is never proof of removal.
 
 Legacy Failed candidates exclude `pgdf-` roots and children in SQL and use keyset
-pages before materialization. Registration cleanup separately scans even origins
-with no remaining engine roots. After catalog-confirmed removal/replacement it
+pages before materialization. Registration cleanup scans even origins with no
+remaining engine roots. Satellite orphan reclamation uses the removal decisions
+from that scan for one cycle. It pages only failed roots for existing origins,
+and all root statuses for confirmed removals so it can still cancel running work.
+After catalog-confirmed removal/replacement, registration cleanup
 locks the registration and deletes only if a fresh query finds no engine instance,
 execution, history, queue or instance-lock rows for that origin prefix. Registration
 uses a conflict-row lock without a tuple update, so a simultaneous registrant
