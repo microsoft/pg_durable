@@ -745,13 +745,11 @@ time** and are not stored in `df.nodes.status_details`.
 **Derived statuses.** `skipped` is never written to `df.nodes.status` (it is not a
 member of the `nodes_status_chk` constraint) — it exists only in `inferred_status`:
 
-- `skipped` — a non-terminal node whose nearest terminal ancestor already decided
-  the branch will not run: the untaken arm of a completed `df.if()`, the right side
-  of a failed `df.then()`/`~>`, or the abandoned (still-running) loser of a resolved
-  `df.race()`. A loser that already reached `completed`/`failed` keeps its physical
-  status. Cancelling the whole instance also marks unfinished nodes `skipped`.
-  In that case the ancestor ID is `NULL` unless a branch decision already
-  accounted for the skip.
+- `skipped` — the workflow no longer expects work from this node in the
+  current generation. An untaken branch may never have started, while a
+  cancelled step or a race loser may have been interrupted after committing
+  SQL. Current-generation `completed` and `failed` outcomes are preserved.
+  For a skip inferred from instance cancellation alone, the ancestor ID is `NULL`.
 - `pending` (derived) — a node from an older loop generation that a newer ancestor
   generation has superseded; it will re-run, so it reads back as `pending` rather
   than showing the previous iteration's terminal status.

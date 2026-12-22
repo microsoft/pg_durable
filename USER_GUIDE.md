@@ -2374,13 +2374,15 @@ SELECT * FROM df.instance_nodes('a1b2c3d4');
     this directly; it is what `inferred_status` is derived from.
 - **`inferred_status`** — the stored status reinterpreted top-down from the root
   node. It adds one derived value, **`skipped`**, and reconciles loop re-entry:
-  - `skipped` — a node on a branch that was decided against and will not (further)
-    run: the untaken arm of a completed `df.if()`, the right side of a failed
-    `df.then()`, or the abandoned arm of a resolved `df.race()`.
-  - a node from a previous loop iteration reads back as `pending` (it will re-run),
-    rather than showing the old iteration's terminal status.
-  - after `df.cancel()`, nodes that would otherwise read `running` or `pending`
-    read `skipped` instead. Completed and failed steps keep their outcomes.
+  - `skipped` means the workflow no longer expects work from this node in
+    the current generation. An untaken `df.if()` arm may never have started;
+    a losing `df.race()` arm or a cancelled step may have been interrupted.
+    **This is not proof that nothing ran.** SQL may already have committed.
+  - A node from an earlier loop iteration can read `pending` when a new
+    iteration supersedes its stored outcome.
+  - After `df.cancel()`, nodes that would otherwise read `running` or `pending`
+    read `skipped`. Only `completed` and `failed` outcomes from the current
+    generation keep those inferred statuses.
 - **`inferred_status_from_ancestor_id`** — when `inferred_status` was *derived*
   from an ancestor (a `skipped` branch, or a superseded loop node), this names the
   ancestor node that drove the inference; otherwise `NULL`.
@@ -3582,8 +3584,8 @@ This shows the graph structure with status markers on each node:
 - `✓ Completed` — node finished successfully
 - `✗ Failed` — node encountered an error
 - `⏳ Running` — node was in progress when the instance failed or was inspected
-- `⊘ Skipped` — branch was decided away (untaken `if` arm, right side of a failed `then`, or race loser) so the node will never run
-- `○ Pending` — node never started
+- `⊘ Skipped` — no further work is expected in this generation; the node may have been bypassed or interrupted
+- `○ Pending` — the current generation has no recorded outcome yet
 
 The markers reflect the same derived status as the `inferred_status` column of `df.instance_nodes()`, so the tree view and the node table always agree.
 
@@ -3604,8 +3606,8 @@ This shows every node in the graph with its status and result. Key things to loo
 |---------------|---------------|
 | A node with `status = 'failed'` | This is the node that caused the failure |
 | A node with `result = NULL` and `status = 'completed'` | The SQL returned no rows |
-| A node with `inferred_status = 'skipped'` | The workflow was cancelled before the node finished, or the branch was abandoned (untaken `df.if()` arm, right side of a failed `df.then()`, or losing `df.race()` arm) |
-| `inferred_status = 'pending'` on a node that previously completed | The node belongs to an earlier loop iteration and will re-run |
+| A node with `inferred_status = 'skipped'` | Check the stored `status` and generation. A `pending` node may never have started; a `running` node may have been interrupted after its SQL committed. Check the target data before retrying. |
+| `inferred_status = 'pending'` on a node that previously completed | The stored completion belongs to an earlier loop iteration. |
 | Result contains `{"jsonb": null}` | Possible type extraction issue — see "Known Limitations" below |
 | A `running` node with no result | Execution was interrupted at this node |
 
