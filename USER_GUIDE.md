@@ -272,7 +272,7 @@ df.sql('SELECT 1') ~> df.sql('SELECT 2')
 
 | Function | Description | Example |
 |----------|-------------|---------|
-| `df.sleep(seconds)` | Pause for N seconds | `df.sleep(60)` |
+| `df.sleep(seconds)` | Pause for 0 to 2,147,483,647 seconds | `df.sleep(60)` |
 | `df.wait_for_schedule(cron)` | Wait until cron matches | `df.wait_for_schedule('0 * * * *')` |
 | `df.http(url, method, body, headers, timeout)` | Make HTTP request | `df.http('https://api.example.com', 'POST', '{"key": "value"}')` |
 | `df.endpoint(server, path)` | Reference an endpoint destination | `df.http(df.endpoint('partner_api', '/v1/items'), 'GET')` |

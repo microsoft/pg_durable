@@ -64,6 +64,7 @@ The test suite is organized into 23 files. Files `01`–`09` open with `SET SESS
 
 | File | Description |
 |------|-------------|
+| `03_timer_bounds.sql` | `df.sleep()` duration checks and stored deadlines for raw SLEEP and SIGNAL nodes |
 | `10_connection_limits.sql` | `pg_durable.max_user_connections` defaults — concurrent workflows |
 | `11_cross_connection.sql` | `df.signal()` / `df.cancel()` / `df.status()` via dblink from a separate backend; transaction commit/rollback semantics |
 | `12_extension_lifecycle.sql` | BGW init after `CREATE EXTENSION`, schema cleanup after `DROP`, security: non-superuser block, pre-existing schema block |

@@ -267,6 +267,12 @@ pub fn sleep(seconds: i64) -> String {
     if seconds < 0 {
         pgrx::error!("Sleep duration must be non-negative");
     }
+    if seconds as u64 > crate::types::MAX_TIMER_SECONDS {
+        pgrx::error!(
+            "Sleep duration must not exceed {} seconds",
+            crate::types::MAX_TIMER_SECONDS
+        );
+    }
     Durofut {
         node_type: "SLEEP".to_string(),
         query: Some(seconds.to_string()),

@@ -244,7 +244,7 @@ Pauses execution for N seconds.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
-| `seconds` | INTEGER | ❌ Literal | Duration in seconds |
+| `seconds` | BIGINT | ❌ Literal | Duration in seconds, from 0 through 2,147,483,647 |
 
 ```sql
 df.sleep(60)
