@@ -314,7 +314,8 @@ eventual cleanup, not an admission fence.
 
 ### Transient Graph Admission
 
-The transaction-aware graph activity preserves routing error classification.
+The transaction-aware graph activity treats a routing lock timeout (`55P03`)
+as a wait, just like a lock on the graph itself.
 Connection/resource waits, temporary disabled connections and retryable database
 errors feed the existing typed `retry` response and bounded orchestration backoff.
 Confirmed missing/replaced installations and malformed identities remain permanent

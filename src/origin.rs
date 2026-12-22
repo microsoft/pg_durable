@@ -15,6 +15,7 @@ pub(crate) const REPLACED: &str = "Origin installation removed or replaced";
 
 #[derive(Debug)]
 pub(crate) enum RoutingError {
+    Locked(String),
     Retryable(String),
     Permanent(String),
 }
@@ -24,7 +25,10 @@ impl RoutingError {
         let message = format!("{operation}: {error}");
         // Only worker metadata routing uses this classification. Missing
         // CONNECT/USAGE can be repaired during the graph probe's retry window.
-        if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501")
+        let code = error.as_database_error().and_then(|e| e.code());
+        if code.as_deref() == Some("55P03") {
+            Self::Locked(message)
+        } else if code.as_deref() == Some("42501")
             || crate::activities::load_function_graph::is_retryable_database_error(&error)
         {
             Self::Retryable(message)
@@ -37,7 +41,9 @@ impl RoutingError {
 impl From<RoutingError> for String {
     fn from(error: RoutingError) -> Self {
         match error {
-            RoutingError::Retryable(message) | RoutingError::Permanent(message) => message,
+            RoutingError::Locked(message)
+            | RoutingError::Retryable(message)
+            | RoutingError::Permanent(message) => message,
         }
     }
 }

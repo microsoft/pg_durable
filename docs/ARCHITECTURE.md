@@ -455,9 +455,10 @@ pub async fn execute(
 `df.start()` commits the duroxide start independently while its `df.instances`
 and `df.nodes` writes remain in the caller's transaction. New orchestration
 inputs therefore carry the originating top-level transaction ID. Graph
-admission uses a single-shot probe: load immediately when the graph is visible,
-otherwise inspect `pg_xact_status()`, then wait with deterministic durable
-timers while the transaction is in progress. An abort terminates the engine
+admission first checks `pg_xact_status()` and snapshot visibility before
+reading the graph. An open transaction or a metadata lock timeout, including
+while routing to a satellite, uses the durable wait timer without consuming a
+transient-failure retry. An abort terminates the engine
 record without executing SQL; a committed transaction whose graph is still
 absent identifies a savepoint rollback. The wait periodically uses
 `continue_as_new` to bound replay history and never holds a management

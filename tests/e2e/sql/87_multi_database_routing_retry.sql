@@ -44,11 +44,16 @@ SELECT pg_temp.e87_wait('SELECT dblink_is_busy(''e87ddl'') = 0', 'DDL owns insta
 SELECT * FROM dblink_get_result('e87ddl') AS ddl(status text);
 SELECT * FROM dblink_get_result('e87ddl') AS ddl(status text);
 SELECT * FROM dblink_get_result('e87ddl') AS ddl(status text);
+CREATE TEMP TABLE _e87_before AS
+    SELECT count(*) AS waits FROM _e87_probe WHERE event->>'type' = 'ActivityCompleted'
+        AND event->>'result' LIKE '%in_progress%';
 SELECT pg_temp.e87_wait($check$
-    SELECT EXISTS (SELECT 1 FROM _e87_probe WHERE event->>'type' = 'ActivityCompleted'
-        AND event->>'result' LIKE '%%retry%%')
-        AND NOT EXISTS (SELECT 1 FROM _e87_probe WHERE event->>'type' = 'ActivityFailed')
-$check$, 'wrapper returns typed retry rather than terminal activity error');
+    SELECT (SELECT count(*) FROM _e87_probe WHERE event->>'type' = 'ActivityCompleted'
+        AND event->>'result' LIKE '%in_progress%') > (SELECT waits FROM _e87_before)
+        AND NOT EXISTS (SELECT 1 FROM _e87_probe WHERE event->>'type' = 'ActivityFailed'
+            OR event->>'result' LIKE '%retry%')
+$check$, 'waiting on the installation lock must not spend a graph retry');
+DROP TABLE _e87_before;
 SELECT dblink_exec('e87ddl', 'ROLLBACK');
 DO $$
 DECLARE status text; result jsonb;

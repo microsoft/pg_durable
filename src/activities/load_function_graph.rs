@@ -154,6 +154,9 @@ pub(crate) fn routing_error_outcome(
     error: crate::origin::RoutingError,
 ) -> Result<String, String> {
     match error {
+        crate::origin::RoutingError::Locked(_) => {
+            serialize_probe(&TransactionGraphProbe::InProgress)
+        }
         crate::origin::RoutingError::Retryable(message) => {
             retry_probe(ctx, "origin routing", ctx.instance_id(), message)
         }

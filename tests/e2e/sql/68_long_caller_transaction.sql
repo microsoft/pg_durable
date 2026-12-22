@@ -285,7 +285,6 @@ BEGIN
 END
 $$;
 SELECT dblink_exec('graph_ddl', 'ROLLBACK');
-SELECT dblink_disconnect('graph_ddl');
 
 DO $$
 DECLARE
@@ -312,6 +311,7 @@ $$;
 
 -- A whole-transaction rollback has an aborted originating xid. It must fail
 -- without running SQL and without leaving a df.instances row.
+SELECT dblink_exec('graph_ddl', 'BEGIN');
 BEGIN;
 INSERT INTO _long_tx_state
 SELECT df.start(
@@ -350,9 +350,46 @@ BEGIN
     PERFORM pg_sleep(6);
 END
 $$;
+SELECT dblink_send_query('graph_ddl', 'LOCK TABLE df.instances IN ACCESS EXCLUSIVE MODE');
+DO $$
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        PERFORM pg_stat_clear_snapshot();
+        IF EXISTS (SELECT FROM pg_stat_activity WHERE application_name = 'graph_ddl'
+                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: rollback test did not queue DDL';
+END $$;
 ROLLBACK;
 
+SELECT * FROM dblink_get_result('graph_ddl') AS ddl(status text);
+SELECT * FROM dblink_get_result('graph_ddl') AS ddl(status text);
 INSERT INTO _long_tx_state VALUES (:'whole_rollback_id', 'whole-rollback');
+
+-- Finalization itself may need the table. Observe the probe outcome before
+-- releasing the lock so a graph-first probe cannot pass by waiting it out.
+DO $$
+DECLARE
+    aborted BOOLEAN;
+    id TEXT := (SELECT instance_id FROM _long_tx_state WHERE scenario = 'whole-rollback');
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        EXECUTE format('SELECT EXISTS (SELECT FROM %I.history
+            WHERE instance_id = $1 AND event_data::jsonb->>''type'' = ''ActivityCompleted''
+              AND (event_data::jsonb->>''result'')::jsonb->>''state'' = ''aborted'')', df.duroxide_schema())
+            INTO aborted USING id;
+        EXIT WHEN aborted;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+    IF NOT aborted THEN
+        RAISE EXCEPTION 'TEST FAILED: graph lock concealed an aborted transaction';
+    END IF;
+END $$;
+SELECT dblink_exec('graph_ddl', 'ROLLBACK');
+SELECT dblink_disconnect('graph_ddl');
 
 DO $$
 DECLARE
