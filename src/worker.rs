@@ -98,6 +98,17 @@ async fn wait_for_shutdown() {
 pub extern "C-unwind" fn duroxide_worker_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
 
+    // duroxide-pg reads its pool limit from the environment on each startup.
+    // SAFETY: This worker is still single-threaded. A current-thread runtime
+    // can start blocking threads that read the environment, so never set it
+    // while rebuilding the provider.
+    unsafe {
+        std::env::set_var(
+            "DUROXIDE_PG_POOL_MAX",
+            get_max_duroxide_connections().to_string(),
+        );
+    }
+
     // Initialize tracing before duroxide runtime to capture all logs including startup
     init_tracing();
 
@@ -817,19 +828,6 @@ async fn initialize_duroxide_runtime(
     http_policy: &Arc<HttpPolicy>,
 ) -> Result<(Arc<runtime::Runtime>, Arc<PostgresProvider>), String> {
     log!("pg_durable: initializing duroxide runtime...");
-
-    // Control duroxide provider pool size via env var (the only mechanism
-    // without modifying duroxide-pg).
-    //
-    // SAFETY: The BGW tokio runtime uses new_current_thread() — no additional
-    // OS threads are spawned. PostgreSQL's fork model means this process has no
-    // other threads that could be reading the environment concurrently.
-    unsafe {
-        std::env::set_var(
-            "DUROXIDE_PG_POOL_MAX",
-            get_max_duroxide_connections().to_string(),
-        );
-    }
 
     // Create the user-execution semaphore once — the GUC is Postmaster-context
     // so the value never changes within a worker lifetime.
