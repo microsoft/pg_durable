@@ -28,9 +28,10 @@ pg_durable is a PostgreSQL extension that brings durable, fault-tolerant functio
 18. [HTTP Allowed Domains](#http-allowed-domains)
 19. [Instance Limits](#instance-limits)
 20. [Connection Limits](#connection-limits)
-21. [Troubleshooting](#troubleshooting)
-22. [Quick Reference Card](#quick-reference-card)
-23. [Appendix: Test Data Setup](#appendix-test-data-setup)
+21. [Backup and Restore](#backup-and-restore)
+22. [Troubleshooting](#troubleshooting)
+23. [Quick Reference Card](#quick-reference-card)
+24. [Appendix: Test Data Setup](#appendix-test-data-setup)
 
 ---
 
@@ -3386,6 +3387,55 @@ pg_durable.execution_acquire_timeout = 60
 # Worker ceiling including default origin budget and polling: 10 + 12 + 15 + 50 + 1 = 88
 # Add per-database loopbacks and backend API/application connections.
 ```
+
+---
+
+## Backup and Restore
+
+Use a **physical backup of the PostgreSQL cluster** to preserve workflows,
+including their execution history and pending work. A restored cluster can
+resume work as soon as the worker starts. Before starting a clone, isolate
+it from production services: a resumed workflow can send HTTP requests again.
+
+**Do not use a logical dump to resume workflows.** `pg_dump` normally omits
+the rows of extension-owned tables, including `df.instances`, `df.nodes` and
+`df.vars`. In the control database, it does include the engine tables that
+the worker created separately. Restoring those queues and histories can
+restart work that has no corresponding `df.instances` row. Restoring a
+satellite also creates a new installation identity.
+
+### Migrate application data without workflow history
+
+1. Stop new submissions in the control database and all satellites. Let
+   workflows finish or stop them, including scheduled loops. Check that
+   their work has stopped before dumping. Save any variables or workflow
+   records you need separately. Protect those records and the dump as
+   [sensitive data](#variables-and-secrets).
+2. In the source control database, run `SELECT df.duroxide_schema();` to
+   identify the engine schema. Exclude it from the dump. The example uses
+   `_duroxide`; substitute `duroxide` if the function returns that name or
+   the installation predates the function.
+
+   ```sh
+   pg_dump --format=custom --exclude-schema=_duroxide --file=control.dump --dbname=postgres
+   ```
+
+3. On the destination, install and [preload pg_durable](#prerequisites)
+   and provision the required roles. Restore into an empty control database
+   **without** pre-creating the extension. The example assumes `postgres`
+   is the control database on each server.
+
+   ```sh
+   pg_restore --single-transaction --dbname=postgres control.dump
+   ```
+
+   The single transaction keeps `CREATE EXTENSION` invisible to the worker
+   until the restore commits. Otherwise the worker can start migrations
+   while `pg_restore` is still creating objects.
+4. [Check that the control worker is running](#worker-liveness). Restore each satellite from
+   its own dump using `--single-transaction`; satellites have no engine
+   schema to exclude. Check grants, reapply variables as their owners, and
+   start new workflows as needed. The old instances are not restored.
 
 ---
 

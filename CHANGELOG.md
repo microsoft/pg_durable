@@ -18,6 +18,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   `df.usage_stats` returns a local JSONB snapshot of retained workflows,
   recent starts, statuses, and node types. Existing installations need
   `ALTER EXTENSION pg_durable UPDATE` to add the view. Grant `SELECT` separately.
+- [Backup and restore guidance](USER_GUIDE.md#backup-and-restore) (#456):
+  Use physical backups to preserve workflows. The guide explains how to
+  migrate application data without restoring engine queues from a logical dump.
 
 ### Fixed
 
