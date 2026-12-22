@@ -1074,27 +1074,28 @@ Controls whether pg_durable allows durable function instances whose `submitted_b
 |----------|-------|
 | Type | `boolean` |
 | Default | `off` |
-| Context | `SUSET` (superuser can change at runtime; no restart needed) |
-| Visibility | Hidden from `SHOW ALL` and `pg_settings` for non-superusers |
+| Context | `POSTMASTER` (restart required) |
+| Visibility | Superusers and roles with `pg_read_all_settings` privileges |
 
 **When `off` (default):**
 - `df.start()` raises an error immediately if `current_user` is a superuser.
-- The background worker rejects any instance whose `submitted_by` resolves to a superuser at execution time, even if the row was tampered with after submission.
+- The worker checks `submitted_by` when it first loads the workflow graph and rejects a superuser identity. It does not repeat this check before each step. Turning the setting off does not stop workflows that have already passed both checks.
 
 **When `on`:**
 - Superusers may submit durable functions. Their SQL nodes execute with superuser privileges.
 - Intended for administrative tasks in single-tenant or fully-trusted deployments.
 
+Set `pg_durable.enable_superuser_instances` to `on` or `off` in
+`postgresql.conf`, or use `ALTER SYSTEM`:
+
 ```sql
--- Enable (requires superuser)
-ALTER SYSTEM SET pg_durable.enable_superuser_instances = on;
-SELECT pg_reload_conf();
-
--- Disable (default; recommended for multi-tenant)
 ALTER SYSTEM SET pg_durable.enable_superuser_instances = off;
-SELECT pg_reload_conf();
+```
 
--- Check current value (superuser only)
+**Restart PostgreSQL** to apply either value. Reloading the configuration
+leaves the previous value in effect. After the restart, verify the setting:
+
+```sql
 SHOW pg_durable.enable_superuser_instances;
 ```
 

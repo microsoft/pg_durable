@@ -3514,7 +3514,7 @@ wait for control readiness before starting new work or installing satellites.
 
 **Symptom**: A superuser calling `df.start()` gets an error like:
 ```
-pg_durable: superuser instances are disabled. current_user "postgres" is a superuser, but pg_durable.enable_superuser_instances is off. Set pg_durable.enable_superuser_instances = on to allow this.
+pg_durable: superuser instances are disabled. current_user "postgres" is a superuser, but pg_durable.enable_superuser_instances is off. To allow this, set pg_durable.enable_superuser_instances = on and restart PostgreSQL.
 ```
 
 **Cause**: By default, `pg_durable.enable_superuser_instances` is `false`. This is a security safeguard — superuser-submitted workflows bypass RLS and run with full privileges, which could be dangerous in shared environments.
