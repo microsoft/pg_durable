@@ -20,7 +20,8 @@ use crate::activities;
 use crate::activities::load_function_graph::{TransactionAwareLoadInput, TransactionGraphProbe};
 use crate::types::{
     evaluate_condition, string_map_to_json, substitute_all_raw, substitute_all_with_options,
-    FunctionGraph, FunctionInput, FunctionNode, LoopConfig, SqlQuotingVersion, SystemVars,
+    FunctionGraph, FunctionInput, FunctionNode, LoopConfig, SignalDelivery, SqlQuotingVersion,
+    SystemVars,
 };
 
 /// Orchestration name for ExecuteFunctionGraph
@@ -909,7 +910,7 @@ async fn execute_node_inner(
         "http_multipart" => {
             execute_http_multipart_node(ctx, node, node_id, results, exec_ctx, &sys_vars).await
         }
-        "signal" => execute_signal_node(ctx, node, node_id, results).await,
+        "signal" => execute_signal_node(ctx, node, node_id, results, graph.signal_delivery).await,
         "break" => execute_break_node(ctx, node, node_id).await,
         other => Err(NodeError::Failure(format!("Unknown node type: {other}"))),
     }
@@ -2155,6 +2156,7 @@ async fn execute_signal_node(
     node: &FunctionNode,
     node_id: &str,
     results: &mut HashMap<String, String>,
+    delivery: SignalDelivery,
 ) -> NodeResult {
     let parse_signal_data = |data_str: &str| {
         serde_json::from_str::<serde_json::Value>(data_str)
@@ -2182,9 +2184,14 @@ async fn execute_signal_node(
             .unwrap_or_default()
     ));
 
+    // The two kinds of subscriptions are different durable operations.
+    // Replay must use the kind selected when this graph was first loaded.
+    let signal_fut = match delivery {
+        SignalDelivery::Positional => ctx.schedule_wait(signal_name),
+        SignalDelivery::Queued => ctx.dequeue_event(signal_name),
+    };
     let result = if let Some(timeout_secs) = timeout_seconds {
         // Race between signal and timeout using select2
-        let signal_fut = ctx.schedule_wait(signal_name);
         let timeout_fut = ctx.schedule_timer(Duration::from_secs(timeout_secs as u64));
 
         // select2 now returns Either2<String, ()> instead of (winner_idx, DurableOutput)
@@ -2208,8 +2215,7 @@ async fn execute_signal_node(
             }
         }
     } else {
-        // Wait forever - schedule_wait returns String directly now
-        let data_str = ctx.schedule_wait(signal_name).await;
+        let data_str = signal_fut.await;
         let data = parse_signal_data(&data_str);
         serde_json::json!({
             "signal_name": signal_name,
@@ -2484,6 +2490,7 @@ mod tests {
         let mut graph = FunctionGraph {
             instance_id: "deadbeef".to_string(),
             root_node_id: "cafebabe".to_string(),
+            signal_delivery: SignalDelivery::Positional,
             nodes: std::collections::BTreeMap::new(),
             sql_quoting_version: SqlQuotingVersion::Legacy,
         };
@@ -2511,6 +2518,7 @@ mod tests {
         assert_eq!(first_input, expected);
         assert_eq!(second_input, expected);
 
+        graph.signal_delivery = SignalDelivery::Queued;
         graph.sql_quoting_version = SqlQuotingVersion::V1;
         let current_input = build_subtree_input(&graph, "deadbeef", &first, &exec_ctx).unwrap();
         assert_eq!(
@@ -2519,6 +2527,7 @@ mod tests {
         );
         let subtree: SubtreeInput = serde_json::from_str(&current_input).unwrap();
         let inherited: FunctionGraph = serde_json::from_str(&subtree.graph).unwrap();
+        assert_eq!(inherited.signal_delivery, SignalDelivery::Queued);
         assert_eq!(inherited.sql_quoting_version, SqlQuotingVersion::V1);
     }
 

@@ -1552,9 +1552,25 @@ pub(crate) fn flatten_graph(
 pub struct FunctionGraph {
     pub instance_id: String,
     pub root_node_id: String,
+    #[serde(default, skip_serializing_if = "SignalDelivery::is_positional")]
+    pub signal_delivery: SignalDelivery,
     pub nodes: std::collections::BTreeMap<String, FunctionNode>,
     #[serde(default, skip_serializing_if = "SqlQuotingVersion::is_legacy")]
     pub sql_quoting_version: SqlQuotingVersion,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalDelivery {
+    #[default]
+    Positional,
+    Queued,
+}
+
+impl SignalDelivery {
+    fn is_positional(&self) -> bool {
+        matches!(self, Self::Positional)
+    }
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -3291,6 +3307,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "SELECT 1, 'Bob'");
+    }
+
+    #[test]
+    fn signal_delivery_preserves_recorded_graph_bytes() {
+        let recorded = r#"{"instance_id":"instance","root_node_id":"root","nodes":{},"sql_quoting_version":"v1"}"#;
+        let mut graph: FunctionGraph = serde_json::from_str(recorded).unwrap();
+        assert_eq!(graph.signal_delivery, SignalDelivery::Positional);
+        assert_eq!(serde_json::to_string(&graph).unwrap(), recorded);
+
+        graph.signal_delivery = SignalDelivery::Queued;
+        let snapshot = serde_json::to_string(&graph).unwrap();
+        assert_eq!(
+            serde_json::from_str::<FunctionGraph>(&snapshot)
+                .unwrap()
+                .signal_delivery,
+            SignalDelivery::Queued
+        );
     }
 
     #[test]

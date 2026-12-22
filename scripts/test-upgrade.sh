@@ -1095,7 +1095,7 @@ test_b1_mixed_version_multidb() (
         FOR attempt IN 1..200 LOOP
             IF EXISTS (SELECT 1 FROM duroxide.history h JOIN duroxide.instances i
                 ON i.instance_id = h.instance_id AND i.current_execution_id = h.execution_id
-                WHERE h.instance_id = '${control_id}' AND h.event_data::jsonb->>'type' = 'ExternalSubscribed'
+                WHERE h.instance_id = '${control_id}' AND h.event_data::jsonb->>'type' = 'ExternalSubscribedPersistent'
                     AND h.event_data::jsonb->>'name' = 'b1-multidb-release')
                 AND EXISTS (SELECT 1 FROM duroxide.get_instance_info('${control_id}') WHERE status = 'Running') THEN
                 RETURN;

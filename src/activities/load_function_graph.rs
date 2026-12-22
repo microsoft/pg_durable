@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::types::{
     is_role_superuser_name, superuser_instances_enabled, FunctionGraph, FunctionNode,
-    SqlQuotingVersion,
+    SignalDelivery, SqlQuotingVersion,
 };
 
 /// Activity name for registration and scheduling
@@ -372,6 +372,7 @@ async fn load_visible_graph(
     let graph = FunctionGraph {
         instance_id,
         root_node_id,
+        signal_delivery: SignalDelivery::Queued,
         nodes,
         sql_quoting_version: SqlQuotingVersion::V1,
     };

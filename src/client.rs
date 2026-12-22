@@ -652,6 +652,20 @@ pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<(), St
     })
 }
 
+// The backend cannot see the graph's delivery mode. Until positional
+// histories have drained, send both kinds; each graph consumes only one.
+async fn send_signal(
+    client: &Client,
+    instance: &str,
+    name: &str,
+    data: &str,
+) -> Result<(), String> {
+    let positional = client.raise_event(instance, name, data).await;
+    let queued = client.enqueue_event(instance, name, data).await;
+    positional.map_err(|e| format!("Failed to raise event: {e:?}"))?;
+    queued.map_err(|e| format!("Failed to queue event: {e:?}"))
+}
+
 /// Raise an external event (signal) to a running orchestration.
 pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> Result<(), String> {
     let inst_id = crate::origin::backend_engine_id(instance_id)?;
@@ -661,15 +675,10 @@ pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> 
     with_backend_client(|backend, rt| {
         rt.block_on(async {
             let client = &backend.client;
-            client
-                .raise_event(&inst_id, &evt_name, &evt_data)
-                .await
-                .map_err(|e| format!("Failed to raise event: {e:?}"))?;
+            send_signal(client, &inst_id, &evt_name, &evt_data).await?;
 
             for child_instance_id in list_running_descendants(client, &inst_id).await {
-                if let Err(e) = client
-                    .raise_event(&child_instance_id, &evt_name, &evt_data)
-                    .await
+                if let Err(e) = send_signal(client, &child_instance_id, &evt_name, &evt_data).await
                 {
                     warning!(
                         "pg_durable: failed to fan out signal '{}' to child instance {}: {:?}",
