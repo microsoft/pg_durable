@@ -1,7 +1,7 @@
 # pg_durable Extension Lifecycle and Background Worker
 
 **Status:** Implemented  
-**Last Updated:** 2026-03-01  
+**Last Updated:** 2026-12-22\
 **Dependencies:** duroxide-pg (crates.io)
 
 > **Note:** This document describes the extension lifecycle management, background worker behavior, and duroxide-pg schema integration in pg_durable.
@@ -95,15 +95,25 @@ fn get_duroxide_client() -> Result<&'static Client, String> {
 
 ### 1. Extension-Managed Schema, BGW-Managed DDL (implemented)
 
-`CREATE EXTENSION pg_durable` creates the `df` schema (tables, functions, operators, RLS policies) and an empty `duroxide` schema — both as extension-owned objects. The `duroxide` schema is intentionally created without `IF NOT EXISTS`: if a `duroxide` schema already exists, installation fails immediately, preventing schema-squatting.
+`CREATE EXTENSION pg_durable` creates the `df` schema in the database where
+you run it.
+Only the [control installation](multi-database-installation.md#1-explicit-control-installation)
+also creates an empty provider schema (`_duroxide` on fresh installs,
+`duroxide` on legacy installs). The extension owns this schema. Installation
+fails rather than adopting an existing schema of the same name.
 
-The duroxide provider tables, functions, indexes, and triggers are **not** created by extension SQL. Instead, the background worker (BGW) populates the `duroxide` schema at startup via `MigrationPolicy::ApplyAll` (see section 2). This decouples the duroxide engine schema from the extension lifecycle:
+The background worker (BGW) creates the provider tables, functions, indexes
+and triggers **after** the control installation commits. These objects are
+not extension members. This separates provider migrations from extension DDL:
 
 - duroxide-pg dependency upgrades require no changes to extension SQL or upgrade scripts — the BGW applies new migrations automatically.
 - The duroxide schema can evolve independently of pg_durable releases.
 - Swapping the duroxide provider only requires changes to BGW initialization code, not extension DDL.
 
-Because the BGW creates duroxide objects outside the extension transaction, they are not registered as extension members. The `duroxide` schema itself remains extension-owned. This means `DROP EXTENSION pg_durable CASCADE` is always required — `CASCADE` drops the extension-owned schema, which cascades to the non-owned objects inside it.
+Once the worker has populated the provider schema, dropping the control
+extension requires `CASCADE` to remove the objects inside it. This destroys
+the shared engine state for **all** satellites. See
+[Control Drop](multi-database-installation.md#control-drop).
 
 See [bgw-applies-migrations.md](bgw-applies-migrations.md) for the full design.
 
@@ -115,9 +125,12 @@ duroxide-pg provides `MigrationPolicy::ApplyAll` which:
 - Records applied migrations in `_duroxide_migrations`
 - Unconditionally rejects unknown migrations via `check_no_unknown_migrations()` (schema ahead of code — indicates a downgrade scenario)
 
-The BGW verifies that the `duroxide` schema is owned by the `pg_durable` extension (via `pg_depend`) before calling `PostgresProvider::new_with_config`. This prevents the BGW from migrating a schema that was not created by `CREATE EXTENSION`.
+The BGW verifies that the provider schema belongs to the `pg_durable`
+extension (via `pg_depend`) before calling `PostgresProvider::new_with_config`.
+This prevents it from migrating a schema not created by `CREATE EXTENSION`.
 
-All backend sessions (`df.*` functions) continue to use `MigrationPolicy::VerifyOnly` — they never execute DDL.
+Backend sessions that open a provider use `MigrationPolicy::VerifyOnly`.
+They do not apply provider migrations.
 
 ### 3. Background Worker Lifecycle State Machine (implemented, MVP polling)
 
@@ -136,7 +149,7 @@ All backend sessions (`df.*` functions) continue to use `MigrationPolicy::Verify
 │      │                                                 │                │
 │      ├──── No ────> [WAITING_FOR_EXTENSION]           │                │
 │      │                     │                           │                │
-│      │                     │ Poll every 5s             │                │
+│      │                     │ Poll each heartbeat       │                │
 │      │                     │ Check: SELECT oid         │                │
 │      │                     │        FROM pg_extension  │                │
 │      │                     │        WHERE extname =    │                │
@@ -146,7 +159,7 @@ All backend sessions (`df.*` functions) continue to use `MigrationPolicy::Verify
 │      │                                          │      │                │
 │      └──── Yes ─────────────────> [CHECKING_SCHEMA_OWNERSHIP]         │
 │                                                  │                      │
-│                                     Check pg_depend: is duroxide        │
+│                                     Check pg_depend: is provider        │
 │                                     schema owned by pg_durable ext?     │
 │                                                  │                      │
 │                  Not owned ──────────────────────┤                      │
@@ -156,19 +169,20 @@ All backend sessions (`df.*` functions) continue to use `MigrationPolicy::Verify
 │                                            [INITIALIZING]               │
 │                                                  │                      │
 │                                     Apply pending migrations (ApplyAll) │
-│                                     Create connection pool              │
+│                                     Publish schema readiness            │
 │                                     Start duroxide runtime              │
+│                                     Try to write the epoch sentinel     │
 │                                                  │                      │
 │                                                  ▼                      │
 │                                            [RUNNING]                    │
 │                                                  │                      │
-│                                    Poll for extension drop every 5s     │
-│                                    Check: SELECT oid FROM pg_extension  │
-│                                           WHERE extname = 'pg_durable'  │
+│                                    Check sentinel on each heartbeat     │
+│                                    If the sentinel write failed, check  │
+│                                    only whether the extension exists    │
 │                                                  │                      │
-│                          Extension exists ───────┤                      │
+│                          Check succeeds ─────────┤                      │
 │                                                  │                      │
-│                          Extension dropped ──────┴────> [SHUTTING_DOWN]│
+│                          Check fails ────────────┴────> [SHUTTING_DOWN] │
 │                                                              │          │
 │                                              Shutdown duroxide runtime │
 │                                              Close connections         │
@@ -189,24 +203,21 @@ See `src/worker.rs` for the full implementation. The main loop in `run_duroxide_
 1. `wait_for_extension_creation()` polls `pg_extension` via a reusable `sqlx::PgPool` (max 1 connection) every `pg_durable.heartbeat_interval` seconds (default 5).
 2. `capture_extension_epoch()` records `pg_extension.oid` before anything reads the extension's objects. Every step below describes that one epoch (see "Epoch identity" below).
 3. `initialize_duroxide_runtime()` verifies that the control provider schema (`_duroxide` on fresh installs, `duroxide` on legacy installs) belongs to the extension. It releases legacy provider objects from extension ownership and creates a `PostgresProvider` with `ApplyAll` to apply pending migrations. The provider rejects unknown migrations.
-4. Before starting the runtime, the worker writes a **readiness record** in the provider's `_worker_ready` table with the current `WORKER_SCHEMA_VERSION`. This records schema readiness, not worker liveness. After starting the runtime, it writes an **epoch sentinel** (`df._worker_epoch`) with a fresh UUID to detect drop+recreate scenarios (see below).
-5. `run_until_extension_dropped_or_shutdown()` uses `tokio::select!` to interleave shutdown checks (every 1 second, via direct volatile read) with epoch-sentinel checks (every `pg_durable.heartbeat_interval` seconds via the shared polling pool).
+4. Before starting the runtime, the worker writes a **readiness record** in the provider's `_worker_ready` table with the current `WORKER_SCHEMA_VERSION`. This records schema readiness, not worker liveness. After starting the runtime, it tries to write an **epoch sentinel** (`df._worker_epoch`) with a fresh UUID.
+5. `run_until_extension_dropped_or_shutdown()` checks for shutdown every second and checks the installation every `pg_durable.heartbeat_interval` seconds via the shared polling pool.
 
 #### Epoch sentinel: detecting drop+recreate
 
-Pure `pg_extension` polling can miss a DROP → CREATE cycle if both happen between two poll ticks. In that window the extension is always "present", so the BGW would continue running with a stale `PostgresProvider` whose cached plans reference dropped schema objects.
+When the sentinel write succeeds, each heartbeat updates `last_seen_at` for
+the worker's UUID. Dropping and recreating the control extension removes the
+old row, so the next heartbeat finds no match even if both operations took
+place between polls. A missing row or a failed check stops the runtime and
+returns the worker to its initialization loop.
 
-The **epoch sentinel** solves this:
-
-- Extension SQL declares `df._worker_epoch (epoch_id UUID PRIMARY KEY, started_at TIMESTAMPTZ, last_seen_at TIMESTAMPTZ)`.
-- After init, the BGW inserts a row with a fresh UUID.
-- The running-state poll checks: "does my UUID still exist?" instead of "does the extension exist?"
-- Three outcomes:
-  - **Row exists** → keep running.
-  - **Row missing / different UUID** → extension was drop+recreated → break → reinit.
-  - **Query error** (table/schema gone) → extension was dropped → break → reinit.
-
-Because `DROP EXTENSION CASCADE` removes the entire `df` schema (including `_worker_epoch`), the sentinel row is destroyed by a drop, so the running state can never miss a replacement.
+**If the sentinel write fails**, the worker logs the failure and falls back
+to checking only whether `pg_extension` contains `pg_durable`. A drop and
+recreation between polls can then go undetected: the extension appears to
+be present at both polls, but the runtime still refers to the old installation.
 
 #### Epoch identity: the sentinel alone is not enough
 
@@ -217,12 +228,12 @@ The sentinel is written *after* initialization, so it identifies whichever epoch
 - The OID is captured before schema resolution and runtime construction.
 - The worker checks the OID in the transaction that publishes readiness and again before and after writing the sentinel. The final check catches a replacement whose sentinel would otherwise look valid.
 - A mismatch tears the just-built runtime down and retries against the current epoch, paced so a persistent mismatch cannot spin on initialization.
-- A *failed* OID read is treated as "unchanged" rather than "replaced": discarding a healthy runtime over a transient poll error is the more expensive mistake, and the sentinel poll still backstops a genuine replacement.
+- If an OID recheck before or after the sentinel write fails, the worker assumes the installation is unchanged. These startup checks do not compare OIDs during normal polling.
 
 Regression coverage: `scripts/test-epoch-race.sh`.
 
 Key design choices vs. the original sketch:
-- **Epoch sentinel**: Eliminates the drop+recreate blind spot; no need for explicit sleeps in tests between DROP and CREATE EXTENSION.
+- **Epoch sentinel**: A successful write lets the worker detect replacement between polls. The existence-only fallback cannot distinguish two installations.
 - **Reusable polling pool**: A single `PgPool(max_connections=1)` is created once and shared across all polling calls, avoiding the overhead of opening/closing a TCP connection on every poll.
 - **Direct shutdown check**: `is_shutdown_requested()` reads a volatile atomic and does not need `spawn_blocking`; the check runs every 1 second rather than every 100ms.
 - **Config helpers**: `worker_provider_config()`, `backend_provider_config()`, and `new_backend_provider()` in `src/types.rs` centralize provider construction and lifecycle policy choices.
@@ -269,16 +280,17 @@ directly over SQLx. A failed lookup can return no rows; see
 
 #### Current Approach (MVP): sqlx polling
 
-This design uses `sqlx` polling (checking `pg_extension` table every `pg_durable.heartbeat_interval` seconds, 5 by default):
+The worker uses `sqlx` to poll for installation and then perform the
+[heartbeat checks](#epoch-sentinel-detecting-droprecreate) described above.
+`pg_durable.heartbeat_interval` defaults to 5 seconds.
 
 **Advantages:**
 - Simple to implement with pgrx
 - Works with current pgrx API
-- Low overhead (one query per 5-10 seconds)
 - Avoids introducing hooks in the MVP
 
 **Disadvantages:**
-- Not reactive - up to 5 second delay detecting extension create/drop
+- Detection depends on the polling interval and whether a sentinel was written
 - Requires periodic wake-ups even when idle
 - Not the PostgreSQL "best practice" approach
 
@@ -303,54 +315,18 @@ This design uses `sqlx` polling (checking `pg_extension` table every `pg_durable
 - How to coordinate hook callbacks with the async BGW loop
 - Whether hooks materially improve UX vs polling for this extension
 
-## What we'll implement now (MVP)
+## Installation and recovery
 
-### Behavior
-
-1. **Background worker does minimal work until the extension exists**
-    - Implementation: poll `pg_extension` (via `sqlx`) until `pg_durable` exists.
-    - Only after extension creation does the BGW verify duroxide schema ownership, then apply pending migrations via `ApplyAll`, initialize pools, and start the duroxide runtime.
-
-2. **Migrations are applied by the BGW**
-    - `CREATE EXTENSION pg_durable;` creates the extension-owned provider schema in the control database.
-    - The BGW applies the Duroxide provider table DDL at startup via `MigrationPolicy::ApplyAll`.
-    - Check `_worker_ready` in that schema for the required schema version, not for worker liveness.
-
-3. **Strict runtime behavior (simple and conservative)**
-    - Background worker uses `MigrationPolicy::ApplyAll` to apply pending migrations; all `df.*` backend functions use `MigrationPolicy::VerifyOnly`.
-    - If migrations are missing/behind/incompatible for backend functions, everything fails closed:
-      - no orchestration execution
-      - no new orchestration submission
-      - monitoring returns errors or empty results (depending on API)
-        - Upgrade behavior will be driven by PostgreSQL extension update scripts (future work).
-
-4. **Background worker detects extension drop (polling-based)**
-        - Implementation: while running, poll `pg_extension`; if `pg_durable` disappears, shutdown the duroxide runtime and return to the wait loop.
-
-5. **Extension creation validation (implemented)**
-    - `CREATE EXTENSION pg_durable` validates prerequisites before allowing installation:
-      - **Validates shared_preload_libraries**: Extension creation fails if `pg_durable` is not in `shared_preload_libraries` (checked in `_PG_init`)
-      - **Validates target database**: Extension creation fails if run in the wrong database
-        - Background worker connects to ONE database (determined by the `pg_durable.database` GUC, defaults to `postgres`)
-        - Extension must be created in that exact database
-        - Validation runs during `CREATE EXTENSION` via SQL block that calls `df.target_database()` function
-        - Error message clearly indicates which database should be used
-    - These validations ensure users get immediate feedback rather than discovering at runtime that workflows won't execute
-
-### Repair story
-
-Because the Duroxide schema DDL runs inside `CREATE EXTENSION` as extension SQL, installs are transactional:
-
-- If `CREATE EXTENSION pg_durable` fails, the install is rolled back.
-- If you need to reset state: `DROP EXTENSION pg_durable CASCADE;` then `CREATE EXTENSION pg_durable;`.
-
-## Considered and left for later
-
-- **Utility hooks** (reactive create/drop detection) instead of polling.
-- **Multi-database support**: Currently, the background worker connects to one database only. Multi-database support would require multiple background worker processes or a more complex connection pooling strategy.
-- **DROP EXTENSION while workflows are running** (currently undefined; BGW may error while writing to `df.*`).
-- **Extension upgrade scripts**: using `pg_durable--X--Y.sql` to apply incremental changes across versions.
-  - Note: the install SQL uses `CREATE SCHEMA duroxide;` (no `IF NOT EXISTS`) to prevent schema-squatting. Duroxide DDL inside the schema is applied by the BGW, not by extension SQL.
+- Follow the [preload requirements](../USER_GUIDE.md#prerequisites) and
+  [install in the control database first](multi-database-installation.md#1-explicit-control-installation).
+  Satellites check control readiness rather than starting their own workers.
+- A successful `CREATE EXTENSION` does not mean the worker has finished
+  [initializing the provider](#implementation). If initialization fails,
+  check the server log and [worker privileges](../USER_GUIDE.md#dedicated-worker-role).
+- Dropping and recreating the extension is **not** a repair procedure.
+  Review the effects of [satellite removal](multi-database-installation.md#satellite-drop)
+  and [control removal](multi-database-installation.md#control-drop) before
+  uninstalling.
 
 ## Testing Strategy
 
@@ -362,50 +338,21 @@ Because the Duroxide schema DDL runs inside `CREATE EXTENSION` as extension SQL,
 
 ### E2E Tests
 
-1. **Extension creation with declarative schema**
-   - Start PostgreSQL with pg_durable in shared_preload_libraries
-   - Verify no duroxide schema created (background worker waiting)
-   - Run CREATE EXTENSION pg_durable
-   - Verify duroxide schema created (owned by extension)
-    - Verify duroxide tables/functions created (by BGW via ApplyAll)
-    - Verify background worker initializes eventually
-   - Verify df functions work
-
-2. **Extension not created**
-   - Start PostgreSQL with pg_durable in shared_preload_libraries
-   - Verify no duroxide schema created
-    - Verify df functions fail (no implicit DDL)
-    - Verify background worker does not create schema/tables while retrying
-
-3. **Extension drop**
-    - Create extension, start workflow
-    - Drop extension
-    - Verify schema + objects are removed (extension-owned)
-    - (Future) Decide and test what the BGW should do on drop (detect + shut down vs keep retrying)
-
-4. **Extension recreate**
-   - Create extension
-   - Drop extension  
-   - Recreate extension
-   - Verify background worker reinitializes
-
-5. **Prerequisite validation tests (implemented)**
-    - Test 00_requires_shared_preload.sql: Validates CREATE EXTENSION fails without shared_preload_libraries
-    - Test 27_database_validation.sql: Validates CREATE EXTENSION succeeds in the correct database, and actually fails with the expected error message in a wrong database (tested via dblink into a throwaway database)
-    - Tests ensure users get clear error messages during extension creation rather than discovering issues at runtime
+- [Shared preload](../tests/e2e/sql/00_requires_shared_preload.sql) checks
+  that installation fails without the preloaded library.
+- [Extension lifecycle](../tests/e2e/sql/12_extension_lifecycle.sql) covers
+  creation, removal and reinitialization of the control installation.
+- [Multi-database tests](multi-database-installation.md#verification) cover
+  satellite isolation, replacement and routing.
 
 ## PostgreSQL Best Practices Alignment
 
 ### Where this aligns
 
-1. **Schemas managed by CREATE EXTENSION**
-    - The `duroxide` schema is created by the extension and dropped by `DROP EXTENSION`.
-
-2. **Objects created as extension members**
-    - The Duroxide provider tables/functions are created by extension SQL and are extension members.
-
-3. **Background worker avoids implicit DDL**
-    - Uses `VerifyOnly` and never creates schema/tables.
+See [schema ownership](#1-extension-managed-schema-bgw-managed-ddl-implemented)
+for the distinction between the provider schema and the objects inside it,
+and [backend checks](#4-prevent-df-functions-from-triggering-schema-creation)
+for how `VerifyOnly` keeps provider DDL out of client sessions.
 
 ### Where this is intentionally non-idiomatic (trade-off)
 
@@ -419,93 +366,36 @@ While processUtility hooks are the "correct" PostgreSQL approach, polling is acc
 - Simpler implementation = faster time to value
 - Can be upgraded to hooks post-MVP without changing client-facing behavior
 
-### Trade-offs with duroxide-pg
-
-The duroxide schema is extension-owned but its contents are BGW-managed:
-
-- ✅ PostgreSQL-native lifecycle: install/upgrade/drop go through extension scripts (for `df.*` schema) and BGW-applied migrations (for `duroxide.*` schema).
-- ✅ Clear ownership: the `duroxide` schema is extension-owned; objects inside it are BGW-managed.
-- ✅ Decoupled: duroxide-pg upgrades do not require changes to extension SQL or upgrade scripts.
-
-### Known Limitations (future work)
-
-1. **shared_preload_libraries validation** ✅ **IMPLEMENTED**
-    - CREATE EXTENSION now fails if pg_durable is NOT in `shared_preload_libraries`
-    - Validation happens in `_PG_init()` during extension load
-    - Clear error message directs users to add pg_durable to `shared_preload_libraries` and restart
-
-2. **Single database limitation** ✅ **VALIDATED**
-   - Background worker connects to ONE database (controlled by the `pg_durable.database` GUC, defaults to `postgres`)
-   - CREATE EXTENSION now validates the current database matches the background worker's target database
-   - **Mitigation (implemented):** Extension creation fails with clear error if run in wrong database
-   - **Future:** Support multi-database (would require multiple background workers or more complex architecture)
-
-3. **No multi-database support** ⚠️
-   - pg_durable can only be used in the database where the background worker is connected
-   - This is an architectural limitation of single background worker process
-   - Users attempting to create extension in wrong database now get immediate validation error
-   - **Future consideration:** Multiple background workers (one per database)?
-
 ## Compatibility Considerations
 
-### Breaking Changes
-
-- None (the extension has not shipped yet), but behavior becomes stricter: if migrations are missing/behind, the system fails closed.
-
-### Behavioral Changes
-
-1. **duroxide schema creation timing**
-    - **Current behavior:** Schema/tables created implicitly by BGW and backend calls.
-    - **New behavior:** `CREATE EXTENSION` creates the empty `duroxide` schema (extension-owned). The BGW populates it via `ApplyAll` at startup.
-   
-2. **Background worker wait behavior**
-    - **New behavior:** BGW waits for extension existence, and also stays in "waiting" when migrations are missing/behind (VerifyOnly fails).
+One control worker serves multiple databases. See
+[Multi-Database Support](../USER_GUIDE.md#multi-database-support) for the
+roles of control, origin and execution databases. The
+[mixed-version rules](multi-database-installation.md#mixed-versions) describe
+which installations can share that worker. The
+[upgrade model](upgrade-testing.md#deployment-model) distinguishes binary
+updates from per-database extension upgrades.
 
 ## Open Questions
 
-### Resolved
-
-1. **Should duroxide-pg provide a "don't create schema" mode?**
-   - ✅ **RESOLVED:** duroxide-pg 0.1.18 provides `MigrationPolicy::VerifyOnly` which never executes DDL
-   - No need for upstream changes or manual schema checks
-
-2. **How should pg_durable avoid implicit schema creation?**
-    - ✅ Use `VerifyOnly` for all `df.*` backend functions; BGW uses `ApplyAll` after verifying schema ownership.
-
-3. **Should CREATE EXTENSION validate shared_preload_libraries and target database?**
-    - ✅ **RESOLVED:** Validation implemented during extension creation
-    - shared_preload_libraries validated in `_PG_init()` 
-    - Target database validated via SQL block during CREATE EXTENSION
-    - Users get immediate, clear error messages instead of discovering issues at runtime
-
-### Remaining Questions
-
-1. **How do we handle versioned upgrades over time?**
-    - We will likely need `pg_durable--X--Y.sql` scripts that apply only the delta (including any new upstream Duroxide migrations).
-
-2. **Should background worker use utility hooks instead of polling?**
+1. **Should background worker use utility hooks instead of polling?**
     - Expert guidance recommends hooks for reactive detection
     - **For MVP:** Use polling (simpler, proven)
     - **Later:** Implement utility hooks if pgrx supports them
     - **Trade-off:** Simplicity vs 5 second detection latency
 
-3. **What should happen to running workflows when extension is dropped?**
-   - **Option A:** Graceful shutdown - cancel all running instances
-   - **Option B:** Immediate shutdown - let PostgreSQL handle cleanup
-   - **Proposed:** Option B initially (simpler), Option A as enhancement
-
-4. **Should we support pg_durable.enabled GUC to disable background worker?**
+2. **Should we support pg_durable.enabled GUC to disable background worker?**
    - Allow users to keep in shared_preload_libraries but disable worker
    - **Proposed:** Future enhancement, not in initial implementation
 
 ## Success Criteria
 
-1. ✅ BGW does not create the duroxide schema/tables and waits when extension/migrations are missing
-2. ✅ Backend `df.*` functions do not create schema/tables and fail closed when migrations are missing/behind
-3. ✅ Migrations are applied via extension SQL during `CREATE EXTENSION pg_durable`
-4. ✅ CREATE EXTENSION validates shared_preload_libraries requirement
-5. ✅ CREATE EXTENSION validates target database matches background worker database
-6. ✅ Documentation clearly states prerequisites, limitations, and recovery steps
+- [Installation prerequisites and order](#installation-and-recovery) are
+  enforced for control and satellite installations.
+- The [worker applies provider migrations](#2-background-worker-migrationpolicyapplyall)
+  only after verifying the control schema's extension membership.
+- [Backend clients](#client-functions-srcclientrs) check readiness and never
+  apply provider migrations.
 
 ## References
 
@@ -513,13 +403,3 @@ The duroxide schema is extension-owned but its contents are BGW-managed:
 - pgrx Background Worker Documentation: https://github.com/pgcentralfoundation/pgrx/blob/develop/pgrx-examples/bgworker/src/lib.rs
 - duroxide-pg: https://github.com/microsoft/duroxide-pg
 - pg_durable current architecture: [ARCHITECTURE.md](ARCHITECTURE.md)
-
-## Timeline Estimate
-
-### MVP
-
-- Schema declaration + explicit migration function + BGW waiting behavior + backend VerifyOnly + docs/tests.
-
-### Later investigations
-
-- Utility hooks, multi-db, drop semantics, and more PostgreSQL-native migrations.
