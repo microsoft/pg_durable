@@ -3361,11 +3361,12 @@ For pg_durable, this means:
 
 If you use per-role connection limits, ensure each role's limit accounts for pg_durable's usage.
 
-On PostgreSQL 14 and later, user-execution connections start with
-`client_connection_check_interval = 1s`. PostgreSQL can then interrupt a
-long statement if the worker disconnects. Cancelling a workflow or losing
-a race does not immediately close the connection, and the check cannot
-undo a commit.
+On PostgreSQL 14 and later, user-execution connections set
+`client_connection_check_interval` to one second if it is disabled or
+longer than one second. Shorter intervals are preserved. PostgreSQL can
+then interrupt a long statement if the worker disconnects. Cancelling a
+workflow or losing a race does not immediately close the connection, and
+the check cannot undo a commit.
 
 ### Example Configurations
 

@@ -66,4 +66,35 @@ END $$;
 
 DROP TABLE _test_state;
 DROP TABLE test_connlimit_log;
+
+SELECT current_setting('server_version_num')::int >= 140000 AS has_disconnect_checks \gset
+\if :has_disconnect_checks
+CREATE ROLE test_disconnect_interval LOGIN;
+SELECT df.grant_usage('test_disconnect_interval');
+DO $$
+DECLARE
+    setting_ms int;
+    inst_id text;
+    actual int;
+BEGIN
+    FOREACH setting_ms IN ARRAY ARRAY[0, 5000, 150] LOOP
+        EXECUTE format('ALTER ROLE test_disconnect_interval IN DATABASE %I
+                        SET client_connection_check_interval = %s', current_database(), setting_ms);
+        COMMIT;
+        SET LOCAL ROLE test_disconnect_interval;
+        inst_id := df.start($sql$SELECT setting::int AS ms FROM pg_catalog.pg_settings
+                                  WHERE name = 'client_connection_check_interval'$sql$);
+        COMMIT;
+        IF df.await_instance(inst_id, 30) IS DISTINCT FROM 'completed' THEN
+            RAISE EXCEPTION 'TEST FAILED: could not check disconnect interval %', setting_ms;
+        END IF;
+        actual := (df.result(inst_id)::jsonb #>> '{rows,0,ms}')::int;
+        IF actual IS DISTINCT FROM (CASE WHEN setting_ms = 150 THEN 150 ELSE 1000 END) THEN
+            RAISE EXCEPTION 'TEST FAILED: configured % ms, workflow got % ms', setting_ms, actual;
+        END IF;
+    END LOOP;
+END $$;
+DROP OWNED BY test_disconnect_interval;
+DROP ROLE test_disconnect_interval;
+\endif
 SELECT 'TEST PASSED' AS result;

@@ -379,13 +379,6 @@ async fn connect_as_user_with_application_name(
         options = options.host(&host);
     }
 
-    // Aborting an activity drops its dedicated connection. Without socket
-    // checks PostgreSQL can finish a long statement before noticing the EOF.
-    #[cfg(not(feature = "pg13"))]
-    if application_name == WORKER_WORKFLOW_SQL_APPLICATION_NAME {
-        options = options.options([("client_connection_check_interval", "1s")]);
-    }
-
     if !log_workflow_sql_enabled() {
         options = options.disable_statement_logging();
     }
@@ -407,10 +400,17 @@ async fn connect_as_user_with_application_name(
         })?;
 
     // Old histories may already carry the worker's name. Check the actual
-    // session before handing it to user SQL; don't override user GUCs here.
+    // session before handing it to user SQL. Only cap the effective socket
+    // check interval after PostgreSQL has applied database and role defaults.
     let worker = get_worker_role();
     let marked = sqlx::query(
-        "SELECT pg_catalog.set_config('df.in_workflow', 'true', false)
+        "SELECT pg_catalog.set_config('df.in_workflow', 'true', false),
+                CASE WHEN $2 AND (check_interval OPERATOR(pg_catalog.=) '0'::pg_catalog.interval
+                               OR check_interval OPERATOR(pg_catalog.>) '1s'::pg_catalog.interval)
+                     THEN pg_catalog.set_config('client_connection_check_interval', '1s', false)
+                END
+         FROM (SELECT pg_catalog.current_setting('client_connection_check_interval', true)
+                      ::pg_catalog.interval AS check_interval) settings
          WHERE NOT EXISTS (
              SELECT FROM pg_catalog.pg_roles
              WHERE rolname OPERATOR(pg_catalog.=) $1 AND NOT rolsuper
@@ -418,6 +418,7 @@ async fn connect_as_user_with_application_name(
                     OR rolname OPERATOR(pg_catalog.=) CURRENT_USER))",
     )
     .bind(&worker)
+    .bind(application_name == WORKER_WORKFLOW_SQL_APPLICATION_NAME)
     .fetch_optional(&mut conn)
     .await
     .map_err(|e| format!("SET df.in_workflow failed: {}", e))?;
