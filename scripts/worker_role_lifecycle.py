@@ -344,13 +344,27 @@ def exercise(cluster, pg_major):
         cluster.sql(f"REVOKE worker_role_decoy FROM {WORKER_ROLE}; DROP ROLE worker_role_decoy;")
         print("PASS: worker startup options override hostile role/database defaults", flush=True)
 
-        previous = epoch(cluster)
-        mark = cluster.log.stat().st_size
-        cluster.sql(f"ALTER ROLE {WORKER_ROLE} NOBYPASSRLS;")
-        wait_for_log(cluster, "worker identity is no longer usable", mark)
-        cluster.sql(f"ALTER ROLE {WORKER_ROLE} BYPASSRLS;")
-        cluster.wait_for_new_epoch(previous)
-        print("PASS: the heartbeat stops a runtime that lost its worker identity", flush=True)
+        for fallback in (False, True):
+            previous = epoch(cluster)
+            if fallback:
+                cluster.sql("""
+                    CREATE FUNCTION public.reject_test_epoch() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'test sentinel insert failure'; END $$;
+                    CREATE TRIGGER reject_test_epoch BEFORE INSERT ON df._worker_epoch
+                        FOR EACH ROW EXECUTE FUNCTION public.reject_test_epoch();
+                """)
+                cluster.stop()
+                mark = cluster.log.stat().st_size
+                cluster.start()
+                wait_for_log(cluster, "monitoring extension OID", mark)
+                cluster.sql("DROP TRIGGER reject_test_epoch ON df._worker_epoch; "
+                            "DROP FUNCTION public.reject_test_epoch()")
+            mark = cluster.log.stat().st_size
+            cluster.sql(f"ALTER ROLE {WORKER_ROLE} NOBYPASSRLS;")
+            wait_for_log(cluster, "worker identity is no longer usable", mark)
+            cluster.sql(f"ALTER ROLE {WORKER_ROLE} BYPASSRLS;")
+            cluster.wait_for_new_epoch(previous)
+            print(f"PASS: heartbeat detects lost worker identity (OID fallback: {fallback})", flush=True)
 
         for setup, repair, message in (
             (f"ALTER ROLE {WORKER_ROLE} NOLOGIN;",

@@ -274,14 +274,14 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
 
         // Write a sentinel so we can detect drop+recreate even if the
         // extension is always present in pg_extension between polls.
-        let epoch_id = match write_epoch_sentinel(&poll_pool).await {
+        let epoch = match write_epoch_sentinel(&poll_pool).await {
             Ok(id) => {
                 log!("pg_durable: epoch sentinel written ({})", id);
-                Some(id)
+                WorkerEpoch::Sentinel(id)
             }
             Err(e) => {
-                log!("pg_durable: failed to write epoch sentinel: {} — falling back to extension-exists polling", e);
-                None
+                log!("pg_durable: failed to write epoch sentinel: {e} — monitoring extension OID {epoch_oid}");
+                WorkerEpoch::Installation(epoch_oid)
             }
         };
 
@@ -309,7 +309,7 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             duroxide_store,
             heartbeat_interval,
             SHUTDOWN_CHECK_INTERVAL,
-            epoch_id.as_deref(),
+            epoch,
         )
         .await;
     }
@@ -365,13 +365,12 @@ async fn check_extension_exists(pool: &sqlx::PgPool) -> bool {
 ///
 /// `Ok(None)` means the extension is absent; `Err` means the epoch is unknown.
 /// Callers must keep those cases distinct — see `extension_epoch_replaced`.
-async fn capture_extension_epoch(pool: &sqlx::PgPool) -> Result<Option<i64>, sqlx::Error> {
-    let row: Option<(i64,)> =
-        sqlx::query_as("SELECT oid::pg_catalog.int8 FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) 'pg_durable'")
-            .fetch_optional(pool)
-            .await?;
-
-    Ok(row.map(|(oid,)| oid))
+async fn capture_extension_epoch(
+    connection: impl sqlx::PgExecutor<'_>,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT oid::pg_catalog.int8 FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) 'pg_durable'")
+        .fetch_optional(connection)
+        .await
 }
 
 /// True only when the extension is *known* to have been replaced since `captured`.
@@ -919,17 +918,23 @@ async fn initialize_duroxide_runtime(
     Ok((duroxide_runtime, store_for_client))
 }
 
-/// Write the epoch sentinel after a successful runtime init.
+enum WorkerEpoch {
+    Sentinel(String),
+    Installation(i64),
+}
+
+/// Replace the epoch sentinel atomically after a successful runtime init.
 /// Returns the generated epoch_id on success.
 async fn write_epoch_sentinel(pool: &sqlx::PgPool) -> Result<String, sqlx::Error> {
     let epoch_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("DELETE FROM df._worker_epoch")
-        .execute(pool)
-        .await?;
-    sqlx::query("INSERT INTO df._worker_epoch (epoch_id, started_at, last_seen_at) VALUES ($1::pg_catalog.uuid, pg_catalog.now(), pg_catalog.now())")
-        .bind(&epoch_id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "WITH previous AS (DELETE FROM df._worker_epoch)
+         INSERT INTO df._worker_epoch (epoch_id, started_at, last_seen_at)
+         VALUES ($1::pg_catalog.uuid, pg_catalog.now(), pg_catalog.now())",
+    )
+    .bind(&epoch_id)
+    .execute(pool)
+    .await?;
     Ok(epoch_id)
 }
 
@@ -953,11 +958,7 @@ async fn write_worker_ready(
     sqlx::query("LOCK TABLE df.instances, df.nodes IN ACCESS SHARE MODE")
         .execute(&mut *transaction)
         .await?;
-    let current_epoch: Option<i64> = sqlx::query_scalar(
-        "SELECT oid::pg_catalog.int8 FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) 'pg_durable'",
-    )
-    .fetch_optional(&mut *transaction)
-    .await?;
+    let current_epoch = capture_extension_epoch(&mut *transaction).await?;
     if current_epoch != Some(epoch_oid) {
         return Err(sqlx::Error::Protocol(
             "Control installation changed before readiness publication".to_string(),
@@ -1073,8 +1074,8 @@ async fn register_origin_in_schema(
     Ok(())
 }
 
-/// Only a successful check can establish that the identity or sentinel is gone.
-async fn refresh_epoch_sentinel(pool: &sqlx::PgPool, epoch_id: &str) -> Result<bool, sqlx::Error> {
+/// Check the identity and the installation on the same polling connection.
+async fn heartbeat(pool: &sqlx::PgPool, epoch: &WorkerEpoch) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     crate::origin::configure_metadata_transaction(&mut tx).await?;
     if let WorkerIdentity::Rejected(error) =
@@ -1083,34 +1084,46 @@ async fn refresh_epoch_sentinel(pool: &sqlx::PgPool, epoch_id: &str) -> Result<b
         log!("pg_durable: worker identity is no longer usable: {error}");
         return Ok(false);
     }
-    let updated = sqlx::query(
-        "UPDATE df._worker_epoch SET last_seen_at = pg_catalog.now() WHERE epoch_id OPERATOR(pg_catalog.=) $1::pg_catalog.uuid",
-    )
-    .bind(epoch_id)
-    .execute(&mut *tx)
-    .await?;
-    if updated.rows_affected() == 0 {
-        log!("pg_durable: epoch sentinel gone — extension dropped or recreated");
+    let current = match epoch {
+        WorkerEpoch::Installation(oid) => capture_extension_epoch(&mut *tx).await? == Some(*oid),
+        WorkerEpoch::Sentinel(id) => {
+            let updated = sqlx::query(
+                "UPDATE df._worker_epoch SET last_seen_at = pg_catalog.now() WHERE epoch_id OPERATOR(pg_catalog.=) $1::pg_catalog.uuid",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await;
+            // A missing relation or schema during connection setup or identity
+            // validation says nothing about the sentinel.
+            match updated {
+                Ok(result) => result.rows_affected() != 0,
+                Err(error)
+                    if matches!(
+                        error.as_database_error().and_then(|e| e.code()).as_deref(),
+                        Some("42P01" | "3F000")
+                    ) =>
+                {
+                    log!("pg_durable: epoch sentinel unavailable: {error}");
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    if !current {
+        log!("pg_durable: worker epoch gone — extension dropped or recreated");
         return Ok(false);
     }
     tx.commit().await?;
     Ok(true)
 }
 
-async fn check_epoch_sentinel(pool: &sqlx::PgPool, epoch_id: &str) -> bool {
-    match refresh_epoch_sentinel(pool, epoch_id).await {
+async fn check_worker_epoch(pool: &sqlx::PgPool, epoch: &WorkerEpoch) -> bool {
+    match heartbeat(pool, epoch).await {
         Ok(valid) => valid,
         Err(error) => {
-            if matches!(
-                error.as_database_error().and_then(|e| e.code()).as_deref(),
-                Some("42P01" | "3F000")
-            ) {
-                log!("pg_durable: epoch sentinel unavailable: {error}");
-                false
-            } else {
-                log!("pg_durable: heartbeat failed; keeping runtime until next check: {error}");
-                true
-            }
+            log!("pg_durable: heartbeat failed; keeping runtime until next check: {error}");
+            true
         }
     }
 }
@@ -1282,7 +1295,7 @@ async fn run_until_extension_dropped_or_shutdown(
     duroxide_store: Arc<PostgresProvider>,
     drop_poll_interval: Duration,
     shutdown_check_interval: Duration,
-    epoch_id: Option<&str>,
+    epoch: WorkerEpoch,
 ) {
     log!("pg_durable: processing durable functions...");
 
@@ -1323,11 +1336,7 @@ async fn run_until_extension_dropped_or_shutdown(
                 }
             }
             _ = drop_check.tick() => {
-                let still_valid = match epoch_id {
-                    Some(eid) => check_epoch_sentinel(poll_pool, eid).await,
-                    None => check_extension_exists(poll_pool).await,
-                };
-                if !still_valid {
+                if !check_worker_epoch(poll_pool, &epoch).await {
                     log!("pg_durable: worker health check failed; stopping runtime");
                     break;
                 }
@@ -1434,11 +1443,7 @@ async fn run_until_extension_dropped_or_shutdown(
                         },
                         _ = wait_for_shutdown() => break 'processing,
                         _ = drop_check.tick() => {
-                            let still_valid = match epoch_id {
-                                Some(eid) => check_epoch_sentinel(poll_pool, eid).await,
-                                None => check_extension_exists(poll_pool).await,
-                            };
-                            if !still_valid {
+                            if !check_worker_epoch(poll_pool, &epoch).await {
                                 log!("pg_durable: worker health check failed during maintenance");
                                 break 'processing;
                             }
@@ -2470,8 +2475,49 @@ mod tests {
             .block_on(async {
                 let pool = sqlx::PgPool::connect_lazy(&postgres_connection_string()).unwrap();
                 pool.close().await;
-                assert!(check_epoch_sentinel(&pool, &uuid::Uuid::nil().to_string()).await);
+                for epoch in [
+                    WorkerEpoch::Sentinel(uuid::Uuid::nil().to_string()),
+                    WorkerEpoch::Installation(1),
+                ] {
+                    assert!(check_worker_epoch(&pool, &epoch).await);
+                }
             });
+    }
+
+    #[cfg(any(feature = "pg17", feature = "pg18"))]
+    #[pg_test]
+    fn worker_heartbeat_keeps_runtime_on_missing_table_at_login() {
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let shared = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        let options = sqlx::postgres::PgConnectOptions::from_str(&postgres_connection_string())
+            .unwrap()
+            .username(&admin);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::origin::with_metadata_test_database(
+                &admin, &shared, move |database| async move {
+                    let options = options.database(&database);
+                    let setup = sqlx::PgPool::connect_with(options.clone()).await.unwrap();
+                    sqlx::raw_sql(
+                        "CREATE FUNCTION public.reject_test_login() RETURNS event_trigger LANGUAGE plpgsql AS $$
+                         BEGIN RAISE EXCEPTION 'test login failure' USING ERRCODE = '42P01'; END $$;
+                         CREATE EVENT TRIGGER reject_test_login ON login EXECUTE FUNCTION public.reject_test_login()"
+                    ).execute(&setup).await.unwrap();
+                    let pool = sqlx::PgPool::connect_lazy_with(options);
+                    let epoch = WorkerEpoch::Sentinel(uuid::Uuid::nil().to_string());
+                    let error = heartbeat(&pool, &epoch).await.unwrap_err();
+                    assert_eq!(error.as_database_error().and_then(|e| e.code()).as_deref(), Some("42P01"));
+                    assert!(check_worker_epoch(&pool, &epoch).await);
+                    pool.close().await;
+                    setup.close().await;
+                },
+            ));
     }
 
     #[pg_test]
