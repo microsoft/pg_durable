@@ -2582,9 +2582,11 @@ worker runs a **best-effort reconciliation pass**:
 - **Repairs stale workflow statuses.** If an execution ended without updating
   `df.instances`, the worker changes `pending` or `running` to the engine's
   outcome (`completed`, `failed`, or `cancelled`). The execution must have
-  ended at least a minute ago. The worker skips locked rows until a later
-  pass and never overwrites a terminal status. This repairs the status, not
-  the workflow itself: it does not rerun steps or recreate missing results.
+  ended at least a minute ago. The worker verifies the recorded graph root
+  or submission transaction and leaves ambiguous matches alone, including
+  older histories without that evidence. It skips locked rows until a later
+  pass and never overwrites a terminal status. It restores the status and
+  `completed_at`, but does not rerun steps or recreate missing results.
 - **Removes expired terminal instances.** Old **terminal** instances (status
   `completed`, `failed`, or `cancelled`) and their `df.nodes` rows are deleted,
     along with their engine records. Retention does not remove running or pending
@@ -2616,14 +2618,15 @@ Those instances keep their engine records and `df` rows and are revisited on a
 later scan, without blocking cleanup of later eligible instances.
 Once a scan begins, unfinished pages continue after a 100 ms yield rather than
 waiting for another `reconcile_interval`. Each slice visits one registered origin
-for at most 1,000 retention candidates and 100 status checks. Other origins
+for at most one retention page and 100 status checks. Other origins
 get a turn before a busy origin resumes. Only age-expired or excess-over-10,000
 rows consume the retention candidate budget. Legacy orphan candidates exclude
 satellite roots and children in SQL before their bounded page is loaded into memory.
 
-Metadata queries have server-side deadlines and satellite operations have a
-15-second overall deadline. The candidate limit bounds materialized rows, not
-every row PostgreSQL might examine when determining the newest retained set.
+Metadata queries have server-side deadlines. Satellite status repair and
+retention each have a separate 15-second deadline. The candidate limit
+bounds materialized rows, not every row PostgreSQL might examine when
+determining the newest retained set.
 Slow or unavailable origins are deferred without being presumed removed.
 Confirmed removed/replaced registrations are eventually deleted only when no
 matching engine instances, executions, history, queues or locks remain. Concurrent
