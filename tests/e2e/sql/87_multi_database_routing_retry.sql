@@ -61,6 +61,58 @@ BEGIN
         RAISE EXCEPTION 'TEST FAILED: graph did not recover after routing contention: %, %', status, result;
     END IF;
 END $$;
+-- Block routing after SQL has run, then fail the terminal metadata write once.
+-- Sequence advances survive the injected rollback.
+SELECT dblink_exec('e87source', $sql$
+    CREATE SEQUENCE public.sql_attempts;
+    CREATE SEQUENCE public.write_attempts;
+    CREATE FUNCTION public.interrupt_write() RETURNS trigger LANGUAGE plpgsql AS $fn$
+    BEGIN
+        IF nextval('public.write_attempts') = 1 THEN
+            RAISE EXCEPTION 'transient metadata error' USING ERRCODE = '55P03';
+        END IF;
+        RETURN NEW;
+    END $fn$;
+    CREATE TRIGGER interrupt_write BEFORE UPDATE ON df.nodes
+        FOR EACH ROW WHEN (NEW.status = 'completed') EXECUTE FUNCTION public.interrupt_write();
+$sql$);
+SELECT dblink_exec('e87source', $sql$
+    BEGIN;
+    DO $hold$ BEGIN PERFORM pg_advisory_xact_lock(870087, 1); END $hold$;
+$sql$);
+UPDATE _e87_state SET id = (SELECT id FROM dblink('e87ddl', $sql$
+    SELECT df.start('SELECT pg_advisory_xact_lock(870087, 1), nextval(''public.sql_attempts'') AS value')
+$sql$) AS source(id text));
+SELECT pg_temp.e87_wait($check$
+    SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory'
+        AND classid = 870087 AND objid = 1 AND NOT granted)
+$check$, 'SQL activity started');
+SELECT dblink_exec('e87ddl', 'BEGIN; LOCK TABLE df._installation IN ACCESS EXCLUSIVE MODE');
+SELECT dblink_exec('e87source', 'COMMIT');
+CREATE TEMP VIEW _e87_waiting AS SELECT pid FROM pg_stat_activity
+    WHERE datname = '_e87_origin' AND application_name = 'pg_durable:worker:management'
+      AND wait_event_type = 'Lock' AND query LIKE 'LOCK TABLE ONLY df._installation%';
+SELECT pg_temp.e87_wait('SELECT EXISTS (SELECT FROM _e87_waiting)', 'first route attempt');
+CREATE TEMP TABLE _e87_first AS SELECT pid FROM _e87_waiting;
+SELECT pg_temp.e87_wait('SELECT EXISTS (SELECT pid FROM _e87_waiting EXCEPT SELECT pid FROM _e87_first)',
+    'routing retried after the lock timeout');
+SELECT dblink_exec('e87ddl', 'ROLLBACK');
+DO $$
+DECLARE status text; result jsonb; attempts bigint;
+BEGIN
+    SELECT s INTO status FROM dblink('e87source', format('SELECT df.await_instance(%L, 30)',
+        (SELECT id FROM _e87_state))) AS source(s text);
+    SELECT r, n INTO result, attempts FROM dblink('e87source', format(
+        'SELECT df.result(%L)::jsonb, last_value FROM public.sql_attempts', (SELECT id FROM _e87_state)))
+        AS source(r jsonb, n bigint);
+    IF status IS DISTINCT FROM 'completed' OR result #>> '{rows,0,value}' IS DISTINCT FROM '1'
+        OR attempts <> 1 OR EXISTS (SELECT FROM _e87_probe WHERE event->>'type' = 'ActivityFailed') THEN
+        RAISE EXCEPTION 'TEST FAILED: metadata retry lost the result or repeated SQL: %, %, %',
+            status, result, attempts;
+    END IF;
+END $$;
+DROP VIEW _e87_waiting;
+DROP TABLE _e87_first;
 -- The same wrapper must not retry a confirmed installation replacement.
 DELETE FROM _e87_state;
 SELECT dblink_exec('e87source', 'BEGIN');

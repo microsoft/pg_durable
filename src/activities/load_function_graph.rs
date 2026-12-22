@@ -104,9 +104,8 @@ enum ErrorClass {
 /// exactly the bug class this classification exists to prevent.
 fn classify_sqlstate(code: &str) -> ErrorClass {
     match code {
-        // Connection Exception class: transport/connection-level failures
-        // that are expected to be transient.
-        "08000" | "08001" | "08003" | "08004" | "08006" | "08007" | "08P01" => {
+        // Connection exceptions and temporary exhaustion of connection slots.
+        "08000" | "08001" | "08003" | "08004" | "08006" | "08007" | "08P01" | "53300" => {
             ErrorClass::Transient
         }
         // Concurrency conflicts that are expected to clear on retry.
@@ -794,7 +793,7 @@ mod tests {
     fn classify_sqlstate_allows_connection_and_our_own_timeout_codes() {
         for code in [
             "08000", "08001", "08003", "08004", "08006", "08007", "08P01", "40001", "40P01",
-            "57014", "55P03", "57P01", "57P02", "57P03",
+            "53300", "57014", "55P03", "57P01", "57P02", "57P03",
         ] {
             assert_eq!(
                 classify_sqlstate(code),

@@ -20,10 +20,9 @@ pub(crate) enum RoutingError {
 }
 
 impl RoutingError {
-    fn database(operation: &str, error: sqlx::Error) -> Self {
+    pub(crate) fn database(operation: &str, error: sqlx::Error) -> Self {
         let message = format!("{operation}: {error}");
-        // Only worker metadata routing uses this classification. Missing
-        // CONNECT/USAGE can be repaired during the graph probe's retry window.
+        // Missing worker privileges can be repaired during the retry window.
         if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501")
             || crate::activities::load_function_graph::is_retryable_database_error(&error)
         {
@@ -40,6 +39,21 @@ impl From<RoutingError> for String {
             RoutingError::Retryable(message) | RoutingError::Permanent(message) => message,
         }
     }
+}
+
+/// Retry only metadata work. Re-running an activity here could repeat user SQL or HTTP.
+pub(crate) async fn retry_metadata<T, F>(mut attempt: impl FnMut() -> F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, RoutingError>>,
+{
+    for delay_ms in [250, 500, 1000] {
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(RoutingError::Permanent(message)) => return Err(message),
+            Err(_) => tokio::time::sleep(Duration::from_millis(delay_ms)).await,
+        }
+    }
+    attempt().await.map_err(String::from)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,7 +348,7 @@ pub(crate) struct Route {
 
 impl Route {
     pub async fn validate(&self) -> Result<(), String> {
-        self.validate_typed(false).await.map_err(String::from)
+        retry_metadata(|| self.validate_typed(false)).await
     }
 
     async fn validate_typed(&self, check_worker_grants: bool) -> Result<(), RoutingError> {
@@ -398,7 +412,7 @@ impl Router {
     }
 
     pub async fn route(&self, engine_id: &str) -> Result<Route, String> {
-        self.route_typed(engine_id).await.map_err(String::from)
+        retry_metadata(|| self.route_typed(engine_id)).await
     }
 
     pub async fn route_typed(&self, engine_id: &str) -> Result<Route, RoutingError> {
@@ -828,6 +842,24 @@ mod tests {
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn metadata_retry_stops_on_confirmed_replacement() {
+        let mut attempts = 0;
+        let result = retry_metadata(|| {
+            attempts += 1;
+            std::future::ready(match attempts {
+                1 => Err(RoutingError::database("lookup", sqlx::Error::PoolTimedOut)),
+                2 => Err(RoutingError::database(
+                    "identity",
+                    sqlx::Error::Protocol(REPLACED.into()),
+                )),
+                _ => Ok(()),
+            })
+        })
+        .await;
+        assert!(result.unwrap_err().contains(REPLACED));
+    }
 
     #[test]
     fn routing_errors_preserve_admission_classification() {
