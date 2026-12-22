@@ -75,6 +75,71 @@ BEGIN
     END IF;
 END $$;
 
-DROP TABLE _early, _loop, _parallel, test_signal_iterations;
+-- A non-root loop restarts in a child orchestration. Hold the continuation
+-- and any signals for that child until the single send has committed.
+TRUNCATE test_signal_iterations;
+SELECT pg_advisory_lock(456, 7);
+CREATE TEMP TABLE _child AS SELECT df.start(
+    'SELECT pg_advisory_xact_lock(456, 7)' ~> df.loop(
+        df.if('SELECT EXISTS (SELECT FROM test_signal_iterations)',
+            (df.wait_for_signal('resume-child', 5) |=> 'resumed')
+            ~> 'INSERT INTO test_signal_iterations(item) VALUES (($resumed::jsonb->>''data'')::int)',
+            'INSERT INTO test_signal_iterations(item) VALUES (6)'),
+        'SELECT count(*) < 2 FROM test_signal_iterations'
+    )
+) AS id;
+RESET SESSION AUTHORIZATION;
+SELECT df.duroxide_schema() AS engine_schema, id AS parent FROM _child \gset
+CREATE FUNCTION public.hold_child_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.visible_at := 'infinity';
+    RETURN NEW;
+END $$;
+CREATE TRIGGER hold_child_dispatch BEFORE INSERT ON :"engine_schema".orchestrator_queue
+    FOR EACH ROW WHEN (NEW.instance_id LIKE :'parent' || '::%'
+        AND NEW.work_item::jsonb ?| ARRAY['ContinueAsNew', 'ExternalRaised', 'QueueMessage'])
+    EXECUTE FUNCTION public.hold_child_dispatch();
+SELECT pg_advisory_unlock(456, 7);
+
+CREATE TEMP VIEW _continuing AS
+SELECT i.instance_id FROM :"engine_schema".instances i
+JOIN :"engine_schema".executions e ON e.instance_id = i.instance_id
+    AND e.execution_id = i.current_execution_id
+JOIN :"engine_schema".orchestrator_queue q ON q.instance_id = i.instance_id
+WHERE i.parent_instance_id = :'parent' AND e.status = 'ContinuedAsNew'
+    AND q.work_item::jsonb ? 'ContinueAsNew' AND q.visible_at = 'infinity';
+DO $$
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        IF EXISTS (SELECT FROM _continuing) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: child did not reach its continuation';
+END $$;
+
+SET SESSION AUTHORIZATION df_e2e_user;
+SELECT df.signal(id, 'resume-child', '7') FROM _child;
+RESET SESSION AUTHORIZATION;
+DROP TRIGGER hold_child_dispatch ON :"engine_schema".orchestrator_queue;
+DROP FUNCTION public.hold_child_dispatch();
+UPDATE :"engine_schema".orchestrator_queue
+SET visible_at = statement_timestamp()
+WHERE instance_id IN (SELECT instance_id FROM _continuing) AND visible_at = 'infinity';
+DROP VIEW _continuing;
+SET SESSION AUTHORIZATION df_e2e_user;
+DO $$
+DECLARE
+    state text := df.await_instance((SELECT id FROM _child), 30);
+BEGIN
+    IF state IS DISTINCT FROM 'completed' OR
+       (SELECT array_agg(item ORDER BY iteration) FROM test_signal_iterations)
+            IS DISTINCT FROM ARRAY[6,7] THEN
+        RAISE EXCEPTION 'TEST FAILED [signal during child restart]: status %', state;
+    END IF;
+END $$;
+
+DROP TABLE _early, _loop, _parallel, _child, test_signal_iterations;
 RESET SESSION AUTHORIZATION;
 SELECT 'TEST PASSED' AS result;

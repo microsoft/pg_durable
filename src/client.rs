@@ -288,40 +288,30 @@ pub(crate) fn is_connection_error_for_test(err: &str) -> bool {
     is_connection_error(err)
 }
 
-async fn list_running_descendants(client: &Client, root_instance_id: &str) -> Vec<String> {
-    let tree = match client.get_instance_tree(root_instance_id).await {
-        Ok(tree) => tree,
-        Err(e) => {
-            warning!(
-                "pg_durable: failed to inspect instance tree for signal fan-out (root={}): {:?}",
-                root_instance_id,
-                e
-            );
-            return vec![];
-        }
-    };
-
-    let mut descendants = Vec::new();
+async fn signal_recipients(client: &Client, root_instance_id: &str) -> Result<Vec<String>, String> {
+    let tree = client
+        .get_instance_tree(root_instance_id)
+        .await
+        .map_err(|e| format!("Failed to inspect signal recipients: {e}"))?;
+    let mut recipients = vec![root_instance_id.to_owned()];
     for child_instance_id in tree.all_ids {
         if child_instance_id == root_instance_id {
             continue;
         }
 
-        match client.get_instance_info(&child_instance_id).await {
-            Ok(info) if info.status.eq_ignore_ascii_case("running") => {
-                descendants.push(child_instance_id);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                warning!(
-                    "pg_durable: failed to inspect child instance status for signal fan-out (child={}): {:?}",
-                    child_instance_id, e
-                );
-            }
+        let info = client
+            .get_instance_info(&child_instance_id)
+            .await
+            .map_err(|e| format!("Failed to inspect signal recipient {child_instance_id}: {e}"))?;
+        // A loop between generations still owns its mailbox.
+        if info.status.eq_ignore_ascii_case("Running")
+            || info.status.eq_ignore_ascii_case("ContinuedAsNew")
+        {
+            recipients.push(child_instance_id);
         }
     }
 
-    descendants
+    Ok(recipients)
 }
 
 pub(crate) struct PendingSubmission {
@@ -354,9 +344,12 @@ impl PendingSubmission {
         get_client_runtime().block_on(async {
             // This is the same WorkItem and provider function used by
             // Client::start_orchestration, but shares the reservation transaction.
+            // Match the provider's millisecond fetch cutoff so a signal sent
+            // in this tick cannot be visible before the start.
             let result = sqlx::query(&format!(
                 "SELECT {schema}.enqueue_orchestrator_work(
-                     $1, $2, pg_catalog.clock_timestamp(), NULL, NULL, NULL)",
+                     $1, $2, pg_catalog.date_trunc('milliseconds', pg_catalog.clock_timestamp()),
+                     NULL, NULL, NULL)",
                 schema = self.schema,
             ))
             .bind(&self.instance_id)
@@ -654,42 +647,64 @@ pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<(), St
 
 // The backend cannot see the graph's delivery mode. Until positional
 // histories have drained, send both kinds; each graph consumes only one.
-async fn send_signal(
-    client: &Client,
-    instance: &str,
+async fn enqueue_signal(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    recipients: &[String],
     name: &str,
     data: &str,
 ) -> Result<(), String> {
-    let positional = client.raise_event(instance, name, data).await;
-    let queued = client.enqueue_event(instance, name, data).await;
-    positional.map_err(|e| format!("Failed to raise event: {e:?}"))?;
-    queued.map_err(|e| format!("Failed to queue event: {e:?}"))
+    let mut ids = Vec::with_capacity(2 * recipients.len());
+    let mut items = Vec::with_capacity(2 * recipients.len());
+    for instance in recipients {
+        for item in [
+            WorkItem::ExternalRaised {
+                instance: instance.clone(),
+                name: name.to_owned(),
+                data: data.to_owned(),
+            },
+            WorkItem::QueueMessage {
+                instance: instance.clone(),
+                name: name.to_owned(),
+                data: data.to_owned(),
+            },
+        ] {
+            ids.push(instance.as_str());
+            items.push(serde_json::to_string(&item).map_err(|e| format!("Invalid signal: {e}"))?);
+        }
+    }
+    // The Client methods commit one message at a time. Invoke the same
+    // provider function in one statement so every copy commits or none do.
+    sqlx::query(&format!(
+        "SELECT {schema}.enqueue_orchestrator_work(
+             instance_id, work_item, pg_catalog.date_trunc('milliseconds', pg_catalog.statement_timestamp()),
+             NULL, NULL, NULL)
+         FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]),
+                         pg_catalog.unnest($2::pg_catalog.text[])) AS messages(instance_id, work_item)"
+    ))
+    .bind(ids)
+    .bind(items)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("Failed to enqueue signal: {e}"))?;
+    Ok(())
 }
 
 /// Raise an external event (signal) to a running orchestration.
 pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> Result<(), String> {
     let inst_id = crate::origin::backend_engine_id(instance_id)?;
-    let evt_name = event_name.to_string();
-    let evt_data = data.to_string();
 
     with_backend_client(|backend, rt| {
         rt.block_on(async {
-            let client = &backend.client;
-            send_signal(client, &inst_id, &evt_name, &evt_data).await?;
-
-            for child_instance_id in list_running_descendants(client, &inst_id).await {
-                if let Err(e) = send_signal(client, &child_instance_id, &evt_name, &evt_data).await
-                {
-                    warning!(
-                        "pg_durable: failed to fan out signal '{}' to child instance {}: {:?}",
-                        evt_name,
-                        child_instance_id,
-                        e
-                    );
-                }
-            }
-
-            Ok(())
+            let recipients = signal_recipients(&backend.client, &inst_id).await?;
+            enqueue_signal(
+                backend.provider.pool(),
+                backend.control.schema,
+                &recipients,
+                event_name,
+                data,
+            )
+            .await
         })
     })
 }
@@ -700,28 +715,110 @@ mod tests {
     use super::*;
     use crate::types::worker_provider_config;
 
-    #[pg_test]
-    fn rolled_back_submission_id_is_retried() {
-        const SCHEMA: &str = "quota_reservation_test";
-        const ROLLED_BACK: &str = "c4270001";
-        const LOCAL_COLLISION: &str = "c4270002";
-        const AVAILABLE: &str = "c4270003";
+    fn isolated_provider(schema: &str) -> (duroxide_pg::PostgresProvider, sqlx::PgConnection) {
         let admin = Spi::get_one::<String>("SELECT current_user::text")
             .unwrap()
             .unwrap();
         let database = Spi::get_one::<String>("SELECT current_database()::text")
             .unwrap()
             .unwrap();
-        let owner = unsafe { pg_sys::GetUserId().to_u32() };
         let rt = get_client_runtime();
         let mut url = url::Url::parse(&postgres_connection_string()).unwrap();
         url.set_username(&admin).unwrap();
         url.set_path(&database);
         let provider = rt
             .block_on(duroxide_pg::PostgresProvider::new_with_config(
-                worker_provider_config(url.as_str(), SCHEMA),
+                worker_provider_config(url.as_str(), schema),
             ))
             .unwrap();
+        let caller = rt.block_on(crate::origin::metadata_test_connection(&admin, &database));
+        (provider, caller)
+    }
+
+    #[pg_test]
+    fn signal_batch_is_atomic_and_visible_with_its_start() {
+        const SCHEMA: &str = "signal_batch_test";
+        let rt = get_client_runtime();
+        let (provider, mut caller) = isolated_provider(SCHEMA);
+        let pool = provider.pool();
+        PendingSubmission {
+            transaction: Some(rt.block_on(pool.begin()).unwrap()),
+            schema: SCHEMA,
+            instance_id: "root".into(),
+        }
+        .enqueue("signal-test", "start")
+        .unwrap();
+
+        rt.block_on(async {
+            // Fail the last copy, after the root's two inserts.
+            sqlx::query(
+                "ALTER TABLE signal_batch_test.orchestrator_queue ADD CONSTRAINT reject_child_queue
+                 CHECK (instance_id <> 'child' OR NOT (work_item::jsonb ? 'QueueMessage'))",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+            let recipients = ["root".to_owned(), "child".to_owned()];
+            let error = enqueue_signal(pool, SCHEMA, &recipients, "go", "failed")
+                .await
+                .unwrap_err();
+            assert!(error.contains("reject_child_queue"), "{error}");
+            let remaining: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM signal_batch_test.orchestrator_queue",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(remaining, 1);
+
+            // Put both events at the exact fetch cutoff for the start tick,
+            // without relying on the client finishing in that millisecond.
+            let cutoff: i64 = sqlx::query_scalar(
+                "SELECT floor(extract(epoch FROM visible_at) * 1000)::bigint
+                 FROM signal_batch_test.orchestrator_queue",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            enqueue_signal(pool, SCHEMA, &recipients[..1], "go", "sent")
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE signal_batch_test.orchestrator_queue SET visible_at = to_timestamp($1::bigint / 1000.0)
+                 WHERE NOT (work_item::jsonb ? 'StartOrchestration')",
+            )
+            .bind(cutoff)
+            .execute(pool)
+            .await
+            .unwrap();
+            let messages: serde_json::Value = sqlx::query_scalar(
+                "SELECT out_messages FROM signal_batch_test.fetch_orchestration_item($1, 30000)",
+            )
+            .bind(cutoff)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(messages[0]["StartOrchestration"]["input"], "start");
+            assert_eq!(messages[1]["ExternalRaised"]["data"], "sent");
+            assert_eq!(messages[2]["QueueMessage"]["data"], "sent");
+            sqlx::query("DROP SCHEMA signal_batch_test CASCADE")
+                .execute(&mut caller)
+                .await
+                .unwrap();
+            pool.close().await;
+            caller.close().await.unwrap();
+        });
+    }
+
+    #[pg_test]
+    fn rolled_back_submission_id_is_retried() {
+        const SCHEMA: &str = "quota_reservation_test";
+        const ROLLED_BACK: &str = "c4270001";
+        const LOCAL_COLLISION: &str = "c4270002";
+        const AVAILABLE: &str = "c4270003";
+        let owner = unsafe { pg_sys::GetUserId().to_u32() };
+        let rt = get_client_runtime();
+        let (provider, mut caller) = isolated_provider(SCHEMA);
         let pool = provider.pool();
         rt.block_on(
             sqlx::query(
@@ -731,8 +828,6 @@ mod tests {
             .execute(pool),
         )
         .unwrap();
-        let mut caller = rt.block_on(crate::origin::metadata_test_connection(&admin, &database));
-
         let insert = "INSERT INTO df.instances (id,root_node,submitted_by)
                       VALUES ($1,$1,$2::bigint::oid::regrole)
                       ON CONFLICT (id) DO NOTHING RETURNING id";
