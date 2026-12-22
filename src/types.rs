@@ -379,6 +379,13 @@ async fn connect_as_user_with_application_name(
         options = options.host(&host);
     }
 
+    // Aborting an activity drops its dedicated connection. Without socket
+    // checks PostgreSQL can finish a long statement before noticing the EOF.
+    #[cfg(not(feature = "pg13"))]
+    if application_name == WORKER_WORKFLOW_SQL_APPLICATION_NAME {
+        options = options.options([("client_connection_check_interval", "1s")]);
+    }
+
     if !log_workflow_sql_enabled() {
         options = options.disable_statement_logging();
     }
