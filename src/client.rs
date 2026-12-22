@@ -95,6 +95,13 @@ async fn refresh_backend_control_state(
 /// Get or create the cached tokio runtime.
 fn get_client_runtime() -> &'static Runtime {
     CLIENT_RUNTIME.get_or_init(|| {
+        // Backends need only one provider connection. Set the limit once, not
+        // every time a cached client is replaced.
+        // SAFETY: The backend is single-threaded before this runtime starts
+        // its blocking pool, which can read the environment.
+        unsafe {
+            std::env::set_var("DUROXIDE_PG_POOL_MAX", "1");
+        }
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -137,19 +144,7 @@ where
     if !has_client {
         // Need to create a new client
         let schema = control.schema;
-        let provider = rt.block_on(async {
-            // Limit backend provider to 1 connection — backends need minimal
-            // duroxide access (start/cancel/signal and quota checks).
-            //
-            // SAFETY: Each PostgreSQL backend is a separate process (fork model).
-            // This code runs in a single-threaded tokio runtime with no worker
-            // threads. No concurrent thread can be reading env simultaneously.
-            unsafe {
-                std::env::set_var("DUROXIDE_PG_POOL_MAX", "1");
-            }
-
-            new_backend_provider(&pg_conn_str, schema).await
-        })?;
+        let provider = rt.block_on(new_backend_provider(&pg_conn_str, schema))?;
 
         DUROXIDE_CLIENT.with(|cell| {
             *cell.borrow_mut() = Some(BackendClient {
