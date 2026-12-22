@@ -80,18 +80,31 @@ def psql(query, variables):
 
 
 def cancel_instances(variables):
-    responses = json.loads(psql(
-        "SELECT coalesce(json_agg(json_build_object('id', id, 'result', "
-        "df.cancel(id, 'Benchmark stopped'))), '[]'::json) FROM df.instances "
-        "WHERE label = :'run_label' AND lower(status) IN ('pending', 'running');", variables,
-    ))
-    remaining = json.loads(psql(
+    active = (
         "SELECT coalesce(json_agg(id), '[]'::json) FROM df.instances "
-        "WHERE label = :'run_label' AND lower(status) IN ('pending', 'running');", variables,
-    ))
-    # psql raises on current builds. Older servers return hand-off failures as text.
-    if remaining or any(response["result"].startswith("Failed to cancel:") for response in responses):
-        raise RuntimeError(f"Benchmark cancellation failed: responses={responses}, active_instances={remaining}")
+        "WHERE label = :'run_label' AND lower(status) IN ('pending', 'running');"
+    )
+    failures = {}
+    for instance in json.loads(psql(active, variables)):
+        # Separate transactions keep a later SQL error from rolling back a
+        # previous cancellation or preventing cleanup of the remaining runs.
+        try:
+            result = psql(
+                "SELECT df.cancel(id, 'Benchmark stopped') FROM df.instances "
+                "WHERE label = :'run_label' AND id = :'cancel_id' AND lower(status) IN ('pending', 'running');",
+                {**variables, "cancel_id": instance},
+            )
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            failures[instance] = str(error)
+        else:
+            if result.startswith("Failed to cancel:"):  # Legacy servers returned failures as text.
+                failures[instance] = result
+    try:
+        remaining = json.loads(psql(active, variables))
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+        raise RuntimeError(f"Benchmark cancellation failed: failures={failures}, verification={error}") from error
+    if remaining or failures:
+        raise RuntimeError(f"Benchmark cancellation failed: failures={failures}, active_instances={remaining}")
 
 
 def git_output(*arguments):
