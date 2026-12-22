@@ -141,7 +141,6 @@ pub extern "C-unwind" fn duroxide_worker_main(_arg: pg_sys::Datum) {
 /// Run the duroxide runtime with proper shutdown handling
 async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
     const INIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-    const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     // Paced so that a persistently mismatching epoch cannot spin on full runtime
     // initialization (migrations, provider construction, dispatcher startup).
     const STALE_RUNTIME_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -198,6 +197,10 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
     };
 
     let mut readiness_retry_interval = INIT_RETRY_INTERVAL;
+    // Runtime replacement must not postpone a pending scan. Don't make a
+    // restarted worker wait out a long idle interval before its first pass.
+    let mut next_reconcile =
+        tokio::time::Instant::now() + get_reconcile_interval().min(Duration::from_secs(60));
     loop {
         if is_shutdown_requested() {
             log!("pg_durable: shutdown requested, exiting");
@@ -308,7 +311,7 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             duroxide_runtime,
             duroxide_store,
             heartbeat_interval,
-            SHUTDOWN_CHECK_INTERVAL,
+            &mut next_reconcile,
             epoch_id.as_deref(),
         )
         .await;
@@ -1256,7 +1259,7 @@ async fn run_until_extension_dropped_or_shutdown(
     duroxide_runtime: Arc<runtime::Runtime>,
     duroxide_store: Arc<PostgresProvider>,
     drop_poll_interval: Duration,
-    shutdown_check_interval: Duration,
+    next_reconcile: &mut tokio::time::Instant,
     epoch_id: Option<&str>,
 ) {
     log!("pg_durable: processing durable functions...");
@@ -1274,21 +1277,12 @@ async fn run_until_extension_dropped_or_shutdown(
     let mut drop_check = tokio::time::interval(drop_poll_interval);
     drop_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    // reconcile_interval=0 disables the sweep; the tick is then gated off, but
-    // interval_at still needs a positive period, so fall back to 1h.
+    const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     let reconcile_interval = get_reconcile_interval();
-    let reconcile_enabled = !reconcile_interval.is_zero();
-    let effective_reconcile_interval = if reconcile_interval.is_zero() {
-        Duration::from_secs(60 * 60)
-    } else {
-        reconcile_interval
-    };
-    let reconcile_check = tokio::time::sleep(effective_reconcile_interval);
-    tokio::pin!(reconcile_check);
 
     'processing: loop {
         tokio::select! {
-            _ = tokio::time::sleep(shutdown_check_interval) => {
+            _ = tokio::time::sleep(SHUTDOWN_CHECK_INTERVAL) => {
                 // is_shutdown_requested reads a volatile atomic; no spawn_blocking needed.
                 if is_shutdown_requested() {
                     log!("pg_durable: shutdown signal received");
@@ -1305,7 +1299,7 @@ async fn run_until_extension_dropped_or_shutdown(
                     break;
                 }
             }
-            _ = &mut reconcile_check, if reconcile_enabled => {
+            _ = tokio::time::sleep_until(*next_reconcile), if !reconcile_interval.is_zero() => {
                 let maintenance = async {
                 let retention_days = get_retention_days();
                 let schema = match resolve_duroxide_schema_pool(maintenance_pool).await {
@@ -1401,8 +1395,8 @@ async fn run_until_extension_dropped_or_shutdown(
                 loop {
                     tokio::select! {
                         more = &mut maintenance => {
-                            reconcile_check.as_mut().reset(tokio::time::Instant::now()
-                                + if more { MAINTENANCE_CONTINUATION_DELAY } else { effective_reconcile_interval });
+                            *next_reconcile = tokio::time::Instant::now()
+                                + if more { MAINTENANCE_CONTINUATION_DELAY } else { reconcile_interval };
                             break;
                         },
                         _ = wait_for_shutdown() => break 'processing,
