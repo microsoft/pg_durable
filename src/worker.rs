@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use duroxide::runtime;
-use duroxide::{Client, ClientError, InstanceFilter};
+use duroxide::{Client, InstanceFilter};
 use duroxide_pg::PostgresProvider;
 use tracing_subscriber::EnvFilter;
 
@@ -1202,6 +1202,17 @@ struct ControlRetentionPage {
     limit: i64,
 }
 
+async fn begin_engine_retirement(
+    pool: &sqlx::PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
+    crate::origin::configure_metadata_transaction(&mut tx).await?;
+    Ok(tx)
+}
+
 async fn retire_control_instances(
     pool: &sqlx::PgPool,
     schema: &str,
@@ -1212,11 +1223,7 @@ async fn retire_control_instances(
         after_id: None,
         limit: RETENTION_LOCK_BUDGET,
     });
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *tx)
-        .await?;
-    crate::origin::configure_metadata_transaction(&mut tx).await?;
+    let mut tx = begin_engine_retirement(pool).await?;
     let ids = select_expired_instance_ids_tx(
         &mut tx,
         retention_days,
@@ -1368,7 +1375,7 @@ async fn run_until_extension_dropped_or_shutdown(
                 pending.legacy = !legacy_cursor.is_empty(); }
 
                     if pending.origins { match sweep_registered_origins(
-                        maintenance_pool, &client, &router, &schema, retention_days, &mut origin_cursor,
+                        maintenance_pool, &router, &schema, retention_days, &mut origin_cursor,
                     ).await {
                         Ok(more) => pending.origins = more,
                         Err(error) => { pending.origins = false; origin_cursor = OriginRetentionCursor::default(); log!("pg_durable: origin retention failed: {error}"); },
@@ -1517,6 +1524,7 @@ impl OriginRetentionCursor {
 #[derive(sqlx::FromRow)]
 struct OriginRetentionCandidate {
     id: String,
+    xmin: String,
     terminal_rank: i64,
     expired_by_age: bool,
 }
@@ -1534,7 +1542,7 @@ async fn retire_origin_candidates<Retire, Retired>(
     mut retire: Retire,
 ) -> Result<(), String>
 where
-    Retire: FnMut(String) -> Retired,
+    Retire: FnMut(OriginRetentionCandidate) -> Retired,
     Retired: std::future::Future<Output = Result<(), String>>,
 {
     if candidates.is_empty() {
@@ -1543,7 +1551,7 @@ where
     for candidate in candidates {
         *after_id = Some(candidate.id.clone());
         if candidate.is_expired(max_keep) {
-            retire(candidate.id).await?;
+            retire(candidate).await?;
         }
     }
     Ok(())
@@ -1551,7 +1559,6 @@ where
 
 async fn sweep_registered_origins(
     pool: &sqlx::PgPool,
-    client: &Client,
     router: &Router,
     schema: &str,
     retention_days: i32,
@@ -1591,7 +1598,6 @@ async fn sweep_registered_origins(
             let result = retire_origin_instances(
                 &route.pool,
                 pool,
-                client,
                 schema,
                 &origin,
                 retention_days,
@@ -1615,7 +1621,6 @@ async fn sweep_registered_origins(
 async fn retire_origin_instances(
     pool: &sqlx::PgPool,
     control: &sqlx::PgPool,
-    client: &Client,
     schema: &str,
     origin: &Origin,
     retention_days: i32,
@@ -1639,8 +1644,8 @@ async fn retire_origin_instances(
         candidates,
         after_id,
         TERMINAL_INSTANCE_MAX_KEEP,
-        |local_id| async move {
-            let engine_id = origin.engine_id(&local_id);
+        |candidate| async move {
+            let engine_id = origin.engine_id(&candidate.id);
             if origin_local_id(origin, &engine_id).is_none() {
                 return Ok(());
             }
@@ -1649,31 +1654,21 @@ async fn retire_origin_instances(
             let mut tx = crate::origin::begin_metadata(pool, Some(origin))
                 .await
                 .map_err(|error| error.to_string())?;
-            let locked = sqlx::query(
-                "SELECT id FROM df.instances
-                 WHERE id OPERATOR(pg_catalog.=) $1
-                   AND status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled'])
-                 FOR UPDATE SKIP LOCKED",
-            )
-            .bind(&local_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|error| error.to_string())?;
-            if locked.is_none() {
+            if !lock_origin_candidate(&mut tx, &candidate)
+                .await
+                .map_err(|error| error.to_string())?
+            {
                 return tx.commit().await.map_err(|error| error.to_string());
             }
-            let retired = match client.delete_instance(&engine_id, false).await {
-                Ok(_) => true,
-                Err(ClientError::InstanceNotFound { .. }) => {
-                    origin_root_absent(control, schema, &engine_id)
-                        .await
-                        .map_err(|error| format!("check queued origin work: {error}"))?
-                }
-                Err(ClientError::InstanceStillRunning { .. }) => false,
-                Err(error) => return Err(format!("retire origin engine record: {error}")),
-            };
-            if retired {
-                delete_expired_instances_tx(&mut tx, &[local_id])
+            let mut engine = begin_engine_retirement(control)
+                .await
+                .map_err(|error| error.to_string())?;
+            let retired = retire_engine_records(&mut engine, schema, &[engine_id])
+                .await
+                .map_err(|error| format!("retire origin engine record: {error}"))?;
+            engine.commit().await.map_err(|error| error.to_string())?;
+            if !retired.is_empty() {
+                delete_expired_instances_tx(&mut tx, &[candidate.id])
                     .await
                     .map_err(|error| error.to_string())?;
             }
@@ -1687,28 +1682,24 @@ async fn retire_origin_instances(
     Ok(())
 }
 
-/// A first dispatch can turn a queued start into an instance after the
-/// client's lookup. Check both states in the same control snapshot.
-async fn origin_root_absent(
-    control: &sqlx::PgPool,
-    schema: &str,
-    engine_id: &str,
+/// Selection and locking are separate satellite transactions. A replacement
+/// or a new termination time invalidates the earlier retention decision.
+async fn lock_origin_candidate(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    candidate: &OriginRetentionCandidate,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = control.begin().await?;
-    crate::origin::configure_metadata_transaction(&mut tx).await?;
-    let absent = sqlx::query_scalar(&format!(
-        "SELECT NOT EXISTS (SELECT FROM {schema}.instances
-                           WHERE instance_id OPERATOR(pg_catalog.=) $1)
-            AND NOT EXISTS (SELECT FROM {schema}.orchestrator_queue
-                           WHERE instance_id OPERATOR(pg_catalog.=) $1)
-            AND NOT EXISTS (SELECT FROM {schema}.instance_locks
-                           WHERE instance_id OPERATOR(pg_catalog.=) $1)"
-    ))
-    .bind(engine_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(absent)
+    Ok(sqlx::query(
+        "SELECT id FROM df.instances
+         WHERE id OPERATOR(pg_catalog.=) $1
+           AND xmin::pg_catalog.text OPERATOR(pg_catalog.=) $2
+           AND status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled'])
+         FOR UPDATE SKIP LOCKED",
+    )
+    .bind(&candidate.id)
+    .bind(&candidate.xmin)
+    .fetch_optional(&mut **tx)
+    .await?
+    .is_some())
 }
 
 async fn origin_retention_candidates(
@@ -1727,7 +1718,8 @@ async fn origin_retention_candidates(
             ORDER BY COALESCE(completed_at, created_at) DESC NULLS LAST, id DESC
             LIMIT $4
         )
-        SELECT i.id, ($4::pg_catalog.int8 OPERATOR(pg_catalog.+) 1) AS terminal_rank,
+        SELECT i.id, i.xmin::pg_catalog.text AS xmin,
+            ($4::pg_catalog.int8 OPERATOR(pg_catalog.+) 1) AS terminal_rank,
             false AS expired_by_age
         FROM df.instances i
         WHERE i.status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled'])
@@ -2826,9 +2818,6 @@ mod tests {
                     .execute(&mut connection).await.unwrap();
                 sqlx::query(&format!("INSERT INTO maintenance_candidate_test.{table}(instance_id) VALUES ('quota-guard')"))
                     .execute(&mut connection).await.unwrap();
-                if matches!(table, "instances" | "orchestrator_queue" | "instance_locks") {
-                    assert!(!origin_root_absent(&pool,"maintenance_candidate_test","quota-guard").await.unwrap());
-                }
                 assert!(!cleanup_submissions(&pool, "maintenance_candidate_test", &mut submission_cursor).await.unwrap());
                 let count: i64 = sqlx::query_scalar("SELECT count(*) FROM maintenance_candidate_test._submissions")
                     .fetch_one(&mut connection).await.unwrap();
@@ -2840,7 +2829,6 @@ mod tests {
                     .fetch_one(&mut connection).await.unwrap();
                 assert_eq!(count, 0);
             }
-            assert!(origin_root_absent(&pool,"maintenance_candidate_test","quota-guard").await.unwrap());
 
             let removed = Origin { database_oid: u32::MAX, installation_id: uuid::Uuid::from_u128(9) };
             sqlx::query("INSERT INTO maintenance_candidate_test._origins VALUES ($1,$2)")
@@ -2910,6 +2898,18 @@ mod tests {
             let aged = origin_retention_candidates(&mut tx,30,None,12000,1000).await.unwrap();
             assert_eq!(aged.len(),1);
             assert_eq!(aged[0].id,"00002af8");
+            sqlx::raw_sql(
+                "SAVEPOINT revised;
+                 UPDATE df.instances SET completed_at=now() WHERE id='00002af8';
+                 DELETE FROM df.instances WHERE id='00000001';
+                 INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
+                 VALUES ('00000001','00000000',current_user::regrole,'completed',now(),now());"
+            ).execute(&mut *tx).await.unwrap();
+            assert!(!lock_origin_candidate(&mut tx,&aged[0]).await.unwrap(),"changed completion");
+            assert!(!lock_origin_candidate(&mut tx,&page[0]).await.unwrap(),"replaced ID");
+            sqlx::query("ROLLBACK TO revised").execute(&mut *tx).await.unwrap();
+            assert!(lock_origin_candidate(&mut tx,&aged[0]).await.unwrap());
+            assert!(lock_origin_candidate(&mut tx,&page[0]).await.unwrap());
             tx.rollback().await.unwrap();
             connection.close().await.unwrap();
         });
@@ -3269,6 +3269,7 @@ mod tests {
                             ..=RECLAIM_BATCH + 1)
                             .map(|index| OriginRetentionCandidate {
                                 id: format!("{index:08x}"),
+                                xmin: "1".into(),
                                 terminal_rank: i64::from(RECLAIM_BATCH + 2 - index),
                                 expired_by_age: true,
                             })
@@ -3278,19 +3279,21 @@ mod tests {
                             .take(RECLAIM_BATCH as usize)
                             .collect();
                         assert!(candidates.len() <= RECLAIM_BATCH as usize);
-                        let _ = retire_origin_candidates(candidates, &mut after_id, 10, |id| {
-                            attempts.push(id.clone());
-                            let result = if id == "00000000" {
-                                Err("engine state undecidable".to_string())
-                            } else {
-                                if id == target {
-                                    deleted.push(id);
-                                }
-                                Ok(())
-                            };
-                            std::future::ready(result)
-                        })
-                        .await;
+                        let _ =
+                            retire_origin_candidates(candidates, &mut after_id, 10, |candidate| {
+                                let id = candidate.id;
+                                attempts.push(id.clone());
+                                let result = if id == "00000000" {
+                                    Err("engine state undecidable".to_string())
+                                } else {
+                                    if id == target {
+                                        deleted.push(id);
+                                    }
+                                    Ok(())
+                                };
+                                std::future::ready(result)
+                            })
+                            .await;
                         passes += 1;
                         assert!(
                             passes <= 3,
@@ -3317,6 +3320,7 @@ mod tests {
                 let mut after_id = None;
                 let candidates = vec![OriginRetentionCandidate {
                     id: "00000001".to_string(),
+                    xmin: "1".into(),
                     terminal_rank: 1,
                     expired_by_age: true,
                 }];
@@ -3345,12 +3349,13 @@ mod tests {
                     .filter(|id| Some(*id) > cursor.after_id.as_deref())
                     .map(|id| OriginRetentionCandidate {
                         id: id.to_string(),
+                        xmin: "1".into(),
                         terminal_rank: 1,
                         expired_by_age: true,
                     })
                     .collect();
-                retire_origin_candidates(candidates, &mut cursor.after_id, 10, |id| {
-                    retired.push(id);
+                retire_origin_candidates(candidates, &mut cursor.after_id, 10, |candidate| {
+                    retired.push(candidate.id);
                     std::future::ready(Ok(()))
                 })
                 .await
@@ -3383,11 +3388,12 @@ mod tests {
                 assert!(cursor.enter(origin));
                 let candidates = vec![OriginRetentionCandidate {
                     id: "00000001".to_string(),
+                    xmin: "1".into(),
                     terminal_rank: 1,
                     expired_by_age: true,
                 }];
-                retire_origin_candidates(candidates, &mut cursor.after_id, 10, |id| {
-                    retired.push(id);
+                retire_origin_candidates(candidates, &mut cursor.after_id, 10, |candidate| {
+                    retired.push(candidate.id);
                     std::future::ready(Ok(()))
                 })
                 .await
@@ -3408,6 +3414,7 @@ mod tests {
                     .map(
                         |(index, (terminal_rank, expired_by_age))| OriginRetentionCandidate {
                             id: format!("{index:08x}"),
+                            xmin: "1".into(),
                             terminal_rank,
                             expired_by_age,
                         },
@@ -3415,8 +3422,8 @@ mod tests {
                     .collect();
                 let mut after_id = None;
                 let mut retired = Vec::new();
-                retire_origin_candidates(candidates, &mut after_id, 10, |id| {
-                    retired.push(id);
+                retire_origin_candidates(candidates, &mut after_id, 10, |candidate| {
+                    retired.push(candidate.id);
                     std::future::ready(Ok(()))
                 })
                 .await
@@ -3480,6 +3487,7 @@ mod tests {
                                 let candidates: Vec<_> = (1..=count)
                                     .map(|n| OriginRetentionCandidate {
                                         id: format!("{n:08x}"),
+                                        xmin: "1".into(),
                                         terminal_rank: 1,
                                         expired_by_age: true,
                                     })
