@@ -296,6 +296,34 @@ END $multi$;
 
 DROP TABLE _multi_state;
 
+-- Local rows are visible before the engine registers them at first dispatch.
+BEGIN;
+INSERT INTO df.instances (id, root_node, submitted_by, label)
+VALUES ('f0456001', 'f0456001', current_user::regrole, 'awaiting-dispatch'),
+       ('f0456002', 'f0456002', current_user::regrole, 'awaiting-dispatch');
+DO $$
+DECLARE
+    first_page RECORD;
+    second_page RECORD;
+BEGIN
+    IF (SELECT count(*) FROM df.list_instances('pending', 100)
+        WHERE label = 'awaiting-dispatch' AND function_name IS NULL
+            AND execution_count IS NULL AND output IS NULL) <> 2 THEN
+        RAISE EXCEPTION 'TEST FAILED: missing basic listing before dispatch';
+    END IF;
+    SELECT * INTO STRICT first_page FROM df.list_instances('pending', 1, 'awaiting-dispatch');
+    IF first_page.instance_id <> 'f0456001' OR first_page.next_cursor IS NULL
+        OR first_page.function_name IS NOT NULL OR first_page.execution_count IS NOT NULL
+        OR first_page.output IS NOT NULL THEN
+        RAISE EXCEPTION 'TEST FAILED: missing pending page metadata: %', first_page;
+    END IF;
+    SELECT * INTO STRICT second_page FROM df.list_instances('pending', 1, 'awaiting-dispatch', first_page.next_cursor);
+    IF second_page.instance_id <> 'f0456002' OR second_page.next_cursor IS NOT NULL THEN
+        RAISE EXCEPTION 'TEST FAILED: pending cursor lost its final page: %', second_page;
+    END IF;
+END $$;
+ROLLBACK;
+
 -- === Test: PR4 — label_filter, timestamps, and keyset pagination (issues #87/#146) ===
 -- Start five instances that all share one label ('pr4-page') so the label filter
 -- scopes df.list_instances() to exactly this set, independent of any other

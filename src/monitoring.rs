@@ -149,11 +149,8 @@ fn enforce_list_instances_limit(limit_count: i32) {
 /// KEEP IN SYNC: we read the function's `instance_id`, `orchestration_name`,
 /// `current_execution_id`, and `output` OUT columns; if duroxide-pg renames them
 /// this query must follow (grep the duroxide-pg migrations for "get_instance_info").
-/// LATERAL drops ids the function returns no row for (instances not yet known to
-/// duroxide), so the caller skips them — matching the prior per-instance
-/// skip-on-error behavior and df.instance_info(), which returns nothing for an
-/// instance duroxide does not (yet) know about. Both failure paths warn rather
-/// than fail the listing, so a silently-empty result is diagnosable.
+/// LATERAL drops ids the function returns no row for. The listing still emits
+/// those local rows, with NULLs for the missing engine fields.
 ///
 /// `provider_schema` is a trusted config value (see backend_duroxide_schema), so
 /// format! interpolation of the schema name is safe; ids are bound as a text[]
@@ -191,11 +188,6 @@ fn fetch_instance_info_map(
             .await
         {
             Ok(p) => p,
-            // A connection failure (e.g. duroxide store unreachable on a freshly
-            // initialized database) yields no duroxide info — every instance is
-            // skipped by the caller, matching the previous provider-failure
-            // behavior. Warn so a silently-empty result is diagnosable rather than
-            // looking like "no instances".
             Err(e) => {
                 pgrx::warning!("df.list_instances: could not connect to duroxide store: {e}");
                 return HashMap::new();
@@ -215,10 +207,6 @@ fn fetch_instance_info_map(
             .await
         {
             Ok(rows) => rows,
-            // Best-effort: a duroxide lookup failure must not fail the whole
-            // listing (consistent with the other df monitoring functions), but
-            // surface it as a warning so a silently-empty result is diagnosable
-            // rather than looking like "no instances".
             Err(e) => {
                 pgrx::warning!("df.list_instances: duroxide instance-info lookup failed: {e}");
                 Vec::new()
@@ -245,6 +233,13 @@ fn local_instance_info_map(
             ))
         })
         .collect()
+}
+
+fn list_engine_fields(
+    info: Option<(String, i64, Option<String>)>,
+) -> (Option<String>, Option<i64>, Option<String>) {
+    info.map(|(name, count, output)| (Some(name), Some(count), output))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -312,9 +307,9 @@ pub fn list_instances(
     (
         name!(instance_id, String),
         name!(label, Option<String>),
-        name!(function_name, String),
+        name!(function_name, Option<String>),
         name!(status, String),
-        name!(execution_count, i64),
+        name!(execution_count, Option<i64>),
         name!(output, Option<String>),
     ),
 > {
@@ -363,19 +358,13 @@ pub fn list_instances(
     };
     let mut info_by_id = fetch_instance_info_map(&ids, &pg_conn_str, provider_schema);
 
-    // Reassemble in df.instances order (created_at DESC). Instances with no
-    // corresponding duroxide row are intentionally skipped — same as the prior
-    // per-instance skip-on-error behavior, and consistent with df.instance_info(),
-    // which returns nothing for an instance duroxide does not (yet) know about. id
-    // is unique in df.instances, so remove() (a move, not a clone) is safe.
-    let results: Vec<(String, Option<String>, String, String, i64, Option<String>)> =
-        user_instances
-            .into_iter()
-            .filter_map(|(id, label, df_status)| {
-                let (function_name, execution_count, output) = info_by_id.remove(&id)?;
-                Some((id, label, function_name, df_status, execution_count, output))
-            })
-            .collect();
+    let results = user_instances
+        .into_iter()
+        .map(move |(id, label, df_status)| {
+            let (function_name, execution_count, output) =
+                list_engine_fields(info_by_id.remove(&id));
+            (id, label, function_name, df_status, execution_count, output)
+        });
 
     TableIterator::new(results)
 }
@@ -418,9 +407,9 @@ pub fn list_instances_paged(
     (
         name!(instance_id, String),
         name!(label, Option<String>),
-        name!(function_name, String),
+        name!(function_name, Option<String>),
         name!(status, String),
-        name!(execution_count, i64),
+        name!(execution_count, Option<i64>),
         name!(output, Option<String>),
         name!(created_at, TimestampWithTimeZone),
         name!(completed_at, Option<TimestampWithTimeZone>),
@@ -559,10 +548,8 @@ pub fn list_instances_paged(
     });
 
     // Detect a further page from the extra row, then trim back to the page size.
-    // next_cursor is computed over the df.instances ordering (the authoritative,
-    // RLS-filtered set), independent of whether the duroxide lookup below skips
-    // any row — so the cursor always advances correctly even when a row is
-    // skipped. It is NULL when no further page exists.
+    // The RLS-filtered local rows define both the page and its cursor, even
+    // before the engine has dispatched any of the instances on this page.
     let has_more = user_instances.len() > limit_count as usize;
     user_instances.truncate(limit_count as usize);
     let next_cursor: Option<String> = if has_more {
@@ -588,46 +575,23 @@ pub fn list_instances_paged(
     };
     let mut info_by_id = fetch_instance_info_map(&ids, &pg_conn_str, provider_schema);
 
-    // Reassemble in df.instances order (created_at DESC, id ASC). Instances with
-    // no corresponding duroxide row are intentionally skipped — same as the prior
-    // per-instance skip-on-error behavior, and consistent with df.instance_info(),
-    // which returns nothing for an instance duroxide does not (yet) know about. id
-    // is unique in df.instances, so remove() (a move, not a clone) is safe.
-    //
-    // next_cursor is the same page-level value on every row (NULL on the last
-    // page). Known limitation: if every row on a non-final page is skipped here,
-    // the page returns zero rows and the caller cannot read next_cursor; in
-    // practice instances are registered with duroxide at df.start() time, so this
-    // only affects a brief start-up race window.
-    let results: Vec<(
-        String,
-        Option<String>,
-        String,
-        String,
-        i64,
-        Option<String>,
-        TimestampWithTimeZone,
-        Option<TimestampWithTimeZone>,
-        Option<String>,
-    )> = user_instances
-        .into_iter()
-        .filter_map(
-            |(id, label, df_status, created_at, completed_at, _cursor_ts)| {
-                let (function_name, execution_count, output) = info_by_id.remove(&id)?;
-                Some((
-                    id,
-                    label,
-                    function_name,
-                    df_status,
-                    execution_count,
-                    output,
-                    created_at,
-                    completed_at,
-                    next_cursor.clone(),
-                ))
-            },
-        )
-        .collect();
+    let results = user_instances.into_iter().map(
+        move |(id, label, df_status, created_at, completed_at, _cursor_ts)| {
+            let (function_name, execution_count, output) =
+                list_engine_fields(info_by_id.remove(&id));
+            (
+                id,
+                label,
+                function_name,
+                df_status,
+                execution_count,
+                output,
+                created_at,
+                completed_at,
+                next_cursor.clone(),
+            )
+        },
+    );
 
     TableIterator::new(results)
 }

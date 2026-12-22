@@ -673,7 +673,10 @@ FROM df.list_instances(NULL, 100, 'nightly-report');
 SELECT * FROM df.list_instances(NULL, 50, NULL, '323032362d...');
 ```
 
-> **Pagination note:** `next_cursor` is computed over `df.instances` (the authoritative, RLS-filtered set) independently of the per-row execution-metadata lookup, so it normally advances correctly. In a brief start-up window an instance can exist in `df.instances` before its execution metadata is queryable; such a row is omitted from the current page. Edge case: if *every* row of a non-final page is omitted this way, that page returns zero rows and you cannot read `next_cursor` (it is carried on each row) — retry shortly. A malformed `after_cursor` raises an error; always pass a `next_cursor` value back verbatim.
+Both overloads include local instances even before first dispatch, when the
+engine registers them. Missing engine metadata appears as `NULL` in
+`function_name`, `execution_count`, and `output`. It does not affect the cursor.
+Pass `next_cursor` back verbatim: a malformed `after_cursor` raises an error.
 
 ---
 
