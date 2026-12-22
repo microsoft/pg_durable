@@ -2614,6 +2614,8 @@ for at most one 1,000-candidate page, then other origins get a turn before a bus
 origin resumes. Only age-expired or excess-over-10,000 rows consume the retention
 candidate budget. Legacy orphan candidates exclude satellite roots and children
 in SQL before their bounded page is loaded into memory.
+The worker also discovers satellite installations from their submissions,
+even when the first workflow is cancelled before an activity starts.
 
 Metadata queries have server-side deadlines and satellite operations have a
 15-second overall deadline. The candidate limit bounds materialized rows, not

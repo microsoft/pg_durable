@@ -2339,6 +2339,31 @@ async fn cleanup_submissions(
     .fetch_all(&mut *tx)
     .await
     .map_err(|error| error.to_string())?;
+    // A first submission cancelled before activity dispatch never routes to
+    // its origin. Recover missing registrations from this bounded ledger page.
+    let mut databases = Vec::new();
+    let mut installations = Vec::new();
+    for id in &ids {
+        if let Some(origin) = Origin::from_engine_id(id)? {
+            databases.push(i64::from(origin.database_oid));
+            installations.push(origin.installation_id);
+        }
+    }
+    if !databases.is_empty() {
+        sqlx::query(&format!(
+            "INSERT INTO {schema}._origins (database_oid, installation_id)
+             SELECT DISTINCT database_oid, installation_id FROM ROWS FROM (
+                 pg_catalog.unnest($1::pg_catalog.int8[]),
+                 pg_catalog.unnest($2::pg_catalog.uuid[])
+             ) AS origins(database_oid, installation_id)
+             ON CONFLICT DO NOTHING"
+        ))
+        .bind(databases)
+        .bind(installations)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| format!("recover submission origins: {error}"))?;
+    }
     tx.commit().await.map_err(|error| error.to_string())?;
 
     let mut by_origin = BTreeMap::<Option<(u32, uuid::Uuid)>, Vec<String>>::new();

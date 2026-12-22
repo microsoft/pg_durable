@@ -131,6 +131,55 @@ BEGIN
     END LOOP;
 END $$;
 
+-- Deliver the first start and cancellation together. No activity can
+-- register this installation before the worker discovers the submission.
+CREATE FUNCTION public.e2e73_hold_first_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.instance_id LIKE TG_ARGV[0] THEN NEW.visible_at := now() + interval '1 day'; END IF;
+    RETURN NEW;
+END $$;
+DO $$
+BEGIN
+    EXECUTE format('CREATE TRIGGER e2e73_hold_first BEFORE INSERT ON %I.orchestrator_queue
+        FOR EACH ROW EXECUTE FUNCTION public.e2e73_hold_first_dispatch(%L)',
+        df.duroxide_schema(), 'pgdf-' || (SELECT oid FROM pg_database WHERE datname = '_e2e73_origin') || '-%');
+END $$;
+SELECT dblink_exec('_e2e73_origin', $remote$
+    INSERT INTO test_state VALUES ('first', df.start(df.wait_for_signal('never'), 'e2e73-held-first'));
+    DO $cancel$ BEGIN PERFORM df.cancel((SELECT local_id FROM test_state)); END $cancel$;
+$remote$);
+SELECT pg_temp.capture_ids('_e2e73_origin');
+DO $$
+DECLARE
+    first_id TEXT := (SELECT engine_id FROM _e2e73_ids);
+    released INT;
+BEGIN
+    EXECUTE format('DROP TRIGGER e2e73_hold_first ON %I.orchestrator_queue', df.duroxide_schema());
+    EXECUTE format('UPDATE %I.orchestrator_queue SET visible_at = now() WHERE instance_id = $1',
+        df.duroxide_schema()) USING first_id;
+    GET DIAGNOSTICS released = ROW_COUNT;
+    IF released <> 2 THEN RAISE EXCEPTION 'TEST FAILED: expected a queued start and cancellation'; END IF;
+END $$;
+DROP FUNCTION public.e2e73_hold_first_dispatch();
+SELECT pg_temp.wait_engine(engine_id, 'Failed') FROM _e2e73_ids;
+SELECT dblink_exec('_e2e73_origin', $remote$
+    UPDATE df.instances SET label = 'e2e73-first', completed_at = now() - interval '1 minute';
+$remote$);
+SELECT dblink_exec('_e2e73_origin', $remote$
+    DO $wait$ BEGIN
+        FOR attempt IN 1..300 LOOP
+            EXIT WHEN NOT EXISTS (SELECT FROM df.instances);
+            PERFORM pg_sleep(0.1);
+        END LOOP;
+        IF EXISTS (SELECT FROM df.instances) THEN
+            RAISE EXCEPTION 'TEST FAILED: a first cancellation was not discovered for retention';
+        END IF;
+    END $wait$;
+    DELETE FROM test_state;
+$remote$);
+SELECT pg_temp.assert_engine_gone(engine_id) FROM _e2e73_ids;
+DELETE FROM _e2e73_ids;
+
 SELECT dblink_exec('_e2e73_origin', $remote$
     INSERT INTO test_state VALUES ('completed', df.start('SELECT 73', 'e2e73-held-completed'));
     INSERT INTO test_state VALUES ('failed', df.start('SELECT 1 / 0', 'e2e73-held-failed'));
