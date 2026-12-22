@@ -2257,25 +2257,7 @@ async fn cleanup_submissions(
     .fetch_all(&mut *tx)
     .await
     .map_err(|error| error.to_string())?;
-    // Enqueue and the ledger row commit together; acknowledgment atomically
-    // replaces queued work with engine state. Neither gap is a cleanup window.
-    let no_work = [
-        "instances",
-        "executions",
-        "history",
-        "orchestrator_queue",
-        "worker_queue",
-        "instance_locks",
-    ]
-    .iter()
-    .map(|table| {
-        format!(
-            "NOT EXISTS (SELECT 1 FROM {schema}.{table} AS work
-             WHERE work.instance_id OPERATOR(pg_catalog.=) submission.instance_id)"
-        )
-    })
-    .collect::<Vec<_>>()
-    .join(" AND ");
+    let no_work = crate::client::no_engine_work_for_submission(schema);
     let retired: Vec<String> = sqlx::query_scalar(&format!(
         "SELECT submission.instance_id FROM {schema}._submissions AS submission
          WHERE submission.instance_id OPERATOR(pg_catalog.=) ANY($1::pg_catalog.text[])
