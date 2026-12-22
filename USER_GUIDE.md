@@ -263,6 +263,9 @@ even when `database` names a different SQL target. Consequences of the separate 
   contains only *committed* variables. A `df.setvar()` issued earlier in the
   caller's still-open transaction is invisible to it. Commit variables before
   calling, or pass values inline.
+- **The caller's snapshot matters too.** In `REPEATABLE READ` or `SERIALIZABLE`,
+  the caller can receive the ID but cannot see the new instance in its current
+  transaction. End that transaction before checking status or sending a signal.
 - **It costs an extra backend.** Each call opens (and closes) a PostgreSQL
   connection, so it counts against `max_connections`. pg_durable caps these
     extra loopback sessions **per database** using advisory admission locks and
@@ -285,6 +288,17 @@ even when `database` names a different SQL target. Consequences of the separate 
 executed as a single statement on an autocommit connection, so a plain
 `df.start()` there is already independent of any caller transaction; `'new'`
 would buy nothing and consume an extra backend.
+
+### Waiting for Completion
+
+Call `df.await_instance()` in a separate `READ COMMITTED` transaction after
+the start commits. With the default `'caller'` mode, the worker cannot run
+the workflow until you commit. Waiting in the same transaction will time out,
+and the error can roll back the start.
+
+In `REPEATABLE READ` or `SERIALIZABLE`, polling cannot see a status change
+committed after the transaction's snapshot. The wait can return a terminal
+status already visible in that snapshot, but it cannot observe a later one.
 
 ---
 
@@ -328,8 +342,8 @@ df.sql('SELECT 1') ~> df.sql('SELECT 2')
 | `df.wait_for_signal(name)` | Wait for external signal | `df.wait_for_signal('approval')` |
 | `df.wait_for_signal(name, timeout)` | Wait with timeout (seconds) | `df.wait_for_signal('approval', 3600)` |
 | `df.signal(id, name, data)` | Send signal to instance | `df.signal('a1b2', 'go', '{}')` |
-| `df.await_instance(id)` | Block until instance completes (default 30s timeout) | `df.await_instance('a1b2c3d4')` |
-| `df.await_instance(id, timeout)` | Block until instance completes with explicit timeout in seconds | `df.await_instance('a1b2c3d4', 60)` |
+| `df.await_instance(id)` | [Wait for a terminal status](#waiting-for-completion) after commit (default 30s timeout) | `df.await_instance('a1b2c3d4')` |
+| `df.await_instance(id, timeout)` | [Wait after commit](#waiting-for-completion) with an explicit timeout in seconds | `df.await_instance('a1b2c3d4', 60)` |
 
 ### Operators
 
@@ -2323,6 +2337,12 @@ Submission, signal and cancellation operations also retain their strict errors.
 
 `df.list_instances` has two overloads, selected by argument count: a **basic** form (0–2 args) returning 6 columns, and a **paginated** form (3–4 args) returning 9 columns (adding `created_at`, `completed_at`, `next_cursor`). To reach the paginated form, pass at least three arguments, using `NULL` for filters you want to skip.
 
+`df.start()` queues work. The engine registers the instance on first
+dispatch, not at submission. Until then, both overloads omit
+the instance, even if its row is visible in `df.instances`. This can last
+as long as the worker is down or backlogged. Use `df.status(id)` to check
+a known ID.
+
 ```sql
 -- Basic overload (6 columns: instance_id, label, function_name, status, execution_count, output)
 
@@ -2365,7 +2385,10 @@ FROM df.list_instances(NULL, 50, NULL, '323032362d...');
 
 Filters (`status_filter`, `label_filter`) are sticky across pages — keep passing the same filter values along with the cursor. The cursor is opaque; pass it back verbatim. A malformed cursor raises an error rather than silently restarting from page 1.
 
-> **Note:** `next_cursor` advances over `df.instances` independently of the per-row execution-metadata lookup. In a brief start-up window a freshly-submitted instance can appear in `df.instances` before its execution metadata is queryable and is omitted from that page; in the rare case where *every* row of a non-final page is omitted, the page returns zero rows (so `next_cursor` can't be read) — retry shortly.
+> **Note:** The cursor advances over `df.instances` before rows without
+> engine metadata are omitted. If every row on a page is omitted, the page
+> returns no rows and no `next_cursor`, even if more pages exist. Retry the
+> same page after the worker catches up.
 
 > **Page-size limit:** `limit_count` is capped by the `pg_durable.list_instances_max_limit` GUC (default `1000`). A request for more rows than the cap raises an error instead of being silently truncated — lower `limit_count` or use the paginated overload (`after_cursor`/`next_cursor`) for larger result sets. A superuser can raise the cap at runtime (`ALTER SYSTEM SET pg_durable.list_instances_max_limit = …; SELECT pg_reload_conf();`); by default ordinary callers cannot change it. See [docs/api-reference.md](docs/api-reference.md#pg_durablelist_instances_max_limit).
 

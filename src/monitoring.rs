@@ -596,9 +596,9 @@ pub fn list_instances_paged(
     //
     // next_cursor is the same page-level value on every row (NULL on the last
     // page). Known limitation: if every row on a non-final page is skipped here,
-    // the page returns zero rows and the caller cannot read next_cursor; in
-    // practice instances are registered with duroxide at df.start() time, so this
-    // only affects a brief start-up race window.
+    // the page returns zero rows and the caller cannot read next_cursor.
+    // df.start() enqueues work, but duroxide registers the instance only on
+    // first dispatch, so this gap can last as long as the worker is offline.
     let results: Vec<(
         String,
         Option<String>,

@@ -559,6 +559,12 @@ ROLLBACK;  -- the employees insert is undone; the durable function still runs
 
 An unrecognised value raises an error rather than falling back to the default.
 
+**Visibility:** In `REPEATABLE READ` or `SERIALIZABLE`, the caller's snapshot
+predates the commit of a `'new'` start. The caller receives the ID but cannot
+see that instance until it ends the transaction. For either mode, wait for
+completion with `df.await_instance()` in a separate `READ COMMITTED`
+transaction after the start commits. See [Waiting for Completion](../USER_GUIDE.md#waiting-for-completion).
+
 > **Note:** under `'new'` the separate session sees only *committed* rows, so
 > the captured `df.vars` snapshot excludes variables set earlier in the caller's
 > open transaction. Each admitted call also opens an extra backend connection,
@@ -673,7 +679,15 @@ FROM df.list_instances(NULL, 100, 'nightly-report');
 SELECT * FROM df.list_instances(NULL, 50, NULL, '323032362d...');
 ```
 
-> **Pagination note:** `next_cursor` is computed over `df.instances` (the authoritative, RLS-filtered set) independently of the per-row execution-metadata lookup, so it normally advances correctly. In a brief start-up window an instance can exist in `df.instances` before its execution metadata is queryable; such a row is omitted from the current page. Edge case: if *every* row of a non-final page is omitted this way, that page returns zero rows and you cannot read `next_cursor` (it is carried on each row) — retry shortly. A malformed `after_cursor` raises an error; always pass a `next_cursor` value back verbatim.
+> **Visibility:** Both overloads omit rows without engine metadata. `df.start()`
+> queues the work; the engine registers the instance on first dispatch. While
+> the worker is down or backlogged, check `df.status(id)` or query `df.instances`
+> directly for pending starts.
+>
+> **Pagination:** The cursor advances over `df.instances` before these omissions.
+> An empty page has no `next_cursor` even if more pages exist. Retry the same
+> page after dispatch. Pass cursors back verbatim; a malformed `after_cursor`
+> raises an error.
 
 ---
 
