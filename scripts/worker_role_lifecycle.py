@@ -129,15 +129,14 @@ def assert_write_blocked(cluster: Cluster, relation: str, application: str) -> N
     wait_for(cluster, f"SELECT EXISTS (SELECT {waiting});")
     pid, started = cluster.sql(
         f"SELECT a.pid, a.query_start {waiting} ORDER BY a.pid LIMIT 1;").split("|")
-    if relation == "df.instances":
-        # The terminal status activity must time out and be scheduled again
-        # without waiting for the transaction holding the lock to end.
-        wait_for(cluster,
-                 f"SELECT EXISTS (SELECT {waiting} AND a.query_start > {literal(started)}::timestamptz);")
+    if relation in ("df.instances", "df.nodes"):
+        # Observe a new attempt after the metadata deadline, before releasing
+        # the conflicting lock. The pool may reuse the same connection.
+        wait_for(cluster, f"SELECT EXISTS (SELECT {waiting} "
+                 f"AND a.query_start >= {literal(started)}::timestamptz + interval '1.5 seconds');")
         return
-    # Exercise a short DDL wait for a node write. Provider writes must still
-    # tolerate waits beyond the 1.5-second metadata deadline without a retry.
-    deadline = time.monotonic() + (0.5 if relation == "df.nodes" else 2)
+    # Provider writes must still tolerate waits beyond the metadata deadline.
+    deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
         require_equal(cluster.sql(
             f"SELECT EXISTS (SELECT {waiting} AND a.pid={int(pid)} "
@@ -152,13 +151,14 @@ def exercise_worker_lock_waits(cluster: Cluster) -> None:
         GRANT SELECT ON public.worker_lock_gate TO df_e2e_user;
         CREATE TABLE public.worker_lock_effects (test_name text, actor text);
         GRANT INSERT ON public.worker_lock_effects TO df_e2e_user;
-        CREATE FUNCTION public.worker_lock_activity(test_name text) RETURNS void
+        CREATE FUNCTION public.worker_lock_activity(test_name text) RETURNS text
         LANGUAGE plpgsql AS $$ BEGIN
             PERFORM pg_advisory_xact_lock(8231, 1);
             WHILE NOT (SELECT release_sql FROM public.worker_lock_gate) LOOP
                 PERFORM pg_sleep(0.05);
             END LOOP;
             INSERT INTO public.worker_lock_effects VALUES (test_name, current_user);
+            RETURN test_name;
         END $$;
     """)
     for relation, application in (
@@ -170,7 +170,7 @@ def exercise_worker_lock_waits(cluster: Cluster) -> None:
     ):
         previous_epoch = epoch(cluster)
         cluster.sql("UPDATE public.worker_lock_gate SET release_sql=false;")
-        query = literal(f"SELECT public.worker_lock_activity({literal(relation)})")
+        query = literal(f"SELECT public.worker_lock_activity({literal(relation)}) AS recorded")
         instance = cluster.sql(f"SELECT df.start({query});", role="df_e2e_user")
         wait_for(cluster, "SELECT EXISTS (SELECT FROM pg_locks "
                  "WHERE locktype='advisory' AND classid=8231 AND objid=1 AND granted);")
@@ -181,6 +181,9 @@ def exercise_worker_lock_waits(cluster: Cluster) -> None:
             assert_write_blocked(cluster, relation, application)
         cluster.sql("UPDATE public.worker_lock_gate SET release_sql=true;")
         wait_for(cluster, f"SELECT df.status({literal(instance)})='completed';")
+        require_equal(cluster.sql(
+            f"SELECT df.result({literal(instance)})::jsonb->'rows'->0->>'recorded';",
+            role="df_e2e_user"), relation)
         require_equal(epoch(cluster), previous_epoch)
         require_equal(cluster.sql(
             "SELECT count(*) > 0 AND bool_and(status='completed') FROM df.nodes "
