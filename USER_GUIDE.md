@@ -2657,12 +2657,13 @@ Notes:
 - In the control database, retention skips locked instances until a later pass.
   It waits for every known execution in the tree to finish and for queued
   work and dispatch locks to clear. An unused timer, such as a timeout
-  after a signal arrived, does not postpone removal of a finished workflow.
+  after a signal arrived, normally does not postpone removal.
   Each transaction takes at most 64 dispatch advisory locks, or
   `max_locks_per_transaction` if lower. A tree larger than that budget is
   checked on its own without those advisory locks. The worker locks unused
   timers without waiting and rechecks dispatch tokens. If a timer is already
-  claimed, the whole tree waits for a later pass. These checks do not rule
+  claimed or due within three minutes, the whole tree waits for a later
+  pass so dispatch can proceed. These checks do not rule
   out all concurrent dispatches. The worker deletes engine records and `df`
   rows in one transaction.
   A failed batch rolls back and is retried in smaller pages. The worker

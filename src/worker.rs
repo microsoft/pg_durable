@@ -2496,7 +2496,8 @@ async fn retire_engine_records_with_budget(
     .await?;
     if fitting == 0 && !tree.is_empty() {
         // Without advisory locks, a dispatcher can hold a timer row before
-        // its dispatch token is visible. Ignore only timers we can lock.
+        // its dispatch token is visible. Locking a due timer can stall the
+        // queue, so leave two minutes beyond the one-minute delete deadline.
         let all_locked: bool = sqlx::query_scalar(&format!(
             "WITH timers AS MATERIALIZED (
                  SELECT q.id FROM {schema}.orchestrator_queue q
@@ -2506,7 +2507,10 @@ async fn retire_engine_records_with_budget(
              ), locked AS (
                  SELECT q.id FROM {schema}.orchestrator_queue q
                  JOIN timers t ON t.id OPERATOR(pg_catalog.=) q.id
-                 WHERE q.lock_token IS NULL FOR UPDATE OF q SKIP LOCKED
+                 WHERE q.lock_token IS NULL
+                   AND q.visible_at OPERATOR(pg_catalog.>) (pg_catalog.clock_timestamp()
+                       OPERATOR(pg_catalog.+) pg_catalog.make_interval(mins => 3))
+                 FOR UPDATE OF q SKIP LOCKED
              )
              SELECT (SELECT pg_catalog.count(*) FROM timers)
                     OPERATOR(pg_catalog.=) (SELECT pg_catalog.count(*) FROM locked)"
@@ -3027,6 +3031,22 @@ mod tests {
                 assert!(deferred.is_empty(),"a claimed timer must defer the tree without waiting");
                 checks.rollback().await.unwrap();
                 sqlx::query("ROLLBACK TO timer_claim").execute(&mut *lock).await.unwrap();
+
+                for seconds in [0, 120] {
+                    sqlx::query("UPDATE retention_engine.orchestrator_queue
+                                 SET visible_at=clock_timestamp()+make_interval(secs=>$1)")
+                        .bind(f64::from(seconds)).execute(&pool).await.unwrap();
+                    let mut checks = pool.begin().await.unwrap();
+                    let due = retire_engine_records_with_budget(&mut checks,"retention_engine",&root,2).await.unwrap();
+                    assert!(due.is_empty(),"defer a timer due in {seconds}s");
+                    sqlx::query("SELECT id FROM retention_engine.orchestrator_queue
+                                 WHERE instance_id='grandchild' FOR UPDATE NOWAIT")
+                        .fetch_one(&mut *lock).await.unwrap();
+                    sqlx::query("ROLLBACK TO timer_claim").execute(&mut *lock).await.unwrap();
+                    checks.rollback().await.unwrap();
+                }
+                sqlx::query("UPDATE retention_engine.orchestrator_queue SET visible_at=now()+interval '1 day'")
+                    .execute(&pool).await.unwrap();
 
                 let count_locks = "SELECT count(*) FROM pg_catalog.pg_locks
                     WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted";
