@@ -1935,9 +1935,13 @@ At a loop restart, each recipient keeps its **oldest 100 unmatched messages
 across all signal names combined**. It discards newer unmatched messages
 beyond that limit, even if `df.signal()` returned `OK` for each one.
 
-If two parallel branches can wait on `approval`, each gets one copy.
+If two active parallel branches can wait on `approval`, each gets one copy.
 Their parent does not also get a copy for a later `approval` wait. All
 copies are enqueued in one transaction.
+
+Stop resending once the workflow passes a wait. A retry or a reply that
+arrives after a timeout can satisfy the next wait on that name. Use a
+unique name per decision or verify a decision ID in the payload.
 
 **Wait for the branch to start.** `df.join()` and `df.join3()` branches,
 `df.race()` branches, non-root loops and the bodies of `continue_on_failure`

@@ -43,7 +43,11 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   signal, `df.signal()` warns and still returns `OK`.
   At a loop restart, each recipient keeps the oldest 100 unmatched signals
   across all names and discards the rest, even after `OK`.
-  Already loaded graphs retain their original delivery behavior.
+  **Upgrade:** For newly loaded workflows, retries and signals that arrive
+  after a timeout can satisfy later waits, including later loop iterations.
+  Stop resending once the workflow passes the wait. Use a unique signal
+  name per decision or check an identifier in the payload. Already loaded
+  graphs retain their original delivery behavior.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
