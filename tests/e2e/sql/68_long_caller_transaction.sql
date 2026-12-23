@@ -250,13 +250,19 @@ BEGIN
 
     -- Prove the *timeout* path also runs, independent of our explicit kill:
     -- nothing else can terminate the second attempt, so a third, later
-    -- query_start can only appear once that attempt's own bounded
-    -- client-side query timeout elapsed and the orchestration rescheduled
+    -- query_start can only appear once that attempt's own server-side
+    -- lock timeout elapsed and the orchestration rescheduled
     -- it - proof that the timeout-retry path (not just the kill-retry path)
     -- actually executes before we release the lock.
     attempts := 0;
     LOOP
         PERFORM pg_stat_clear_snapshot();
+        IF EXISTS (SELECT FROM pg_stat_activity
+                   WHERE pid = second_pid AND state = 'active'
+                     AND query_start = second_query_start
+                     AND clock_timestamp() - query_start > interval '750 ms') THEN
+            RAISE EXCEPTION 'TEST FAILED: blocked graph probe held a worker slot too long';
+        END IF;
         SELECT pid, query_start INTO third_pid, third_query_start
         FROM pg_stat_activity
         WHERE application_name = 'pg_durable:worker:management'

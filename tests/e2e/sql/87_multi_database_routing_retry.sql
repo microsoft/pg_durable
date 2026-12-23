@@ -15,6 +15,12 @@ DECLARE deadline timestamptz := clock_timestamp() + interval '20 seconds'; ok bo
 BEGIN
     LOOP
         PERFORM pg_stat_clear_snapshot();
+        IF EXISTS (SELECT FROM pg_stat_activity
+                   WHERE datname = '_e87_origin' AND application_name = 'pg_durable:worker:management'
+                     AND state = 'active' AND query LIKE 'LOCK TABLE ONLY df._installation%'
+                     AND clock_timestamp() - query_start > interval '750 ms') THEN
+            RAISE EXCEPTION 'TEST FAILED: satellite graph admission held a worker slot too long';
+        END IF;
         EXECUTE check_sql INTO ok;
         IF ok IS TRUE THEN RETURN; END IF;
         IF clock_timestamp() > deadline THEN RAISE EXCEPTION 'TEST FAILED: %', assertion; END IF;

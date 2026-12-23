@@ -11,6 +11,7 @@ use sqlx::{PgPool, Row};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::origin::MetadataLock;
 use crate::types::{
     is_role_superuser_name, superuser_instances_enabled, FunctionGraph, FunctionNode,
     SqlQuotingVersion,
@@ -35,7 +36,7 @@ const GRAPH_LOAD_QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 /// relying solely on the client-side `GRAPH_LOAD_QUERY_TIMEOUT` dropping the
 /// connection.
 const GRAPH_LOAD_STATEMENT_TIMEOUT_MS: u64 = 15_000;
-/// Postgres-side `lock_timeout` applied while fetching node rows, so a load
+/// Postgres-side `lock_timeout` for legacy loads, so a load
 /// blocked behind a conflicting lock on `df.nodes`/`pg_roles` fails fast with
 /// `55P03` (classified transient, see `classify_sqlstate`) rather than
 /// consuming the whole statement timeout waiting to even start.
@@ -48,10 +49,7 @@ const GRAPH_LOAD_LOCK_TIMEOUT_MS: u64 = 5_000;
 /// drain (or discard) the connection — the failure mode that can otherwise
 /// exhaust the small management pool under a conflicting lock.
 const PROBE_STATEMENT_TIMEOUT_MS: u64 = 1_500;
-/// Postgres-side `lock_timeout` applied to every cheap probe query, so a probe
-/// blocked behind a conflicting lock reports `55P03` before statement_timeout
-/// can turn it into an indistinguishable query cancellation.
-const PROBE_LOCK_TIMEOUT_MS: u64 = 1_000;
+const LEGACY_PROBE_LOCK_TIMEOUT_MS: u64 = 1_000;
 
 /// Retry configuration for waiting on uncommitted transactions
 pub const MAX_WAIT_SECS: u64 = 5;
@@ -154,9 +152,7 @@ pub(crate) fn routing_error_outcome(
     error: crate::origin::RoutingError,
 ) -> Result<String, String> {
     match error {
-        crate::origin::RoutingError::Locked(_) => {
-            serialize_probe(&TransactionGraphProbe::InProgress)
-        }
+        crate::origin::RoutingError::Locked(message) => locked_probe(ctx, message),
         crate::origin::RoutingError::Retryable(message) => {
             retry_probe(ctx, "origin routing", ctx.instance_id(), message)
         }
@@ -192,18 +188,21 @@ const INSTANCE_QUERY: &str = "SELECT root_node, r.rolname AS submitted_by
 async fn begin_probe_tx(
     pool: &PgPool,
     origin: Option<&crate::origin::Origin>,
+    lock: MetadataLock,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
-    let mut tx = crate::origin::begin_metadata(pool, origin).await?;
+    let mut tx = crate::origin::begin_metadata_with_lock(pool, origin, lock).await?;
     sqlx::query(&format!(
         "SET LOCAL statement_timeout = '{PROBE_STATEMENT_TIMEOUT_MS}ms'"
     ))
     .execute(&mut *tx)
     .await?;
-    sqlx::query(&format!(
-        "SET LOCAL lock_timeout = '{PROBE_LOCK_TIMEOUT_MS}ms'"
-    ))
-    .execute(&mut *tx)
-    .await?;
+    if lock == MetadataLock::Standard {
+        sqlx::query(&format!(
+            "SET LOCAL lock_timeout = '{LEGACY_PROBE_LOCK_TIMEOUT_MS}ms'"
+        ))
+        .execute(&mut *tx)
+        .await?;
+    }
     Ok(tx)
 }
 
@@ -211,8 +210,9 @@ async fn find_visible_instance(
     pool: &PgPool,
     origin: Option<&crate::origin::Origin>,
     instance_id: &str,
+    lock: MetadataLock,
 ) -> Result<Option<sqlx::postgres::PgRow>, sqlx::Error> {
-    let mut tx = begin_probe_tx(pool, origin).await?;
+    let mut tx = begin_probe_tx(pool, origin, lock).await?;
     let row = sqlx::query(INSTANCE_QUERY)
         .bind(instance_id)
         .fetch_optional(&mut *tx)
@@ -228,7 +228,7 @@ async fn probe_origin_transaction_status(
     pool: &PgPool,
     origin_xid: &str,
 ) -> Result<(Option<String>, bool), sqlx::Error> {
-    let mut tx = begin_probe_tx(pool, None).await?;
+    let mut tx = begin_probe_tx(pool, None, MetadataLock::GraphProbe).await?;
     let status = sqlx::query_as(
         "SELECT pg_catalog.pg_xact_status($1::pg_catalog.text::pg_catalog.xid8)::pg_catalog.text,
                 pg_catalog.pg_visible_in_snapshot($1::pg_catalog.text::pg_catalog.xid8, pg_catalog.pg_current_snapshot())",
@@ -253,6 +253,7 @@ async fn fetch_node_rows(
     pool: &PgPool,
     origin: Option<&crate::origin::Origin>,
     instance_id: &str,
+    lock: MetadataLock,
 ) -> Result<Vec<sqlx::postgres::PgRow>, sqlx::Error> {
     const NODES_QUERY: &str = r#"SELECT n.id, n.node_type, n.query, n.result_name,
            n.left_node, n.right_node,
@@ -262,17 +263,19 @@ async fn fetch_node_rows(
         LEFT JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) n.submitted_by::pg_catalog.oid
         WHERE n.instance_id OPERATOR(pg_catalog.=) $1"#;
 
-    let mut tx = crate::origin::begin_metadata(pool, origin).await?;
+    let mut tx = crate::origin::begin_metadata_with_lock(pool, origin, lock).await?;
     sqlx::query(&format!(
         "SET LOCAL statement_timeout = '{GRAPH_LOAD_STATEMENT_TIMEOUT_MS}ms'"
     ))
     .execute(&mut *tx)
     .await?;
-    sqlx::query(&format!(
-        "SET LOCAL lock_timeout = '{GRAPH_LOAD_LOCK_TIMEOUT_MS}ms'"
-    ))
-    .execute(&mut *tx)
-    .await?;
+    if lock == MetadataLock::Standard {
+        sqlx::query(&format!(
+            "SET LOCAL lock_timeout = '{GRAPH_LOAD_LOCK_TIMEOUT_MS}ms'"
+        ))
+        .execute(&mut *tx)
+        .await?;
+    }
 
     let rows = sqlx::query(NODES_QUERY)
         .bind(instance_id)
@@ -291,6 +294,7 @@ async fn load_visible_graph(
     origin: Option<&crate::origin::Origin>,
     instance_id: String,
     instance_row: sqlx::postgres::PgRow,
+    lock: MetadataLock,
 ) -> Result<String, LoadGraphError> {
     let root_node_id: String = instance_row.get("root_node");
     let instance_submitted_by: Option<String> = instance_row.get("submitted_by");
@@ -323,7 +327,7 @@ async fn load_visible_graph(
         }
     }
 
-    let rows = fetch_node_rows(pool, origin, &instance_id)
+    let rows = fetch_node_rows(pool, origin, &instance_id, lock)
         .await
         .map_err(|e| classified_load_graph_error("Failed to load function nodes", e))?;
 
@@ -384,7 +388,14 @@ pub async fn execute(
     // Retry loop: wait for instance data to appear
     let start_time = std::time::Instant::now();
     let instance_row = loop {
-        match find_visible_instance(pool.as_ref(), origin.as_ref(), &instance_id).await {
+        match find_visible_instance(
+            pool.as_ref(),
+            origin.as_ref(),
+            &instance_id,
+            MetadataLock::Standard,
+        )
+        .await
+        {
             Ok(Some(row)) => break row,
             Ok(None) => {
                 let elapsed = start_time.elapsed();
@@ -418,6 +429,7 @@ pub async fn execute(
         origin.as_ref(),
         instance_id,
         instance_row,
+        MetadataLock::Standard,
     )
     .await
     .map_err(LoadGraphError::into_message)
@@ -425,6 +437,14 @@ pub async fn execute(
 
 fn serialize_probe(probe: &TransactionGraphProbe) -> Result<String, String> {
     serde_json::to_string(probe).map_err(|e| format!("Failed to serialize graph probe result: {e}"))
+}
+
+fn locked_probe(ctx: &ActivityContext, message: String) -> Result<String, String> {
+    ctx.trace_info(format!(
+        "Instance {} graph probe is waiting for a metadata lock (55P03): {message}",
+        ctx.instance_id()
+    ));
+    serialize_probe(&TransactionGraphProbe::InProgress)
 }
 
 fn retry_probe(
@@ -453,7 +473,7 @@ fn probe_error_outcome(
 ) -> Result<String, String> {
     match classify_sqlx_error(&error) {
         ErrorClass::Transient if sqlstate_of(&error).as_deref() == Some("55P03") => {
-            serialize_probe(&TransactionGraphProbe::InProgress)
+            locked_probe(ctx, format!("{operation}: {error}"))
         }
         ErrorClass::Transient => retry_probe(ctx, operation, instance_id, error),
         ErrorClass::Permanent => {
@@ -558,7 +578,12 @@ pub async fn probe_transaction(
 
     let visible = match tokio::time::timeout(
         TRANSACTION_PROBE_QUERY_TIMEOUT,
-        find_visible_instance(pool.as_ref(), origin.as_ref(), &input.instance_id),
+        find_visible_instance(
+            pool.as_ref(),
+            origin.as_ref(),
+            &input.instance_id,
+            MetadataLock::GraphProbe,
+        ),
     )
     .await
     {
@@ -583,6 +608,7 @@ pub async fn probe_transaction(
                     origin.as_ref(),
                     input.instance_id.clone(),
                     row,
+                    MetadataLock::GraphProbe,
                 ),
             )
             .await
@@ -599,9 +625,7 @@ pub async fn probe_transaction(
             };
             match loaded {
                 Ok(graph) => serialize_probe(&TransactionGraphProbe::Ready { graph }),
-                Err(LoadGraphError::Locked(_)) => {
-                    serialize_probe(&TransactionGraphProbe::InProgress)
-                }
+                Err(LoadGraphError::Locked(message)) => locked_probe(&ctx, message),
                 Err(LoadGraphError::Retryable(error)) => {
                     retry_probe(&ctx, "graph load", &input.instance_id, error)
                 }

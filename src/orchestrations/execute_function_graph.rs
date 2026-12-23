@@ -149,7 +149,7 @@ const GRAPH_WAIT_POLLS_PER_EXECUTION: u32 = 64;
 /// Bound on how many transient `Retry` outcomes (DB errors, query timeouts,
 /// snapshot-visibility lag - see `probe_transaction`) a single graph admission
 /// will absorb before failing the orchestration outright. Unlike waiting on
-/// the caller's own open transaction (`InProgress`, legitimately unbounded),
+/// the caller's open transaction or a metadata lock (`InProgress`),
 /// these retries indicate the worker's own machinery is unhealthy, and
 /// polling forever would hide a permanent problem behind misleading
 /// "waiting on transaction" logs.
@@ -235,7 +235,7 @@ async fn load_initial_graph(
             TransactionGraphProbe::InProgress => {
                 let delay = transaction_poll_delay(wait_attempt);
                 ctx.trace_info(format!(
-                    "Instance {} graph is waiting on origin transaction {}; retrying in {:?}",
+                    "Instance {} graph is waiting for origin transaction {} or a metadata lock; retrying in {:?}",
                     input.instance_id, origin_xid, delay
                 ));
                 ctx.schedule_timer(delay).await;
