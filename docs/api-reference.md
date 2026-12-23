@@ -874,7 +874,15 @@ SELECT df.grant_usage('admin_role', with_grant => true);
 
 ### df.revoke_usage(role_name)
 
-Revokes all privileges previously granted by `df.grant_usage()`, including any `df.http()` access. Authorization is enforced the same way as `df.grant_usage()` — EXECUTE is revoked from PUBLIC, and the inner REVOKE statements run as the caller. On upgraded installs, revoking `df.http()` from `PUBLIC` is still a separate manual step.
+Revokes privileges granted through `df.grant_usage()`. Fresh installs revoke
+`PUBLIC EXECUTE` on this helper. It runs as the caller, so have each original
+grantor run it. A superuser acts as the object owner, not as a delegated
+administrator who granted access.
+
+With helper definitions from 0.2.4 onward, `df.revoke_usage('public')`
+also revokes that grantor's `PUBLIC EXECUTE` on `df.http()` and `df.metrics()`.
+No separate HTTP revoke is needed. For older schemas, see
+[Hardening Upgraded Installs](../USER_GUIDE.md#hardening-upgraded-installs).
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -888,9 +896,10 @@ SELECT df.revoke_usage('app_role');
 
 Returns shared-engine totals: `total_instances`, `running_instances`,
 `completed_instances`, `failed_instances`, `total_executions`, and `total_events`.
-These are not filtered by local RLS or origin database. `PUBLIC EXECUTE` is revoked;
-access requires a direct administrator grant or
-`df.grant_usage(..., with_grant => true)`. Ordinary usage grants omit this function.
+These are not filtered by local RLS or origin database. Fresh installs revoke
+`PUBLIC EXECUTE`; access requires a direct administrator grant or
+`df.grant_usage(..., with_grant => true)`. Upgrades from 0.2.2 or 0.2.3
+preserve any existing `PUBLIC EXECUTE` grant.
 
 ### df.usage_stats (view)
 

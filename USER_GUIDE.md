@@ -2474,7 +2474,7 @@ This is useful for dashboards and operational queries that need to understand wh
 ### System Metrics (Explicit Grant Required)
 
 ```sql
--- Requires an admin grant, including df.grant_usage(..., with_grant => true).
+-- Fresh installs require an admin grant, including df.grant_usage(..., with_grant => true).
 SELECT * FROM df.metrics();
 ```
 
@@ -2486,6 +2486,8 @@ SELECT * FROM df.metrics();
 > along with local delegation rights. Granting satellite administration therefore
 > also exposes all-engine totals. A direct `EXECUTE` grant is another explicit
 > opt-in. `df.list_instances()` remains local and RLS-scoped.
+> For older installations that retain `PUBLIC EXECUTE`, see
+> [Hardening Upgraded Installs](#hardening-upgraded-installs).
 
 ### Database Usage Statistics
 
@@ -3046,36 +3048,53 @@ Users get `SELECT` and `INSERT` on `df.instances` and `df.nodes` (required for `
 
 ### Revoking Privileges
 
-To remove a role's access to pg_durable:
+To remove a role's access, have each **original grantor** run:
 
 ```sql
 SELECT df.revoke_usage('app_role');
 ```
 
-This revokes all privileges previously granted by `df.grant_usage()`. It removes schema `USAGE`, EXECUTE on the sensitive functions (`df.http`, `df.metrics`, `df.grant_usage`, `df.revoke_usage`), and the table privileges. `df.metrics()` is granted only by `df.grant_usage('role', with_grant => true)` (or a direct admin GRANT); `df.revoke_usage()` always removes it, which also cleans up roles that received it from older grant helper bodies before re-granting ordinary access.
+`df.revoke_usage()` runs as the caller. It revokes the privileges that
+grantor issued to the role: schema `USAGE`, table and column privileges,
+and `EXECUTE` on sensitive functions, including `df.http()` and `df.metrics()`.
+Revocation cascades to dependent grants, but independent grants from other
+roles remain.
 
-There is no explicit self-revoke guard, and none is needed: PostgreSQL's `REVOKE` only removes grants made by the current role. A non-superuser therefore cannot revoke privileges another role (e.g. a superuser) granted to it, so calling `df.revoke_usage()` on your own role is harmless — it cannot lock you out of grants you didn't issue yourself.
-
-For non-superusers, `df.revoke_usage()` is subject to PostgreSQL's normal grantor rules because it is a SECURITY INVOKER helper. In practice, that means a delegated admin can only revoke the privileges that delegated admin granted; removing grants made by another role requires the original grantor or a superuser.
+PostgreSQL treats a superuser's `REVOKE` as a revoke by the object owner.
+If a delegated administrator granted access to `PUBLIC`, a superuser's call
+can report success while everyone still has access. Run the revoke as that
+administrator, either directly or with `SET ROLE` if authorized.
 
 ### Hardening Upgraded Installs
 
-Databases upgraded from 0.1.1 retain legacy `PUBLIC` grants. Remove them as
-the extension owner in each affected database. Choose the procedure by the
-`pg_durable` version in `pg_extension.extversion`: replacing the library
-alone does not update the SQL helpers.
+Upgrades preserve existing `PUBLIC` grants. Check which version of pg_durable
+was first installed in the database:
+
+- Databases upgraded from 0.1.1 retain schema and table privileges and
+  `EXECUTE` on `df.http()`.
+- Databases created with 0.2.2 or 0.2.3 retain `PUBLIC EXECUTE` on
+  `df.metrics()`. Any role with `USAGE` on schema `df` can then read
+  engine-wide totals, even after an upgrade.
+
+In each affected database, revoke the installation grants as the object
+owner. Have any other [original grantors](#revoking-privileges) revoke their
+own grants separately. Choose the procedure by the **current** `pg_durable`
+version in `pg_extension.extversion`: replacing the library alone does not
+update the SQL helpers.
 
 **Using the helper:** The 0.2.2 and 0.2.3 helpers require a matching
 `pg_roles` row, which the `PUBLIC` pseudo-role does not have. On those
 schemas, either use the manual revokes below or update the extension first.
 If replacing a pre-0.2.4 binary, drain in-flight workflows before installing
-0.2.4 or later. Once the newer version is installed on the server, run:
+0.2.4 or later. Once the newer version is installed on the server, have the
+extension owner run:
 
 ```sql
 ALTER EXTENSION pg_durable UPDATE;
 ```
 
-With helper definitions from **0.2.4 onward**, run:
+With helper definitions from **0.2.4 onward**, this removes the `PUBLIC`
+grants, including `EXECUTE` on `df.http()` and `df.metrics()`:
 
 ```sql
 SELECT df.revoke_usage('public');
@@ -3105,8 +3124,10 @@ After either path, grant access only to the roles that need it:
 SELECT df.grant_usage('app_role');
 ```
 
-On 0.2.2 and 0.2.3 this also grants `df.metrics()`. If the role does not
-need it, run `REVOKE EXECUTE ON FUNCTION df.metrics() FROM app_role;`.
+The 0.2.2 and 0.2.3 grant helpers also granted `df.metrics()` directly to
+named roles. Revoking `PUBLIC` does not remove those grants. If the role does
+not need access, have the original grantor run
+`REVOKE EXECUTE ON FUNCTION df.metrics() FROM app_role;`.
 
 ---
 
