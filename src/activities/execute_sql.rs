@@ -373,19 +373,25 @@ async fn execute_query(
         ctx.trace_info(&message);
         message
     })?;
-    // Name-based decoding accepted repeated labels across compatible types,
-    // such as text and varchar. The last value still wins for those labels.
+    // Bare $name reads the first key. Keep each label's original position,
+    // but decode only its last value, as name-based lookup did.
     let mut labels = HashMap::with_capacity(statement.columns().len());
+    let mut ordinals = Vec::with_capacity(statement.columns().len());
     for column in statement.columns() {
         let kind = result_type(column)?;
-        if labels
-            .insert(column.name(), kind)
-            .is_some_and(|previous| previous != kind)
-        {
+        let (previous, slot) = *labels
+            .entry(column.name())
+            .or_insert((kind, ordinals.len()));
+        if previous != kind {
             return Err(format!(
                 "Duplicate result column label '{}' has incompatible types. Use distinct aliases in SELECT or RETURNING.",
                 column.name()
             ));
+        }
+        if slot == ordinals.len() {
+            ordinals.push(column.ordinal());
+        } else {
+            ordinals[slot] = column.ordinal();
         }
     }
     match sqlx::query(query).fetch_all(conn).await {
@@ -395,7 +401,8 @@ async fn execute_query(
                 let columns = row.columns();
                 let mut row_obj = serde_json::Map::new();
 
-                for col in columns {
+                for &ordinal in &ordinals {
+                    let col = &columns[ordinal];
                     let col_name = col.name().to_string();
                     let value = decode_column(row, col)?;
                     row_obj.insert(col_name, value);

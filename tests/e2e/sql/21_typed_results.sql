@@ -475,7 +475,6 @@ BEGIN
     END IF;
 END $$;
 DROP TABLE _duplicates;
-DROP TABLE test_typed_queue;
 
 CREATE TEMP TABLE _compatible_labels AS
 SELECT df.start(statement) AS id, expected FROM (VALUES
@@ -485,6 +484,12 @@ SELECT df.start(statement) AS id, expected FROM (VALUES
                  'old'::text AS owner, 'bob'::name AS owner,
                  '{}'::json AS meta, '{"version":2}'::jsonb AS meta$sql$,
      '{"rows":[{"title":"new","owner":"bob","meta":{"version":2}}],"row_count":1}'::jsonb),
+    -- The first payload cannot be decoded, but its label keeps the first
+    -- position for bare $deleted even though its value comes from column 3.
+    (($sql$DELETE FROM test_typed_queue
+           RETURNING '"\uD800"'::json AS payload, 7 AS marker, '{}'::jsonb AS payload$sql$ |=> 'deleted')
+        ~> 'SELECT $deleted::jsonb AS first_value, $deleted.marker AS marker',
+     '{"rows":[{"first_value":{},"marker":7}],"row_count":1}'::jsonb),
     ('SELECT 1 AS decision, 2 AS decision WHERE false',
      '{"rows":[],"row_count":0}'::jsonb)
 ) AS cases(statement, expected);
@@ -500,8 +505,11 @@ BEGIN
             RAISE EXCEPTION 'TEST FAILED [compatible labels]: expected %, got %', c.expected, df.result(c.id);
         END IF;
     END LOOP;
+    IF EXISTS (SELECT FROM test_typed_queue) THEN
+        RAISE EXCEPTION 'TEST FAILED [compatible labels]: DELETE did not commit';
+    END IF;
 END $$;
-DROP TABLE _compatible_labels;
+DROP TABLE _compatible_labels, test_typed_queue;
 
 -- ===========================================================================
 -- Test 11: NaN / Infinity float → JSON null (column present, value null)
