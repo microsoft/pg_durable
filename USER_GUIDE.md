@@ -1869,6 +1869,10 @@ running and may show a failed iteration on its body-root or descendant nodes.
 Those node statuses are not permanent per-iteration history: a later iteration
 can supersede them with newer execution status.
 
+A root loop records all its named results in history on every restart, even
+when the values haven't changed. Large values can make the history of a
+long-running loop grow quickly. Capture just the columns you need.
+
 All loops have a finite backstop of 8,388,608 (`2^23`) iterations: about 80
 years at five-minute intervals, or a little over 97 days at the enforced
 one-second minimum.
