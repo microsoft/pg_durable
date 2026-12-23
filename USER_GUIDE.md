@@ -1884,6 +1884,9 @@ send the request. If the instance is already `completed`, `failed` or
 `cancelled`, the call reports that status and leaves it unchanged. If the
 engine finished successfully but the instance still looks active, the call
 restores `completed` and returns `Instance <id> had already completed`.
+If `completed_at` was missing, retention starts at the time of the repair,
+not the original completion. Existing installations need
+`ALTER EXTENSION pg_durable UPDATE` to record this timestamp.
 If a cancellation reaches the engine but your transaction rolls back,
 retrying can repair the local status. A failed request raises an SQL error
 instead of returning a failure message.

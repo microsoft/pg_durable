@@ -605,6 +605,8 @@ If the instance is already terminal locally, the call returns
 `Instance <id> is already <status>` without changing the outcome. If the
 engine completed successfully but the row still says `pending` or `running`,
 the call restores `completed` and returns `Instance <id> had already completed`.
+After the schema upgrade, a missing `completed_at` is set to the repair time;
+an existing timestamp is preserved.
 
 Queued starts can be cancelled before first dispatch. If the local row is
 still active but the engine execution has failed, or both the engine instance

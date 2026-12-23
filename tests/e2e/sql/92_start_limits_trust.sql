@@ -200,13 +200,15 @@ BEGIN
             RAISE EXCEPTION 'TEST FAILED: capacity did not recover after cancellation';
         END IF;
         FOREACH forged_status IN ARRAY ARRAY['pending', 'running'] LOOP
-            PERFORM dblink_exec('quota_trust_user', format(
-                'UPDATE df.instances SET status = %L WHERE id = %L', forged_status, replacement));
+            PERFORM dblink_exec('quota_trust_fence', format(
+                'UPDATE df.instances SET status = %L, completed_at = NULL WHERE id = %L',
+                forged_status, replacement));
             SELECT message INTO cancel_result FROM dblink('quota_trust_user',
                 format('SELECT df.cancel(%L)', replacement)) AS cancelled(message TEXT);
             IF cancel_result IS DISTINCT FROM format('Instance %s had already completed', replacement)
                OR (SELECT status FROM dblink('quota_trust_user',
-                  format('SELECT df.status(%L)', replacement)) AS local_row(status text)) IS DISTINCT FROM 'completed' THEN
+                  format('SELECT status FROM df.instances WHERE id=%L AND completed_at IS NOT NULL',
+                         replacement)) AS local_row(status text)) IS DISTINCT FROM 'completed' THEN
                 RAISE EXCEPTION 'TEST FAILED: cancellation did not restore engine completion: %', cancel_result;
             END IF;
         END LOOP;
