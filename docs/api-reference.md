@@ -313,8 +313,11 @@ df.http('https://api.example.com/thing', 'GET') |=> 'resp'
 ~> df.if('SELECT $resp.ok', 'SELECT ''hooray''', 'SELECT ''oh no''')
 ```
 
-`encoding` is `text` when the response `Content-Type` is textual, and `base64` when it is
-not — in which case `body` holds the base64 of the raw bytes. See
+Check `encoding` before using an inline `body`. For a textual `Content-Type`,
+`encoding` is `text` unless the decoded text contains U+0000. For other or
+missing content types, `encoding` is `text` only for valid UTF-8 without
+U+0000. Otherwise `encoding` is `base64` and `body` holds the original bytes
+encoded as base64. See [Binary Responses](../USER_GUIDE.md#binary-responses) and
 [df.http_multipart](#dfhttp_multiparturl--method-parts-headers-timeout) for feeding those
 bytes into a subsequent upload.
 
