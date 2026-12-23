@@ -322,11 +322,10 @@ updates route once per activity attempt: the orchestration already schedules
 retries on durable timers that leave the worker slot free. Other activities
 retry transient routing and validation failures locally, up to three times
 with backoff. The execution connection check and HTTP privilege checks use
-fresh transactions. If an origin metadata connection is
-refused with `55000`, including when replacing an idle connection, the worker
-uses the route's reserved connection slot for a bounded OID lookup in the
-control database. A disabled or renamed database is retryable. The same
-SQLSTATE from an unrelated login trigger or workflow SQL is not.
+fresh transactions. For both initial and replacement metadata connections,
+the worker retries PostgreSQL's refusal when the database has connections
+disabled (`FATAL 55000` from `CheckMyDatabase`). The same SQLSTATE from a
+login trigger or workflow SQL does not trigger this retry.
 Node status writes use the same bound and recheck the installation and
 execution generation on each attempt. Retries stop on activity cancellation.
 The worker checks cancellation again immediately before dispatch, but cannot
@@ -374,7 +373,9 @@ in-process control recreation as a safe cancellation boundary.
 
 ### Database Rename Or Drop
 
-Origin routing resolves the current database name from its OID before connecting.
+Origin routing resolves the database name from its OID when creating a route.
+An existing route keeps that name. A rename can therefore cause reconnection
+to fail with `3D000` (database does not exist).
 Reconciliation treats a missing database OID, missing extension-owned installation
 table, or replaced installation UUID as removal. An unreachable database, denied
 connection, or failed probe is **not** evidence of absence: cleanup is deferred.
