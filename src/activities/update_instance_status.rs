@@ -69,7 +69,7 @@ async fn update_status(
     // Never overwrite a terminal state ('completed', 'failed', 'cancelled') with any status.
     // This prevents a race where an in-flight activity (scheduled just before cancel was
     // processed) tries to flip the status back from 'cancelled' to 'running'/'completed'.
-    let query = if status == "completed" {
+    let query = if matches!(status, "completed" | "failed" | "cancelled") {
         sqlx::query(
             "UPDATE df.instances
              SET status = $1, completed_at = pg_catalog.now(), updated_at = pg_catalog.now()
@@ -160,24 +160,37 @@ mod tests {
                     update_status(&mut tx, &id, "running").await.unwrap(),
                     StatusUpdate::Updated
                 );
+                let stamped: bool = sqlx::query_scalar(
+                    "UPDATE df.instances SET status='completed' WHERE id=$1
+                     RETURNING completed_at IS NOT NULL",
+                )
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                assert!(stamped, "a status-only completion needs a retention timestamp");
                 for terminal in ["completed", "failed", "cancelled"] {
-                    sqlx::query("UPDATE df.instances SET status=$1 WHERE id=$2")
-                        .bind(terminal)
+                    sqlx::query("UPDATE df.instances SET status='running', completed_at=NULL WHERE id=$1")
                         .bind(&id)
                         .execute(&mut *tx)
                         .await
                         .unwrap();
                     assert_eq!(
+                        update_status(&mut tx, &id, terminal).await.unwrap(),
+                        StatusUpdate::Updated
+                    );
+                    assert_eq!(
                         update_status(&mut tx, &id, "running").await.unwrap(),
                         StatusUpdate::AlreadyTerminal
                     );
-                    let stored: String =
-                        sqlx::query_scalar("SELECT status FROM df.instances WHERE id=$1")
+                    let (stored, worker_time): (String, bool) =
+                        sqlx::query_as("SELECT status, completed_at = pg_catalog.now() FROM df.instances WHERE id=$1")
                             .bind(&id)
                             .fetch_one(&mut *tx)
                             .await
                             .unwrap();
                     assert_eq!(stored, terminal);
+                    assert!(worker_time, "preserve the worker's {terminal} timestamp");
                 }
                 sqlx::query("UPDATE df.instances SET status=NULL WHERE id=$1")
                     .bind(&id)

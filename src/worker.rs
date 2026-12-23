@@ -1112,13 +1112,8 @@ async fn select_expired_instance_ids_tx(
             FROM (
                 SELECT
                     id,
-                    -- Rank/age only by server-controlled timestamps. `updated_at`
-                    -- is intentionally excluded: PUBLIC has column-level UPDATE on
-                    -- it, and for 'failed'/'cancelled' rows `completed_at` is NULL,
-                    -- so including `updated_at` would let a low-privilege user forge
-                    -- the removal ordering/age. `completed_at` (set by the worker on
-                    -- completion) and `created_at` (insert-time default, not
-                    -- grantable) are not user-writable.
+                    -- Historical failures and cancellations may lack a terminal
+                    -- timestamp. Never fall back to user-writable updated_at.
                     COALESCE(completed_at, created_at) AS terminal_at
                 FROM df.instances
                 WHERE status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled'])
