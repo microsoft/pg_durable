@@ -2552,11 +2552,18 @@ SELECT started_at, last_seen_at,
 ```
 
 - `time_since_last_heartbeat` under three heartbeat intervals (15 seconds by default) → worker is alive
-- No rows in `df._worker_epoch` → worker hasn't initialized yet
+- No rows in `df._worker_epoch` → the worker hasn't published a heartbeat yet
 
 The background worker updates `last_seen_at` in control every
 `pg_durable.heartbeat_interval` seconds (5 by default). An empty satellite
 `df._worker_epoch` is normal; satellites do not have separate workers.
+
+A stale timestamp can also mean the heartbeat could not update the row.
+Check the PostgreSQL log for heartbeat errors. A timeout or connection error
+does not stop the runtime; the worker tries again at the next heartbeat.
+If the initial write fails, the worker still checks its identity and detects
+extension replacement, but the timestamp can remain missing or stale until
+the next initialization.
 
 Each heartbeat commits a small write, even when no workflows are running. To
 reduce that load on an idle server, raise the interval and scale your liveness
