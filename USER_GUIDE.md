@@ -3348,7 +3348,10 @@ For `df.start(..., transaction_mode => 'new')`, admission control applies
 
 The background worker validates GUC values at startup:
 
-- PostgreSQL accepts `max_duroxide_connections = 1`, but the worker logs a message and exits. Set it to at least `2` and restart PostgreSQL.
+- PostgreSQL accepts `max_duroxide_connections = 1`, but the worker exits
+  with an error. The postmaster restarts it every five seconds. Set
+  `pg_durable.max_duroxide_connections` to at least `2` and restart
+  PostgreSQL to apply the change.
 - `max_management_connections = 1` → worker starts but logs a **warning**
 - `max_origin_connections` accepts `2` through `1000` (default `12`)
 - Invalid values are caught before any connections are created

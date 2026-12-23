@@ -3,10 +3,9 @@
 
 -- Test: Startup validation rejects invalid GUC values
 -- Requires: pg_durable.max_duroxide_connections = 1 (below minimum of 2)
--- PostgreSQL accepts 1, but the background worker requires at least 2.
-
--- The worker should have logged the error message and exited.
--- The provider's _worker_ready table should never appear (or have a valid row).
+-- PostgreSQL accepts 1, but the worker exits with an error on each attempt.
+-- The postmaster restarts it every five seconds. None of those attempts
+-- should publish a valid _worker_ready row.
 DO $$
 DECLARE
     ready        BOOLEAN;

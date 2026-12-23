@@ -159,11 +159,10 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
     let user_conns = get_max_user_connections();
 
     if duroxide_conns < 2 {
-        log!(
+        error!(
             "pg_durable: max_duroxide_connections={} is below minimum 2. Worker refusing to start.",
             duroxide_conns
         );
-        return;
     }
 
     if mgmt_conns == 1 {
