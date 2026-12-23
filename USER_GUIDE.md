@@ -2654,10 +2654,11 @@ it is eligible for removal.
 Notes:
 
 - Age is measured from `completed_at` when set, otherwise from `created_at`.
-  Run `ALTER EXTENSION pg_durable UPDATE` in each existing installation to
-  record the time of future cancellations. `updated_at` is intentionally **not**
-  used, because it is user-writable and would let a low-privilege user influence
-  what is removed.
+  If a status update repairs a completion without supplying a timestamp,
+  retention starts at repair time. Run `ALTER EXTENSION pg_durable UPDATE`
+  in each existing installation to record future cancellations and repairs.
+  `updated_at` is not used because callers can change it and would otherwise
+  be able to influence what is removed.
 - A pass retires an instance's engine record **before** deleting its `df` rows, so
   an interrupted pass can only leave the harmless direction — an engine record with
   no `df` row (which the next pass reclaims) — never a `df` row without its engine
