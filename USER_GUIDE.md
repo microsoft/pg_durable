@@ -2610,15 +2610,19 @@ Those instances keep their engine records and `df` rows and are revisited on a
 later scan, without blocking cleanup of later eligible instances.
 Once a scan begins, unfinished pages continue after a 100 ms yield rather than
 waiting for another `reconcile_interval`. Each slice visits one registered origin
-for at most one 1,000-candidate page, then other origins get a turn before a busy
+for at most one 500-candidate page, then other origins get a turn before a busy
 origin resumes. Only age-expired or excess-over-10,000 rows consume the retention
 candidate budget. Legacy orphan candidates exclude satellite roots and children
 in SQL before their bounded page is loaded into memory.
+The worker also discovers satellite installations from their submissions,
+even when the first workflow is cancelled before an activity starts.
 
 Metadata queries have server-side deadlines and satellite operations have a
 15-second overall deadline. The candidate limit bounds materialized rows, not
 every row PostgreSQL might examine when determining the newest retained set.
-Slow or unavailable origins are deferred without being presumed removed.
+Satellite retention skips locked or changed rows and, like control retention,
+waits for the engine tree and queues to drain. Slow or unavailable origins
+are deferred without being presumed removed.
 Confirmed removed/replaced registrations are eventually deleted only when no
 matching engine instances, executions, history, queues or locks remain. Concurrent
 activity registration is serialized with that deletion.
