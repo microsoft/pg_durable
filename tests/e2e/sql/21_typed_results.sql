@@ -450,12 +450,11 @@ END $$;
 
 DROP TABLE _t10;
 
--- A JSON row cannot distinguish two values with the same label. In a
--- condition the second value must never replace the first column's decision.
+-- A differently typed column must not silently replace a condition.
 CREATE TEMP TABLE _duplicates AS
 SELECT df.start(statement) AS id FROM (VALUES
     ('DELETE FROM test_typed_queue RETURNING false AS decision, 1 AS decision'),
-    ('SELECT 1 AS decision, 2 AS decision WHERE false')
+    ('SELECT 1 AS decision, 2::bigint AS decision WHERE false')
 ) AS cases(statement);
 DO $$
 DECLARE
@@ -477,6 +476,28 @@ BEGIN
 END $$;
 DROP TABLE _duplicates;
 DROP TABLE test_typed_queue;
+
+CREATE TEMP TABLE _same_type AS
+SELECT df.start(statement) AS id, expected FROM (VALUES
+    ('SELECT 1, 2, ''x''::char(3) AS padded',
+     '{"rows":[{"?column?":2,"padded":"x  "}],"row_count":1}'::jsonb),
+    ('SELECT 1 AS decision, 2 AS decision WHERE false',
+     '{"rows":[],"row_count":0}'::jsonb)
+) AS cases(statement, expected);
+DO $$
+DECLARE
+    c record;
+    state text;
+BEGIN
+    FOR c IN SELECT * FROM _same_type LOOP
+        state := df.await_instance(c.id);
+        IF state IS DISTINCT FROM 'completed'
+            OR df.result(c.id)::jsonb IS DISTINCT FROM c.expected THEN
+            RAISE EXCEPTION 'TEST FAILED [same-type labels]: expected %, got %', c.expected, df.result(c.id);
+        END IF;
+    END LOOP;
+END $$;
+DROP TABLE _same_type;
 
 -- ===========================================================================
 -- Test 11: NaN / Infinity float → JSON null (column present, value null)

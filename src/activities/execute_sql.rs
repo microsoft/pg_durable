@@ -49,7 +49,7 @@ use duroxide::ActivityContext;
 use pgrx::pg_sys;
 use serde::{Deserialize, Serialize};
 use sqlx::{Column, Executor, Row, Statement, TypeInfo, ValueRef};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -372,15 +372,20 @@ async fn execute_query(
         ctx.trace_info(&message);
         message
     })?;
-    let mut labels = HashSet::with_capacity(statement.columns().len());
+    // Existing workflows can rely on the last value for a repeated label.
+    let mut labels = HashMap::with_capacity(statement.columns().len());
     for column in statement.columns() {
-        if !labels.insert(column.name()) {
+        result_type(column)?;
+        let oid = column.type_info().oid();
+        if labels
+            .insert(column.name(), oid)
+            .is_some_and(|previous| previous != oid)
+        {
             return Err(format!(
-                "Duplicate result column label '{}'. Use distinct aliases in SELECT or RETURNING.",
+                "Duplicate result column label '{}' has different types. Use distinct aliases in SELECT or RETURNING.",
                 column.name()
             ));
         }
-        result_type(column)?;
     }
     match sqlx::query(query).fetch_all(conn).await {
         Ok(rows) => {
