@@ -3393,9 +3393,19 @@ pg_durable.execution_acquire_timeout = 60
 ## Backup and Restore
 
 Use a **physical backup of the PostgreSQL cluster** to preserve workflows,
-including their execution history and pending work. A restored cluster can
-resume work as soon as the worker starts. Before starting a clone, isolate
-it from production services: a resumed workflow can send HTTP requests again.
+including their execution history and pending work. If the original server
+stays online, both it and a clone can continue the same workflows that were
+unfinished at the recovery point. Both can send HTTP requests or run SQL
+that writes to other systems through `postgres_fdw` or `dblink`.
+
+**Before starting a clone for inspection**, remove `pg_durable` from the
+clone's effective `shared_preload_libraries` setting. Leave other libraries
+in place. If it was the only entry, set `shared_preload_libraries = ''`.
+Check for overrides in `postgresql.auto.conf` and the startup command.
+The worker starts as soon as recovery finishes, so waiting until the server
+is up to cancel work is too late. Without preloading, you can inspect the
+tables directly, but functions that load the extension library are unavailable.
+Only re-enable preloading and restart the clone when it is safe to resume work.
 
 **Do not use a logical dump to resume workflows.** `pg_dump` normally omits
 the rows of extension-owned tables, including `df.instances`, `df.nodes` and
