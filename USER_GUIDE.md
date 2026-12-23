@@ -2656,10 +2656,12 @@ do not displace history between pages. It checks engine activity and queues
 before ranking. Instance IDs break timestamp ties, with larger IDs kept first.
 Legacy rows with neither a completion nor a creation time rank last.
 
-If ranking times out or more than 4,096 roles have eligible history, the
-worker checks only age for that database until the next scan. This also
-applies if a satellite's activity lookup times out or returns more than
-100,000 active roots.
+The worker saves a cutoff only for a role that reaches 10,000 eligible
+instances. If more than 4,096 roles reach that limit, or ranking times out,
+the worker checks only age for that database until the next scan. This
+also applies if a satellite's activity lookup times out or returns more
+than 100,000 active roots. A timer left behind when a signal arrives
+before its timeout does not count as active work on a finished workflow.
 
 Notes:
 

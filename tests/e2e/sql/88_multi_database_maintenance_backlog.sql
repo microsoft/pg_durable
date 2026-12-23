@@ -48,7 +48,7 @@ $sql$);
 SELECT dblink_exec('_e88_busy', $sql$
     BEGIN;
     SET CONSTRAINTS ALL DEFERRED;
-    -- 1,011 evictions require three 500-candidate pages. The 10,000th
+    -- 1,011 candidates require three 500-candidate pages. The 10,000th
     -- newest row (10751 = 000029ff) is in the second page's ID range.
     -- Re-ranking after a new completion would evict it early.
     INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
@@ -76,7 +76,8 @@ DECLARE subscribed bool;
 BEGIN
     FOR attempt IN 1..300 LOOP
         EXECUTE format('SELECT EXISTS (SELECT FROM %I.history
-            WHERE instance_id = $1 AND event_data::jsonb->>''type'' = ''ExternalSubscribed'')',
+            WHERE instance_id = $1 AND event_data::jsonb->>''type'' IN
+                (''ExternalSubscribed'', ''ExternalSubscribedPersistent''))',
             df.duroxide_schema()) INTO subscribed USING (SELECT engine_id FROM _e88_live);
         EXIT WHEN subscribed;
         PERFORM pg_sleep(0.1);
@@ -119,8 +120,8 @@ BEGIN
 END $$;
 SELECT dblink_exec('_e88_busy', $sql$
     BEGIN;
-    -- The metadata fence and ranking take ACCESS SHARE. Commit the new row
-    -- while the first candidate page is waiting for ROW SHARE.
+    -- The snapshot reads take ACCESS SHARE. Commit the new row while the
+    -- first candidate's separate row-version check waits for ROW SHARE.
     LOCK TABLE df.instances IN EXCLUSIVE MODE;
     DO $submit$
     DECLARE target text;
@@ -134,6 +135,7 @@ SELECT dblink_exec('_e88_busy', $sql$
                 UPDATE df.instances SET completed_at=now()+interval '3 days' WHERE id=target;
                 UPDATE df.instances SET status='completed',completed_at=now()+interval '2 days'
                     WHERE id='d0000002';
+                UPDATE df.instances SET updated_at=clock_timestamp() WHERE id='00000001';
                 RETURN;
             END IF;
             PERFORM pg_sleep(0.01);
@@ -161,12 +163,16 @@ BEGIN
         END IF;
         IF busy_count < 11015 THEN UPDATE _e88_progress SET first_progress=COALESCE(first_progress,clock_timestamp()); END IF;
         IF peer_count = 0 THEN UPDATE _e88_progress SET peer_done=COALESCE(peer_done,clock_timestamp()); END IF;
-        IF busy_count <= 10004 THEN
+        IF busy_count <= 10005 THEN
             IF NOT EXISTS (SELECT FROM dblink('_e88_busy',
                 'SELECT id FROM df.instances WHERE id=''d0000001''') AS protected(id text)) THEN
                 RAISE EXCEPTION 'TEST FAILED: excess completions displaced another role';
             END IF;
-            IF busy_count <> 10004 OR NOT EXISTS (SELECT FROM dblink('_e88_busy',
+            IF NOT EXISTS (SELECT FROM dblink('_e88_busy',
+                'SELECT id FROM df.instances WHERE id=''00000001''') AS changed(id text)) THEN
+                RAISE EXCEPTION 'TEST FAILED: a changed candidate was not deferred';
+            END IF;
+            IF busy_count <> 10005 OR NOT EXISTS (SELECT FROM dblink('_e88_busy',
                 'SELECT id FROM df.instances WHERE id=''000029ff''') AS protected(id text)) THEN
                 RAISE EXCEPTION 'TEST FAILED: live or mid-scan work displaced a retained instance';
             END IF;
@@ -233,7 +239,7 @@ SELECT dblink_exec('_e88_busy', $sql$
     DO $wait$ BEGIN
         FOR attempt IN 1..300 LOOP
             EXIT WHEN NOT EXISTS (SELECT FROM df.instances
-                WHERE label IN ('e88-active','e88-concurrent') OR id='000029ff');
+                WHERE label IN ('e88-active','e88-concurrent') OR id IN ('00000001','000029ff'));
             PERFORM pg_sleep(0.1);
         END LOOP;
         IF EXISTS (SELECT FROM df.instances WHERE label IN ('e88-active','e88-concurrent')) THEN
@@ -241,6 +247,9 @@ SELECT dblink_exec('_e88_busy', $sql$
         END IF;
         IF EXISTS (SELECT FROM df.instances WHERE id='000029ff') THEN
             RAISE EXCEPTION 'TEST FAILED: the next scan did not count the new completion';
+        END IF;
+        IF EXISTS (SELECT FROM df.instances WHERE id='00000001') THEN
+            RAISE EXCEPTION 'TEST FAILED: the next scan did not revisit the changed candidate';
         END IF;
     END $wait$;
 $sql$);

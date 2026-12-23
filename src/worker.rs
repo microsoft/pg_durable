@@ -31,7 +31,7 @@ use crate::types::{
 
 const RETENTION_PER_ROLE: i64 = 10_000;
 const RETENTION_PER_DATABASE: i64 = 100_000;
-const RETENTION_MAX_ROLES: i64 = 4_096;
+const RETENTION_MAX_ROLE_KEYS: i64 = 4_096;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ExpiredDeletion {
@@ -1085,9 +1085,19 @@ async fn check_epoch_sentinel(pool: &sqlx::PgPool, epoch_id: &str) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
 enum ActiveRoots<'a> {
     Control(&'a str),
-    Satellite(&'a [String]),
+    Satellite(u32, &'a [String]),
+}
+
+impl std::fmt::Display for ActiveRoots<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Control(_) => f.write_str("control"),
+            Self::Satellite(oid, _) => write!(f, "origin database {oid}"),
+        }
+    }
 }
 
 fn busy_engine_roots(schema: &str) -> String {
@@ -1099,6 +1109,7 @@ fn busy_engine_roots(schema: &str) -> String {
              WHERE e.status IS NULL OR e.status OPERATOR(pg_catalog.<>) ALL(ARRAY['Completed','Failed'])
              UNION ALL
              SELECT pg_catalog.split_part(instance_id, '::', 1) FROM {schema}.orchestrator_queue
+             WHERE NOT pg_catalog.starts_with(work_item, '{{\"TimerFired\":')
              UNION ALL
              SELECT pg_catalog.split_part(instance_id, '::', 1) FROM {schema}.worker_queue
              UNION ALL
@@ -1126,11 +1137,11 @@ async fn satellite_active_roots(
     tx.rollback().await?;
     match result {
         Ok(ids) if ids.len() <= RETENTION_PER_DATABASE as usize => return Ok(Some(ids)),
-        Ok(_) => log!("pg_durable: retention activity list exceeded its limit; checking age only"),
+        Ok(_) => log!("pg_durable: retention activity list for {origin:?} exceeded its limit; checking age only"),
         Err(error)
             if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("57014") =>
         {
-            log!("pg_durable: retention activity lookup cancelled; checking age only: {error}");
+            log!("pg_durable: retention activity lookup for {origin:?} cancelled; checking age only: {error}");
         }
         Err(error) => return Err(error),
     }
@@ -1159,28 +1170,36 @@ async fn retention_boundary(
 ) -> Result<RetentionBoundary, sqlx::Error> {
     if let Some(active) = active {
         let mut savepoint = sqlx::Acquire::begin(&mut *tx).await?;
-        match rank_history(
+        // Only the once-per-scan statement gets extra time. Leave room for
+        // the age fallback within the satellite's 15-second slice.
+        sqlx::query(match active {
+            ActiveRoots::Control(_) => "SET LOCAL statement_timeout = '30s'",
+            ActiveRoots::Satellite(..) => "SET LOCAL statement_timeout = '10s'",
+        })
+        .execute(&mut *savepoint)
+        .await?;
+        let result = rank_history(
             &mut savepoint,
             retention_days,
             per_role,
             per_database,
             active,
         )
-        .await
-        {
-            Ok(Some(boundary)) => {
-                savepoint.commit().await?;
-                return Ok(boundary);
-            }
-            Ok(None) => log!("pg_durable: retention role limit exceeded; checking age only"),
+        .await;
+        // The query is read-only. Rollback also restores the page timeout.
+        savepoint.rollback().await?;
+        match result {
+            Ok(Some(boundary)) => return Ok(boundary),
+            Ok(None) => log!(
+                "pg_durable: retention role key limit for {active} exceeded; checking age only"
+            ),
             Err(error)
                 if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("57014") =>
             {
-                log!("pg_durable: retention ranking cancelled; checking age only: {error}");
+                log!("pg_durable: retention ranking for {active} cancelled; checking age only: {error}");
             }
             Err(error) => return Err(error),
         }
-        savepoint.rollback().await?;
     }
     let expires_before = sqlx::query_scalar(
         "SELECT (pg_catalog.now() OPERATOR(pg_catalog.-)
@@ -1211,7 +1230,9 @@ async fn rank_history(
              WHERE root OPERATOR(pg_catalog.~~) '________'",
             busy_engine_roots(schema)
         ),
-        ActiveRoots::Satellite(_) => "SELECT pg_catalog.unnest($5::pg_catalog.text[]) AS id".into(),
+        ActiveRoots::Satellite(..) => {
+            "SELECT pg_catalog.unnest($5::pg_catalog.text[]) AS id".into()
+        }
     };
     let sql = format!(
         r#"
@@ -1225,11 +1246,13 @@ async fn rank_history(
                    OR COALESCE(i.completed_at, i.created_at) OPERATOR(pg_catalog.>=)
                        (pg_catalog.now() OPERATOR(pg_catalog.-) pg_catalog.make_interval(days => $1::pg_catalog.int4)))
         ), populations AS MATERIALIZED (
-            SELECT role_id, pg_catalog.count(*) AS n FROM eligible GROUP BY role_id LIMIT $4
+            SELECT role_id, pg_catalog.count(*) AS n FROM eligible GROUP BY role_id
         ), totals AS MATERIALIZED (
             SELECT pg_catalog.max(n) OPERATOR(pg_catalog.>=) $2 AS full_roles,
                    pg_catalog.sum(LEAST(n, $2))::pg_catalog.int8 AS survivors
-            FROM populations HAVING pg_catalog.count(*) OPERATOR(pg_catalog.<) $4
+            FROM populations
+            HAVING pg_catalog.count(*) FILTER (WHERE n OPERATOR(pg_catalog.>=) $2)
+                OPERATOR(pg_catalog.<=) $4
         ), role_keys AS MATERIALIZED (
             SELECT role_id, terminal_at, id
             FROM (
@@ -1267,8 +1290,8 @@ async fn rank_history(
         .bind(retention_days)
         .bind(per_role)
         .bind(per_database)
-        .bind(RETENTION_MAX_ROLES + 1);
-    if let ActiveRoots::Satellite(ids) = active {
+        .bind(RETENTION_MAX_ROLE_KEYS);
+    if let ActiveRoots::Satellite(_, ids) = active {
         query = query.bind(ids);
     }
     query.fetch_optional(&mut **tx).await
@@ -1365,6 +1388,7 @@ async fn retire_control_instances(
         &page.boundary,
         page.after_id.as_deref(),
         Some(page.limit),
+        true,
     )
     .await?
     .into_iter()
@@ -1413,10 +1437,10 @@ pub(crate) async fn delete_expired_instances_transaction(
         retention_days,
         max_keep,
         RETENTION_PER_DATABASE,
-        Some(ActiveRoots::Satellite(&[])),
+        Some(ActiveRoots::Satellite(0, &[])),
     )
     .await?;
-    let ids: Vec<String> = retention_candidates(tx, &boundary, None, None)
+    let ids: Vec<String> = retention_candidates(tx, &boundary, None, None, true)
         .await?
         .into_iter()
         .map(|candidate| candidate.id)
@@ -1870,7 +1894,9 @@ async fn satellite_retention_candidates(
                 retention_days,
                 RETENTION_PER_ROLE,
                 RETENTION_PER_DATABASE,
-                active.as_deref().map(ActiveRoots::Satellite),
+                active
+                    .as_deref()
+                    .map(|ids| ActiveRoots::Satellite(origin.database_oid, ids)),
             )
             .await?;
             cursor.boundary.insert(boundary)
@@ -1881,6 +1907,7 @@ async fn satellite_retention_candidates(
         boundary,
         cursor.after_id.as_deref(),
         Some(ORIGIN_RETENTION_PAGE),
+        false,
     )
     .await?;
     tx.commit().await?;
@@ -1894,8 +1921,16 @@ async fn retention_candidates(
     boundary: &RetentionBoundary,
     after_id: Option<&str>,
     limit: Option<i64>,
+    lock_page: bool,
 ) -> Result<Vec<OriginRetentionCandidate>, sqlx::Error> {
-    sqlx::query_as(
+    // A row changed since a satellite's repeatable-read snapshot would
+    // abort a locking SELECT. Recheck its xmin under the later row lock.
+    let locking = if lock_page {
+        "FOR UPDATE OF i SKIP LOCKED"
+    } else {
+        ""
+    };
+    sqlx::query_as(&format!(
         r#"
         SELECT i.id, i.xmin::pg_catalog.text AS xmin
         FROM df.instances i
@@ -1921,9 +1956,9 @@ async fn retention_candidates(
                              (COALESCE(k.terminal_at::pg_catalog.timestamptz,
                                        '-infinity'::pg_catalog.timestamptz), k.id)
                    )))
-        ORDER BY i.id LIMIT $8 FOR UPDATE OF i SKIP LOCKED
+        ORDER BY i.id LIMIT $8 {locking}
         "#,
-    )
+    ))
     .bind(after_id.unwrap_or(""))
     .bind(&boundary.expires_before)
     .bind(&boundary.database_id)
@@ -3085,17 +3120,18 @@ mod tests {
                  FROM generate_series(1,11000) n",
             ).execute(&mut *tx).await.unwrap();
             // Retained rows must not consume the candidate budget.
-            let boundary = retention_boundary(&mut tx,30,10000,100000,Some(ActiveRoots::Satellite(&[]))).await.unwrap();
-            let page = retention_candidates(&mut tx,&boundary,None,Some(1000)).await.unwrap();
+            let satellite = Some(ActiveRoots::Satellite(42, &[]));
+            let boundary = retention_boundary(&mut tx,30,10000,100000,satellite).await.unwrap();
+            let page = retention_candidates(&mut tx,&boundary,None,Some(1000),false).await.unwrap();
             assert_eq!(page.len(),1000);
-            let next = retention_candidates(&mut tx,&boundary,Some(&page.last().unwrap().id),Some(1000)).await.unwrap();
+            let next = retention_candidates(&mut tx,&boundary,Some(&page.last().unwrap().id),Some(1000),false).await.unwrap();
             assert!(next.is_empty());
-            let boundary = retention_boundary(&mut tx,30,12000,100000,Some(ActiveRoots::Satellite(&[]))).await.unwrap();
-            let retained = retention_candidates(&mut tx,&boundary,None,Some(1000)).await.unwrap();
+            let boundary = retention_boundary(&mut tx,30,12000,100000,satellite).await.unwrap();
+            let retained = retention_candidates(&mut tx,&boundary,None,Some(1000),false).await.unwrap();
             assert!(retained.is_empty());
             sqlx::query("UPDATE df.instances SET completed_at=now()-interval '31 days' WHERE id='00002af8'")
                 .execute(&mut *tx).await.unwrap();
-            let aged = retention_candidates(&mut tx,&boundary,None,Some(1000)).await.unwrap();
+            let aged = retention_candidates(&mut tx,&boundary,None,Some(1000),false).await.unwrap();
             assert_eq!(aged.len(),1);
             assert_eq!(aged[0].id,"00002af8");
             sqlx::raw_sql(
@@ -3113,10 +3149,17 @@ mod tests {
             sqlx::query(
                 "UPDATE df.instances SET submitted_by=(n+1000000)::oid::regrole
                  FROM generate_series(1,$1::int) n WHERE id=lpad(to_hex(n),8,'0')",
-            ).bind(RETENTION_MAX_ROLES as i32).execute(&mut *tx).await.unwrap();
-            let fallback = retention_boundary(&mut tx,30,1,1,Some(ActiveRoots::Satellite(&[]))).await.unwrap();
-            let aged = retention_candidates(&mut tx,&fallback,None,None).await.unwrap();
-            assert_eq!(aged.len(),1,"an oversized role population must disable count eviction");
+            ).bind(RETENTION_MAX_ROLE_KEYS as i32).execute(&mut *tx).await.unwrap();
+            let capped = retention_boundary(&mut tx,30,2,100000,satellite).await.unwrap();
+            let excess = retention_candidates(&mut tx,&capped,None,None,false).await.unwrap();
+            assert_eq!(excess.len(),11000 - RETENTION_MAX_ROLE_KEYS as usize - 2,
+                "roles with one row must not disable per-role retention");
+            let capped = retention_boundary(&mut tx,30,2,100,satellite).await.unwrap();
+            let excess = retention_candidates(&mut tx,&capped,None,None,false).await.unwrap();
+            assert_eq!(excess.len(),10900,"small roles still count towards the database limit");
+            let fallback = retention_boundary(&mut tx,30,1,1,satellite).await.unwrap();
+            let aged = retention_candidates(&mut tx,&fallback,None,None,false).await.unwrap();
+            assert_eq!(aged.len(),1,"too many actual role keys must disable count eviction");
             assert_eq!(aged[0].id,"00002af8");
             tx.rollback().await.unwrap();
             connection.close().await.unwrap();
@@ -3193,15 +3236,29 @@ mod tests {
 
                 let mut tx = pool.begin().await.unwrap();
                 sqlx::query("INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
-                             VALUES ('00000000::1::child','{}',now(),now())")
+                             VALUES ('00000000::1::child','{}',now(),now()),
+                                    ('000003e9','{\"TimerFired\": {\"instance\": \"000003e9\"}}',now()+interval '1 day',now())")
                     .execute(&mut *tx).await.unwrap();
                 let boundary = retention_boundary(&mut tx,90,2,2,Some(ActiveRoots::Control("retention_engine"))).await.unwrap();
                 assert_eq!(boundary.role_ids,vec!["000003e9"],"running or queued work cannot consume a cap slot");
                 assert_eq!(boundary.database_id.as_deref(),Some("000003e9"));
                 tx.rollback().await.unwrap();
 
-                // Hold the table through ranking's statement timeout, then
-                // release it for the age-only selection in the same transaction.
+                let mut snapshot = pool.begin().await.unwrap();
+                sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    .execute(&mut *snapshot).await.unwrap();
+                let boundary = retention_boundary(&mut snapshot,30,10000,100000,Some(ActiveRoots::Satellite(42,&[]))).await.unwrap();
+                sqlx::query("UPDATE df.instances SET updated_at=now() WHERE id='000003e9'")
+                    .execute(&pool).await.unwrap();
+                let page = retention_candidates(&mut snapshot,&boundary,Some("000003e8"),Some(2),false).await.unwrap();
+                snapshot.commit().await.unwrap();
+                let mut recheck = pool.begin().await.unwrap();
+                assert!(!lock_origin_candidate(&mut recheck,&page[0]).await.unwrap(),"defer the changed row");
+                assert!(lock_origin_candidate(&mut recheck,&page[1]).await.unwrap(),"other candidates remain reachable");
+                recheck.rollback().await.unwrap();
+
+                // Cancel the blocked ranking statement (the same 57014 as a
+                // statement timeout), then release the table for age selection.
                 let mut blocked = pool.begin().await.unwrap();
                 let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                     .fetch_one(&mut *blocked).await.unwrap();
@@ -3221,6 +3278,10 @@ mod tests {
                             if first.as_ref().is_some_and(|initial| *initial != started) {
                                 break;
                             }
+                            if first.is_none() {
+                                sqlx::query("SELECT pg_cancel_backend($1)").bind(pid)
+                                    .execute(&mut *gate).await.unwrap();
+                            }
                             first = Some(started);
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3230,7 +3291,7 @@ mod tests {
                 let fallback = async {
                     let age_only = retention_boundary(&mut blocked,30,1,1,Some(ActiveRoots::Control("retention_engine"))).await.unwrap();
                     assert!(age_only.roles.is_empty() && age_only.database_id.is_none());
-                    let page = retention_candidates(&mut blocked,&age_only,None,Some(1)).await.unwrap();
+                    let page = retention_candidates(&mut blocked,&age_only,None,Some(1),true).await.unwrap();
                     assert_eq!(page[0].id,"00000001");
                 };
                 tokio::join!(fallback, release);
@@ -3691,20 +3752,21 @@ mod tests {
                     ('0000000c',current_user::regrole,NULL)
                  ) t(id,owner,age_days)",
             ).execute(&mut *tx).await.unwrap();
-            let role_only = retention_boundary(&mut tx,30,2,100,Some(ActiveRoots::Satellite(&[]))).await.unwrap();
-            let page = retention_candidates(&mut tx,&role_only,None,None).await.unwrap();
+            let satellite = Some(ActiveRoots::Satellite(42, &[]));
+            let role_only = retention_boundary(&mut tx,30,2,100,satellite).await.unwrap();
+            let page = retention_candidates(&mut tx,&role_only,None,None,false).await.unwrap();
             let ids: Vec<_> = page.iter().map(|row| row.id.as_str()).collect();
             assert_eq!(ids,["00000001","00000004","00000005","00000008"]);
 
             let origin = (42, uuid::Uuid::from_u128(7));
             let mut cursor = OriginRetentionCursor::default();
             assert!(cursor.enter(origin));
-            cursor.boundary = Some(retention_boundary(&mut tx,30,2,5,Some(ActiveRoots::Satellite(&[]))).await.unwrap());
+            cursor.boundary = Some(retention_boundary(&mut tx,30,2,5,satellite).await.unwrap());
             let mut deleted = Vec::new();
             loop {
                 let previous = cursor.after_id.clone();
                 let mut page = retention_candidates(&mut tx,cursor.boundary.as_ref().unwrap(),
-                    previous.as_deref(),Some(1)).await.unwrap();
+                    previous.as_deref(),Some(1),false).await.unwrap();
                 let Some(candidate) = page.pop() else { break };
                 sqlx::query("DELETE FROM df.instances WHERE id=$1").bind(&candidate.id).execute(&mut *tx).await.unwrap();
                 if deleted.is_empty() {
@@ -3719,8 +3781,8 @@ mod tests {
                 assert!(cursor.enter(origin));
             }
             assert_eq!(deleted,["00000001","00000004","00000005","00000008","00000009","0000000a"]);
-            let next_scan = retention_boundary(&mut tx,30,2,5,Some(ActiveRoots::Satellite(&[]))).await.unwrap();
-            let page = retention_candidates(&mut tx,&next_scan,None,None).await.unwrap();
+            let next_scan = retention_boundary(&mut tx,30,2,5,satellite).await.unwrap();
+            let page = retention_candidates(&mut tx,&next_scan,None,None,false).await.unwrap();
             assert_eq!(page.len(),1);
             assert_eq!(page[0].id,"00000003","the later completion counts only on the next scan");
             tx.rollback().await.unwrap();
