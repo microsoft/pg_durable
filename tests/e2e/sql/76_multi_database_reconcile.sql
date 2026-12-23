@@ -103,7 +103,7 @@ BEGIN
     FOR attempt IN 1..300 LOOP
         EXECUTE format('SELECT EXISTS (SELECT 1 FROM %1$I.history h JOIN %1$I.instances i
             ON i.instance_id = h.instance_id AND i.current_execution_id = h.execution_id
-            WHERE h.instance_id = $1 AND h.event_data::jsonb->>''type'' = ''ExternalSubscribed''
+            WHERE h.instance_id = $1 AND h.event_data::jsonb->>''type'' = ''ExternalSubscribedPersistent''
                 AND h.event_data::jsonb->>''name'' = $2)', df.duroxide_schema())
             INTO subscribed USING engine_id, signal_name;
         IF subscribed THEN

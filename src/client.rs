@@ -10,6 +10,7 @@
 //! recover from connection failures by re-creating the pool on next call.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -19,9 +20,12 @@ use pgrx::prelude::*;
 use sqlx::Connection;
 use tokio::runtime::Runtime;
 
+use crate::activities::load_function_graph::{self, TransactionGraphProbe};
+use crate::orchestrations::execute_function_graph;
 use crate::types::{
     backend_control_connection_options, connect_as_user_for_new_transaction, new_backend_provider,
-    postgres_connection_string, read_backend_control_state, BackendControlState,
+    postgres_connection_string, read_backend_control_state, BackendControlState, FunctionGraph,
+    SignalDelivery,
 };
 
 /// Cached tokio runtime for client operations.
@@ -288,40 +292,268 @@ pub(crate) fn is_connection_error_for_test(err: &str) -> bool {
     is_connection_error(err)
 }
 
-async fn list_running_descendants(client: &Client, root_instance_id: &str) -> Vec<String> {
-    let tree = match client.get_instance_tree(root_instance_id).await {
-        Ok(tree) => tree,
-        Err(e) => {
-            warning!(
-                "pg_durable: failed to inspect instance tree for signal fan-out (root={}): {:?}",
-                root_instance_id,
-                e
-            );
-            return vec![];
+struct SignalRecipient {
+    instance: String,
+    delivery: Option<SignalDelivery>,
+}
+
+// Subtrees and restarted loops carry the graph inline. The initial root
+// instead records it as the result of one of the graph-loading activities.
+#[derive(serde::Deserialize)]
+struct SignalInput {
+    node_id: Option<String>,
+    graph: Option<String>,
+}
+
+// OrchestrationStarted, then at most one activity and one timer (two
+// events each) per admission poll, absent interleaved external events.
+const GRAPH_LOAD_PREFIX: i64 =
+    1 + 4 * execute_function_graph::GRAPH_WAIT_POLLS_PER_EXECUTION as i64;
+
+async fn loaded_signal_graph(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    instance: &str,
+    execution: i64,
+) -> Result<Option<String>, String> {
+    // Correlate the completion with its schedule: another activity's result
+    // must never be mistaken for a graph. A probe can have earlier retries.
+    let query = format!(
+        "WITH history AS NOT MATERIALIZED (
+             SELECT event_id, event_data::pg_catalog.json AS event
+             FROM {schema}.history
+             WHERE instance_id OPERATOR(pg_catalog.=) $1
+               AND execution_id OPERATOR(pg_catalog.=) $2
+               AND event_id OPERATOR(pg_catalog.>) 1
+               AND event_id OPERATOR(pg_catalog.<=) $5
+         )
+         SELECT s.event OPERATOR(pg_catalog.->>) 'name',
+                c.event OPERATOR(pg_catalog.->>) 'result'
+         FROM history c JOIN history s
+           ON s.event_id OPERATOR(pg_catalog.=)
+              (c.event OPERATOR(pg_catalog.->>) 'source_event_id')::pg_catalog.int8
+         WHERE (c.event OPERATOR(pg_catalog.->>) 'type') OPERATOR(pg_catalog.=) 'ActivityCompleted'
+           AND (s.event OPERATOR(pg_catalog.->>) 'type') OPERATOR(pg_catalog.=) 'ActivityScheduled'
+           AND (s.event OPERATOR(pg_catalog.->>) 'name')
+               OPERATOR(pg_catalog.=) ANY (ARRAY[$3, $4]::pg_catalog.text[])
+         ORDER BY c.event_id DESC LIMIT 1"
+    );
+    let mut end = GRAPH_LOAD_PREFIX;
+    loop {
+        let load: Option<(String, Option<String>)> = sqlx::query_as(&query)
+            .bind(instance)
+            .bind(execution)
+            .bind(load_function_graph::NAME)
+            .bind(load_function_graph::TRANSACTION_AWARE_NAME)
+            .bind(end)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| format!("Failed to inspect recorded graph: {e}"))?;
+        match load {
+            Some((name, result)) if name == load_function_graph::NAME => return Ok(result),
+            Some((_, Some(result))) => match serde_json::from_str(&result) {
+                Ok(TransactionGraphProbe::Ready { graph }) => return Ok(Some(graph)),
+                Ok(TransactionGraphProbe::InProgress | TransactionGraphProbe::Retry) => {}
+                _ => return Ok(None),
+            },
+            _ => {}
         }
+
+        // Signals received during admission also take event IDs. Widen the
+        // prefix only if the graph is still pending and history extends past it.
+        let more: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS (SELECT FROM {schema}.history
+             WHERE instance_id OPERATOR(pg_catalog.=) $1
+               AND execution_id OPERATOR(pg_catalog.=) $2
+               AND event_id OPERATOR(pg_catalog.>) $3)"
+        ))
+        .bind(instance)
+        .bind(execution)
+        .bind(end)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| format!("Failed to inspect graph admission history: {e}"))?;
+        if !more {
+            return Ok(None);
+        }
+        end = end.saturating_mul(2);
+    }
+}
+
+fn signal_input(event: &str, root: bool) -> Option<SignalInput> {
+    let duroxide::EventKind::OrchestrationStarted { name, input, .. } =
+        serde_json::from_str(event).ok()?
+    else {
+        return None;
     };
+    let expected = if root {
+        execute_function_graph::NAME
+    } else {
+        execute_function_graph::SUBTREE_NAME
+    };
+    if name != expected {
+        return None;
+    }
+    serde_json::from_str(&input).ok()
+}
 
-    let mut descendants = Vec::new();
-    for child_instance_id in tree.all_ids {
-        if child_instance_id == root_instance_id {
-            continue;
+async fn recorded_signal_graph(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    instance: &str,
+    root: bool,
+) -> Result<(Option<FunctionGraph>, Option<String>), String> {
+    // Event 1 is OrchestrationStarted in each duroxide execution.
+    let current: Option<(i64, String)> = sqlx::query_as(&format!(
+        "SELECT i.current_execution_id, h.event_data
+         FROM {schema}.instances i
+         JOIN {schema}.history h
+           ON h.instance_id OPERATOR(pg_catalog.=) i.instance_id
+          AND h.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+          AND h.event_id OPERATOR(pg_catalog.=) 1
+         WHERE i.instance_id OPERATOR(pg_catalog.=) $1"
+    ))
+    .bind(instance)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Failed to inspect signal recipient {instance}: {e}"))?;
+    let Some((execution, event)) = current else {
+        return Ok((None, None));
+    };
+    let Some(input) = signal_input(&event, root) else {
+        return Ok((None, None));
+    };
+    let snapshot = match input.graph {
+        None if root => loaded_signal_graph(pool, schema, instance, execution).await?,
+        graph => graph,
+    };
+    Ok((
+        snapshot.and_then(|s| serde_json::from_str(&s).ok()),
+        input.node_id,
+    ))
+}
+
+fn inherited_signal_scope<'a>(
+    graph: &FunctionGraph,
+    root: &str,
+    parent: &str,
+    instance: &'a str,
+) -> Option<&'a str> {
+    let lineage = crate::node_status::InstanceLineage::parse(instance)?;
+    if instance.split_once("::")?.0 != root
+        || lineage.parent()?.0 != parent
+        || lineage
+            .generations()
+            .iter()
+            .any(|&generation| generation <= 0)
+    {
+        return None;
+    }
+    let node = *lineage.node_ids().last()?;
+    graph.nodes.contains_key(node).then_some(node)
+}
+
+async fn signal_recipients(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    root_instance_id: &str,
+    signal_name: &str,
+) -> Result<(Vec<SignalRecipient>, bool), String> {
+    let (root_graph, _) = recorded_signal_graph(pool, schema, root_instance_id, true).await?;
+    let mut recipients = Vec::new();
+    let mut consider = |instance: &str, graph: Option<&FunctionGraph>, scope: Option<&str>| {
+        if let (Some(graph), Some(scope)) = (graph, scope) {
+            if graph.can_wait_for_signal(scope, signal_name) == Some(false) {
+                return;
+            }
         }
+        recipients.push(SignalRecipient {
+            instance: instance.to_owned(),
+            delivery: graph.map(|graph| graph.signal_delivery),
+        });
+    };
+    let root = root_graph.as_ref();
+    consider(
+        root_instance_id,
+        root,
+        root.map(|g| g.root_node_id.as_str()),
+    );
 
-        match client.get_instance_info(&child_instance_id).await {
-            Ok(info) if info.status.eq_ignore_ascii_case("running") => {
-                descendants.push(child_instance_id);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                warning!(
-                    "pg_durable: failed to inspect child instance status for signal fan-out (child={}): {:?}",
-                    child_instance_id, e
-                );
-            }
+    // The handlers registered at duroxide's default version (1.0.0) pass
+    // the immutable graph through build_subtree_input and every restart.
+    // Walk through terminal ancestors, but prune cancelling subtrees: a RACE
+    // loser can still look Running after its parent resumes. A cancellation
+    // can itself be delayed, so visible_at cannot distinguish it from timers.
+    // CASE gates JSON parsing on a literal tag or a possible Unicode escape.
+    let children: Vec<(String, String, bool)> = sqlx::query_as(&format!(
+        "WITH RECURSIVE tree(id, parent, inherited, status) AS (
+             SELECT $1::pg_catalog.text, NULL::pg_catalog.text, EXISTS (
+                 SELECT FROM {schema}.instances
+                 WHERE instance_id OPERATOR(pg_catalog.=) $1
+                   AND orchestration_version OPERATOR(pg_catalog.=) $3
+             ), NULL::pg_catalog.text
+             UNION
+             SELECT i.instance_id, i.parent_instance_id,
+                    t.inherited AND e.status IS NOT NULL
+                      AND i.orchestration_name OPERATOR(pg_catalog.=) $2
+                      AND COALESCE(i.orchestration_version OPERATOR(pg_catalog.=) $3, false),
+                    e.status
+             FROM tree t JOIN {schema}.instances i
+               ON i.parent_instance_id OPERATOR(pg_catalog.=) t.id
+             LEFT JOIN {schema}.executions e
+               ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
+              AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+             WHERE (SELECT true FROM {schema}.orchestrator_queue q
+                    WHERE q.instance_id OPERATOR(pg_catalog.=) i.instance_id
+                      AND CASE WHEN pg_catalog.strpos(q.work_item, '\"CancelInstance\"') OPERATOR(pg_catalog.>) 0
+                                 OR pg_catalog.strpos(q.work_item, E'\\\\u') OPERATOR(pg_catalog.>) 0
+                               THEN q.work_item::pg_catalog.jsonb OPERATOR(pg_catalog.?) 'CancelInstance'
+                               ELSE false END
+                    LIMIT 1) IS NULL
+         )
+         SELECT id, parent, inherited FROM tree
+         WHERE parent IS NOT NULL AND (status IS NULL OR pg_catalog.lower(status)
+             OPERATOR(pg_catalog.=) ANY (ARRAY['running', 'continuedasnew']::pg_catalog.text[]))"
+    ))
+    .bind(root_instance_id)
+    .bind(execute_function_graph::SUBTREE_NAME)
+    .bind("1.0.0")
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Failed to inspect signal recipients: {e}"))?;
+    let mut parents = HashMap::with_capacity(children.len());
+    for (instance, parent, inherited) in &children {
+        parents.insert(instance.as_str(), parent.as_str());
+        let scope = root
+            .filter(|_| *inherited)
+            .and_then(|graph| inherited_signal_scope(graph, root_instance_id, parent, instance));
+        if let Some(scope) = scope {
+            consider(instance, root, Some(scope));
+        } else {
+            let (graph, scope) = recorded_signal_graph(pool, schema, instance, false).await?;
+            consider(instance, graph.as_ref(), scope.as_deref());
         }
     }
 
-    descendants
+    // An ancestor blocked on a matching descendant would consume its copy
+    // at a later wait. Follow only live links and visit each edge at most once.
+    let mut blocked = HashSet::new();
+    for recipient in &recipients {
+        let mut id = recipient.instance.as_str();
+        while let Some(parent) = parents.remove(id) {
+            blocked.insert(parent);
+            id = parent;
+        }
+    }
+    recipients.retain(|r| !blocked.contains(r.instance.as_str()));
+    let missed_wait = recipients.is_empty()
+        && root.is_some_and(|graph| {
+            graph
+                .nodes
+                .values()
+                .any(|node| node.waits_for_signal(signal_name) == Some(true))
+        });
+    Ok((recipients, missed_wait))
 }
 
 pub(crate) struct PendingSubmission {
@@ -354,9 +586,12 @@ impl PendingSubmission {
         get_client_runtime().block_on(async {
             // This is the same WorkItem and provider function used by
             // Client::start_orchestration, but shares the reservation transaction.
+            // Match the provider's millisecond fetch cutoff so a signal sent
+            // in this tick cannot be visible before the start.
             let result = sqlx::query(&format!(
                 "SELECT {schema}.enqueue_orchestrator_work(
-                     $1, $2, pg_catalog.clock_timestamp(), NULL, NULL, NULL)",
+                     $1, $2, pg_catalog.date_trunc('milliseconds', pg_catalog.clock_timestamp()),
+                     NULL, NULL, NULL)",
                 schema = self.schema,
             ))
             .bind(&self.instance_id)
@@ -652,37 +887,129 @@ pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<(), St
     })
 }
 
+const SIGNAL_BATCH_BYTES: usize = 1024 * 1024;
+
+async fn enqueue_signal_batch(
+    connection: &mut sqlx::PgConnection,
+    statement: &str,
+    ids: &[&str],
+    items: &[String],
+) -> Result<(), String> {
+    sqlx::query(statement)
+        .bind(ids)
+        .bind(items)
+        .execute(connection)
+        .await
+        .map_err(|e| format!("Failed to enqueue signal: {e}"))?;
+    Ok(())
+}
+
+async fn enqueue_signal(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    recipients: &[SignalRecipient],
+    name: &str,
+    data: &str,
+    batch_bytes: usize,
+) -> Result<(), String> {
+    if recipients.is_empty() {
+        return Ok(());
+    }
+    // Keep each statement bounded, but give the entire broadcast one
+    // visibility timestamp and one commit.
+    let statement = format!(
+        "SELECT {schema}.enqueue_orchestrator_work(
+             instance_id, work_item, pg_catalog.date_trunc('milliseconds', pg_catalog.transaction_timestamp()),
+             NULL, NULL, NULL)
+         FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]),
+                         pg_catalog.unnest($2::pg_catalog.text[])) AS messages(instance_id, work_item)"
+    );
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("Failed to begin signal broadcast: {e}"))?;
+    let result = async {
+        let mut ids = Vec::new();
+        let mut items = Vec::new();
+        let mut remaining = batch_bytes;
+        for SignalRecipient { instance, delivery } in recipients {
+            // Before admission there is no recorded delivery mode yet.
+            for kind in [SignalDelivery::Positional, SignalDelivery::Queued] {
+                if delivery.is_some_and(|mode| mode != kind) {
+                    continue;
+                }
+                let item = match kind {
+                    SignalDelivery::Positional => WorkItem::ExternalRaised {
+                        instance: instance.clone(),
+                        name: name.to_owned(),
+                        data: data.to_owned(),
+                    },
+                    SignalDelivery::Queued => WorkItem::QueueMessage {
+                        instance: instance.clone(),
+                        name: name.to_owned(),
+                        data: data.to_owned(),
+                    },
+                };
+                let item =
+                    serde_json::to_string(&item).map_err(|e| format!("Invalid signal: {e}"))?;
+                // Each bound array element has a four-byte length prefix.
+                let cost = instance.len() + item.len() + 2 * size_of::<i32>();
+                if cost > remaining && !items.is_empty() {
+                    enqueue_signal_batch(&mut tx, &statement, &ids, &items).await?;
+                    ids.clear();
+                    items.clear();
+                    remaining = batch_bytes;
+                }
+                ids.push(instance.as_str());
+                items.push(item);
+                remaining = remaining.saturating_sub(cost);
+            }
+        }
+        enqueue_signal_batch(&mut tx, &statement, &ids, &items).await
+    }
+    .await;
+    if let Err(error) = result {
+        tx.rollback()
+            .await
+            .map_err(|e| format!("{error}; signal rollback failed: {e}"))?;
+        return Err(error);
+    }
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit signal broadcast: {e}"))
+}
+
 /// Raise an external event (signal) to a running orchestration.
 pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> Result<(), String> {
     let inst_id = crate::origin::backend_engine_id(instance_id)?;
-    let evt_name = event_name.to_string();
-    let evt_data = data.to_string();
 
-    with_backend_client(|backend, rt| {
+    let missed_wait = with_backend_client(|backend, rt| {
         rt.block_on(async {
-            let client = &backend.client;
-            client
-                .raise_event(&inst_id, &evt_name, &evt_data)
-                .await
-                .map_err(|e| format!("Failed to raise event: {e:?}"))?;
-
-            for child_instance_id in list_running_descendants(client, &inst_id).await {
-                if let Err(e) = client
-                    .raise_event(&child_instance_id, &evt_name, &evt_data)
-                    .await
-                {
-                    warning!(
-                        "pg_durable: failed to fan out signal '{}' to child instance {}: {:?}",
-                        evt_name,
-                        child_instance_id,
-                        e
-                    );
-                }
-            }
-
-            Ok(())
+            let (recipients, missed_wait) = signal_recipients(
+                backend.provider.pool(),
+                backend.control.schema,
+                &inst_id,
+                event_name,
+            )
+            .await?;
+            enqueue_signal(
+                backend.provider.pool(),
+                backend.control.schema,
+                &recipients,
+                event_name,
+                data,
+                SIGNAL_BATCH_BYTES,
+            )
+            .await?;
+            Ok(missed_wait)
         })
-    })
+    })?;
+    if missed_wait {
+        warning!(
+            "pg_durable: no active recipient for signal {event_name:?} on instance {instance_id}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -691,28 +1018,298 @@ mod tests {
     use super::*;
     use crate::types::worker_provider_config;
 
-    #[pg_test]
-    fn rolled_back_submission_id_is_retried() {
-        const SCHEMA: &str = "quota_reservation_test";
-        const ROLLED_BACK: &str = "c4270001";
-        const LOCAL_COLLISION: &str = "c4270002";
-        const AVAILABLE: &str = "c4270003";
+    fn isolated_provider(schema: &str) -> (duroxide_pg::PostgresProvider, sqlx::PgConnection) {
         let admin = Spi::get_one::<String>("SELECT current_user::text")
             .unwrap()
             .unwrap();
         let database = Spi::get_one::<String>("SELECT current_database()::text")
             .unwrap()
             .unwrap();
-        let owner = unsafe { pg_sys::GetUserId().to_u32() };
         let rt = get_client_runtime();
         let mut url = url::Url::parse(&postgres_connection_string()).unwrap();
         url.set_username(&admin).unwrap();
         url.set_path(&database);
         let provider = rt
             .block_on(duroxide_pg::PostgresProvider::new_with_config(
-                worker_provider_config(url.as_str(), SCHEMA),
+                worker_provider_config(url.as_str(), schema),
             ))
             .unwrap();
+        let caller = rt.block_on(crate::origin::metadata_test_connection(&admin, &database));
+        (provider, caller)
+    }
+
+    #[pg_test]
+    fn signal_routing_reads_one_snapshot_for_a_wide_join() {
+        const SCHEMA: &str = "signal_tree_test";
+        let (provider, mut caller) = isolated_provider(SCHEMA);
+        let pool = provider.pool();
+        // A balanced JOIN tree with 64 parked leaves, half waiting for "go".
+        let mut ids = vec!["feedface".to_owned()];
+        let mut nodes = serde_json::Map::new();
+        for n in 1..128 {
+            let node_id = format!("{n:08x}");
+            if n > 1 {
+                ids.push(format!("{}::1::{node_id}", ids[n / 2 - 1]));
+            }
+            let node = if n < 64 {
+                serde_json::json!({
+                    "id": node_id, "node_type": "JOIN", "submitted_by": "reader",
+                    "left_node": format!("{:08x}", 2 * n), "right_node": format!("{:08x}", 2 * n + 1)
+                })
+            } else {
+                let name = if n % 2 == 0 { "go" } else { "other" };
+                serde_json::json!({
+                    "id": node_id, "node_type": "SIGNAL", "submitted_by": "reader",
+                    "query": serde_json::json!({"signal_name": name}).to_string()
+                })
+            };
+            nodes.insert(node_id, node);
+        }
+        let graph = serde_json::json!({
+            "instance_id": ids[0], "root_node_id": "00000001", "nodes": nodes,
+            "signal_delivery": "queued"
+        });
+        get_client_runtime().block_on(async {
+            sqlx::query(
+                "INSERT INTO signal_tree_test.instances(instance_id, parent_instance_id,
+                     orchestration_name, orchestration_version, created_at, updated_at)
+                 SELECT id, ($1::text[])[(n/2)::int], CASE WHEN n = 1 THEN $2 ELSE $3 END,
+                        '1.0.0', now(), now() FROM unnest($1::text[]) WITH ORDINALITY t(id, n)",
+            )
+            .bind(&ids)
+            .bind(execute_function_graph::NAME)
+            .bind(execute_function_graph::SUBTREE_NAME)
+            .execute(pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO signal_tree_test.history(instance_id, execution_id, event_id,
+                     event_type, event_data, created_at)
+                 SELECT instance_id, 1, 1, 'Event', json_build_object(
+                     'type', 'OrchestrationStarted', 'name', orchestration_name, 'version', '1.0.0',
+                     'input', CASE WHEN parent_instance_id IS NULL
+                         THEN json_build_object('instance_id', instance_id, 'origin_xid', '123')::text
+                         ELSE json_build_object('node_id', right(instance_id, 8), 'graph', $1::text)::text
+                     END
+                 )::text, now() FROM signal_tree_test.instances",
+            )
+            .bind(graph.to_string())
+            .execute(pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO signal_tree_test.history(instance_id, execution_id, event_id,
+                     event_type, event_data, created_at)
+                 VALUES ($1, 1, 2, 'Event', json_build_object('type', 'ActivityScheduled',
+                             'name', $2::text, 'input', '{}')::text, now()),
+                        ($1, 1, 3, 'Event', json_build_object('type', 'ActivityCompleted',
+                             'source_event_id', 2, 'result', $3::text)::text, now())",
+            )
+            .bind(&ids[0])
+            .bind(load_function_graph::TRANSACTION_AWARE_NAME)
+            .bind(serde_json::to_string(&TransactionGraphProbe::Ready { graph: graph.to_string() }).unwrap())
+            .execute(pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO signal_tree_test.history(instance_id, execution_id, event_id,
+                     event_type, event_data, created_at)
+                 SELECT $1, 1, n, 'Event', json_build_object('type', 'ExternalEventPersistent',
+                        'name', 'other', 'data', n::text)::text, now() FROM generate_series(4, 2048) n",
+            )
+            .bind(&ids[0])
+            .execute(pool).await.unwrap();
+            // Count start and history projections separately, not wall-clock time.
+            sqlx::raw_sql(
+                "INSERT INTO signal_tree_test.executions(instance_id, execution_id, status, started_at)
+                 SELECT instance_id, 1, 'Running', now() FROM signal_tree_test.instances;
+                 ALTER TABLE signal_tree_test.history RENAME TO events;
+                 CREATE SEQUENCE signal_tree_test.reads;
+                 CREATE SEQUENCE signal_tree_test.inspected;
+                 CREATE VIEW signal_tree_test.history AS
+                 SELECT instance_id, execution_id, event_id,
+                        CASE WHEN (CASE WHEN event_id = 1 THEN nextval('signal_tree_test.reads')
+                                        ELSE nextval('signal_tree_test.inspected') END) > 0
+                             THEN event_data END AS event_data
+                 FROM signal_tree_test.events;",
+            ).execute(pool).await.unwrap();
+            let (routes, missed_wait) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            assert!(!missed_wait);
+            let reads: i64 = sqlx::query_scalar("SELECT last_value FROM signal_tree_test.reads")
+                .fetch_one(pool).await.unwrap();
+            assert_eq!(reads, 1);
+            let inspected: i64 = sqlx::query_scalar("SELECT last_value FROM signal_tree_test.inspected")
+                .fetch_one(pool).await.unwrap();
+            assert!((2..=2 * GRAPH_LOAD_PREFIX).contains(&inspected), "inspected {inspected} events");
+            assert_eq!(routes.len(), 32);
+            for id in ids[63..].iter().step_by(2) {
+                assert!(routes.iter().any(|r| &r.instance == id && r.delivery == Some(SignalDelivery::Queued)));
+            }
+
+            // An unfamiliar child must use its own record, or receive both
+            // kinds when that record is missing, even for an unrelated name.
+            sqlx::query("UPDATE signal_tree_test.instances SET orchestration_version = '2.0.0'
+                         WHERE instance_id = $1")
+                .bind(&ids[64]).execute(pool).await.unwrap();
+            let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            assert_eq!(routes.len(), 32);
+            let reads: i64 = sqlx::query_scalar("SELECT last_value FROM signal_tree_test.reads")
+                .fetch_one(pool).await.unwrap();
+            assert_eq!(reads, 3, "second send should read only the root and the unfamiliar child");
+            let (routes, missed_wait) = signal_recipients(pool, SCHEMA, &ids[0], "unused").await.unwrap();
+            assert!(routes.is_empty() && !missed_wait);
+            sqlx::query("DELETE FROM signal_tree_test.events WHERE instance_id = $1")
+                .bind(&ids[64]).execute(pool).await.unwrap();
+            let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            assert!(routes.iter().any(|r| r.instance == ids[64] && r.delivery.is_none()));
+
+            // Neither a backlog of future timers nor a signal named
+            // CancelInstance should hide this child or its descendants.
+            sqlx::query(
+                "INSERT INTO signal_tree_test.orchestrator_queue(instance_id, work_item, visible_at, created_at)
+                 SELECT $1, jsonb_build_object('TimerFired', jsonb_build_object(
+                     'instance', $1::text, 'execution_id', n, 'id', 2, 'fire_at_ms', 4102444800000
+                 ))::text, to_timestamp(4102444800), now() FROM generate_series(1, 4096) n
+                 UNION ALL SELECT $1, $2, now(), now()",
+            )
+            .bind(&ids[1])
+            .bind(serde_json::to_string(&WorkItem::QueueMessage {
+                instance: ids[1].clone(), name: "CancelInstance".into(), data: "{}".into(),
+            }).unwrap())
+            .execute(pool).await.unwrap();
+            let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            assert!(routes.iter().any(|r| r.instance == ids[63]));
+
+            // A delayed cancellation still excludes the entire subtree,
+            // including unknown descendants, even when the tag is escaped.
+            sqlx::query(
+                "INSERT INTO signal_tree_test.orchestrator_queue(instance_id, work_item, visible_at, created_at)
+                 VALUES ($1, $2, now() + interval '1 hour', now())",
+            )
+            .bind(&ids[1])
+            .bind(serde_json::to_string(&WorkItem::CancelInstance {
+                instance: ids[1].clone(), reason: "lost race".into(),
+            }).unwrap().replace("CancelInstance", r"Cancel\u0049nstance"))
+            .execute(pool).await.unwrap();
+            let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            assert_eq!(routes.len(), 16);
+            assert!(routes.iter().all(|r| r.instance.starts_with(&ids[2])));
+
+            // Interleaved arrivals can push the completion past the usual prefix.
+            sqlx::query(
+                "UPDATE signal_tree_test.events e SET event_data = other.event_data
+                 FROM signal_tree_test.events other
+                 WHERE e.instance_id = $1 AND other.instance_id = $1
+                   AND e.event_id IN (3, $2) AND other.event_id IN (3, $2)
+                   AND e.event_id <> other.event_id",
+            )
+            .bind(&ids[0]).bind(GRAPH_LOAD_PREFIX + 1).execute(pool).await.unwrap();
+            let (loaded, _) = recorded_signal_graph(pool, SCHEMA, &ids[0], true).await.unwrap();
+            assert_eq!(loaded.unwrap().signal_delivery, SignalDelivery::Queued);
+            sqlx::query("DROP SCHEMA signal_tree_test CASCADE")
+                .execute(&mut caller).await.unwrap();
+            pool.close().await;
+            caller.close().await.unwrap();
+        });
+    }
+
+    #[pg_test]
+    fn signal_batch_is_atomic_and_visible_with_its_start() {
+        const SCHEMA: &str = "signal_batch_test";
+        let rt = get_client_runtime();
+        let (provider, mut caller) = isolated_provider(SCHEMA);
+        let pool = provider.pool();
+        PendingSubmission {
+            transaction: Some(rt.block_on(pool.begin()).unwrap()),
+            schema: SCHEMA,
+            instance_id: "root".into(),
+        }
+        .enqueue("signal-test", "start")
+        .unwrap();
+
+        rt.block_on(async {
+            // Force separate statements and reject the final child copy.
+            sqlx::query(
+                "ALTER TABLE signal_batch_test.orchestrator_queue ADD CONSTRAINT reject_child_queue
+                 CHECK (instance_id <> 'child' OR NOT (work_item::jsonb ? 'QueueMessage'))",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+            let recipients = [
+                SignalRecipient { instance: "root".into(), delivery: None },
+                SignalRecipient { instance: "legacy".into(), delivery: Some(SignalDelivery::Positional) },
+                SignalRecipient { instance: "child".into(), delivery: Some(SignalDelivery::Queued) },
+            ];
+            let error = enqueue_signal(pool, SCHEMA, &recipients, "go", "failed", 100)
+                .await
+                .unwrap_err();
+            assert!(error.contains("reject_child_queue"), "{error}");
+            let remaining: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM signal_batch_test.orchestrator_queue",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(remaining, 1);
+
+            let cutoff: i64 = sqlx::query_scalar(
+                "SELECT floor(extract(epoch FROM visible_at) * 1000)::bigint
+                 FROM signal_batch_test.orchestrator_queue",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            sqlx::query("ALTER TABLE signal_batch_test.orchestrator_queue DROP CONSTRAINT reject_child_queue")
+                .execute(pool)
+                .await
+                .unwrap();
+            enqueue_signal(pool, SCHEMA, &recipients, "go", "sent", SIGNAL_BATCH_BYTES)
+                .await
+                .unwrap();
+            let kinds: Vec<(String, String)> = sqlx::query_as(
+                "SELECT instance_id, jsonb_object_keys(work_item::jsonb)
+                 FROM signal_batch_test.orchestrator_queue WHERE instance_id <> 'root' ORDER BY instance_id",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            assert_eq!(kinds, [
+                ("child".into(), "QueueMessage".into()),
+                ("legacy".into(), "ExternalRaised".into()),
+            ]);
+            // Put the unadmitted root's two events at the exact start cutoff
+            // without relying on the client finishing in that millisecond.
+            sqlx::query(
+                "UPDATE signal_batch_test.orchestrator_queue SET visible_at = to_timestamp($1::bigint / 1000.0)
+                 WHERE instance_id = 'root' AND NOT (work_item::jsonb ? 'StartOrchestration')",
+            )
+            .bind(cutoff)
+            .execute(pool)
+            .await
+            .unwrap();
+            let messages: serde_json::Value = sqlx::query_scalar(
+                "SELECT out_messages FROM signal_batch_test.fetch_orchestration_item($1, 30000)",
+            )
+            .bind(cutoff)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(messages[0]["StartOrchestration"]["input"], "start");
+            assert_eq!(messages[1]["ExternalRaised"]["data"], "sent");
+            assert_eq!(messages[2]["QueueMessage"]["data"], "sent");
+            sqlx::query("DROP SCHEMA signal_batch_test CASCADE")
+                .execute(&mut caller)
+                .await
+                .unwrap();
+            pool.close().await;
+            caller.close().await.unwrap();
+        });
+    }
+
+    #[pg_test]
+    fn rolled_back_submission_id_is_retried() {
+        const SCHEMA: &str = "quota_reservation_test";
+        const ROLLED_BACK: &str = "c4270001";
+        const LOCAL_COLLISION: &str = "c4270002";
+        const AVAILABLE: &str = "c4270003";
+        let owner = unsafe { pg_sys::GetUserId().to_u32() };
+        let rt = get_client_runtime();
+        let (provider, mut caller) = isolated_provider(SCHEMA);
         let pool = provider.pool();
         rt.block_on(
             sqlx::query(
@@ -722,8 +1319,6 @@ mod tests {
             .execute(pool),
         )
         .unwrap();
-        let mut caller = rt.block_on(crate::origin::metadata_test_connection(&admin, &database));
-
         let insert = "INSERT INTO df.instances (id,root_node,submitted_by)
                       VALUES ($1,$1,$2::bigint::oid::regrole)
                       ON CONFLICT (id) DO NOTHING RETURNING id";

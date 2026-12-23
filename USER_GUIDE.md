@@ -1926,9 +1926,41 @@ Retrying the whole statement can send duplicates. Send each signal in its
 own transaction, or catch `object_not_in_prerequisite_state` per instance
 in PL/pgSQL.
 
+For newly loaded workflows, a signal can satisfy a later wait, even across
+a loop restart. Each recipient consumes messages in order by signal name.
+A retry is a new message. Workflows loaded before the upgrade still need
+a matching wait in place when a signal arrives.
+
+At a loop restart, each recipient keeps its **oldest 100 unmatched messages
+across all signal names combined**. It discards newer unmatched messages
+beyond that limit, even if `df.signal()` returned `OK` for each one.
+
+If two active parallel branches can wait on `approval`, each gets one copy.
+Their parent does not also get a copy for a later `approval` wait. All
+copies are enqueued in one transaction.
+
+Stop resending once the workflow passes a wait. A retry or a reply that
+arrives after a timeout can satisfy the next wait on that name.
+Use a unique name per decision. If a loop reuses a name, verify the decision ID in the payload.
+
+**Wait for the branch to start.** `df.join()` and `df.join3()` branches,
+`df.race()` branches, non-root loops and the bodies of `continue_on_failure`
+loops run as child workflows. A signal sent before a child exists cannot
+reach it. Wait until the branch is running before sending.
+
+If a child waits for one decision and its parent later waits for another,
+**each decision must have a unique signal name**. Otherwise an early signal
+can queue for the parent without warning, and a retry to the child can
+approve both. A child still running after its wait can also receive a
+signal it never reads, even though `df.signal()` returns `OK`.
+
+If the recorded workflow contains a wait for the name but no active
+recipient matches, `df.signal()` issues a warning and returns `OK`. There
+is no such warning before the workflow loads or if even one branch matches.
+
 **Parameters:**
 - `instance_id` - The durable function instance ID (required)
-- `signal_name` - Name of the signal (must match what the instance is waiting for)
+- `signal_name` - Name used by the matching `df.wait_for_signal()` call
 - `signal_data` - Optional signal payload text (defaults to `'{}'`). Valid JSON is preserved as JSON; other text is delivered as a JSON string.
 
 ### Signal Result Format
@@ -1973,24 +2005,36 @@ SELECT df.signal('a1b2c3d4', 'approval', '{"approved": true, "approver": "jane@a
 
 ### Example: Multi-Party Approval
 
-Wait for multiple approvals using `df.join3()`:
+Use a distinct signal name for each approver. Each branch waits up to one
+hour. A timeout or a negative reply leaves the document unchanged.
 
 ```sql
 SELECT df.start(
     'SELECT id FROM documents WHERE id = 1' |=> 'doc'
-    ~> df.join3(
-        df.wait_for_signal('legal_approval'),
-        df.wait_for_signal('tech_approval'),
-        df.wait_for_signal('mgmt_approval')
-    ) |=> 'approvals'
-    ~> 'UPDATE documents SET status = ''approved'' WHERE id = $doc.id',
+    ~> (df.join3(
+        df.wait_for_signal('legal_approval', 3600),
+        df.wait_for_signal('tech_approval', 3600),
+        df.wait_for_signal('mgmt_approval', 3600)
+    ) |=> 'approvals')
+    ~> $sql$
+        UPDATE documents SET status = 'approved'
+        WHERE id = $doc.id AND (
+            SELECT bool_and(reply @> '{"timed_out":false,"data":{"approved":true}}')
+            FROM jsonb_array_elements($approvals::jsonb) AS decisions(reply)
+        )
+    $sql$,
     'multi-approval'
 );
 
--- Each approver sends their signal independently
-SELECT df.signal('abc123', 'legal_approval', '{"approved": true}');
-SELECT df.signal('abc123', 'tech_approval', '{"approved": true}');
-SELECT df.signal('abc123', 'mgmt_approval', '{"approved": true}');
+-- For a newly loaded workflow, use the returned ID to check each branch.
+SELECT query::jsonb->>'signal_name' AS signal_name
+FROM df.instance_nodes('a1b2c3d4')
+WHERE node_type = 'SIGNAL' AND inferred_status = 'running';
+
+-- Send each decision only once its own branch appears above.
+SELECT df.signal('a1b2c3d4', 'legal_approval', '{"approved": true}');
+SELECT df.signal('a1b2c3d4', 'tech_approval', '{"approved": true}');
+SELECT df.signal('a1b2c3d4', 'mgmt_approval', '{"approved": true}');
 ```
 
 ### Example: Webhook Callback Pattern

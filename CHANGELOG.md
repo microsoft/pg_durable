@@ -32,6 +32,22 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   `UPDATE` on at least one column of `df.instances` (included in standard
   grants). The lock lasts until the transaction ends, but a workflow can
   still finish between the check and delivery.
+- **Early signals (#456):** Newly loaded graphs queue signals by name.
+  Matching parallel branches each receive a copy, but their parent does
+  not also get a copy for a later wait. All copies are enqueued atomically.
+  Children between loop iterations can receive signals. A `df.join()`,
+  `df.join3()` or `df.race()` branch, a non-root loop or the body of a
+  `continue_on_failure` loop misses signals sent before that child starts.
+  Wait until the branch is running or send again then. If the recorded
+  graph contains a matching wait but no active recipient can receive the
+  signal, `df.signal()` warns and still returns `OK`.
+  At a loop restart, each recipient keeps the oldest 100 unmatched signals
+  across all names and discards the rest, even after `OK`.
+  **Upgrade:** For newly loaded workflows, retries and signals that arrive
+  after a timeout can satisfy later waits, including later loop iterations.
+  Stop resending once the workflow passes the wait. Use a unique signal
+  name per decision or check an identifier in the payload. Already loaded
+  graphs retain their original delivery behavior.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

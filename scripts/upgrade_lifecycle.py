@@ -261,7 +261,8 @@ class Cluster:
                             WHERE ((h.instance_id=c.instance_id
                                     AND h.execution_id=i.current_execution_id)
                                    OR h.instance_id LIKE c.instance_id || '::%')
-                              AND h.event_data::jsonb->>'type'='ExternalSubscribed'
+                              AND h.event_data::jsonb->>'type' IN
+                                  ('ExternalSubscribed', 'ExternalSubscribedPersistent')
                               AND h.event_data::jsonb->>'name'='resume') AS subscribed,
                     coalesce((SELECT jsonb_agg(jsonb_build_object(
                         'path', m.path, 'occurrence', m.occurrence,

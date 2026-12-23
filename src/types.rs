@@ -1354,6 +1354,16 @@ pub struct FunctionNode {
     pub database: Option<String>,
 }
 
+impl FunctionNode {
+    pub(crate) fn waits_for_signal(&self, name: &str) -> Option<bool> {
+        if !self.node_type.eq_ignore_ascii_case("SIGNAL") {
+            return Some(false);
+        }
+        let config: serde_json::Value = serde_json::from_str(self.query.as_deref()?).ok()?;
+        Some(config["signal_name"].as_str()? == name)
+    }
+}
+
 /// Supplies graph-local node IDs during materialization.
 ///
 /// IDs must be unique within a graph. Callers that persist the result must also
@@ -1552,9 +1562,80 @@ pub(crate) fn flatten_graph(
 pub struct FunctionGraph {
     pub instance_id: String,
     pub root_node_id: String,
+    #[serde(default, skip_serializing_if = "SignalDelivery::is_positional")]
+    pub signal_delivery: SignalDelivery,
     pub nodes: std::collections::BTreeMap<String, FunctionNode>,
     #[serde(default, skip_serializing_if = "SqlQuotingVersion::is_legacy")]
     pub sql_quoting_version: SqlQuotingVersion,
+}
+
+impl FunctionGraph {
+    /// Only a definite `false` permits skipping a recipient. The full graph
+    /// is shared, but each orchestration consumes signals in its own scope.
+    pub(crate) fn can_wait_for_signal(&self, root: &str, name: &str) -> Option<bool> {
+        let mut pending = vec![self.nodes.get(root)?];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(node) = pending.pop() {
+            if !visited.insert(&node.id) {
+                return None;
+            }
+            let kind = node.node_type.to_ascii_uppercase();
+            match kind.as_str() {
+                "SIGNAL" => {
+                    if node.waits_for_signal(name)? {
+                        return Some(true);
+                    }
+                }
+                "THEN" | "IF" => {
+                    pending.push(self.nodes.get(node.left_node.as_ref()?)?);
+                    pending.push(self.nodes.get(node.right_node.as_ref()?)?);
+                    if kind == "IF" {
+                        let config: serde_json::Value =
+                            serde_json::from_str(node.query.as_deref()?).ok()?;
+                        if config["condition_type"] != "result_has_rows" {
+                            pending.push(self.nodes.get(config["condition_node"].as_str()?)?);
+                        }
+                    }
+                }
+                "LOOP" if node.id == root => {
+                    let config = node
+                        .query
+                        .as_deref()
+                        .map(serde_json::from_str::<LoopConfig>)
+                        .transpose()
+                        .ok()?
+                        .unwrap_or_default();
+                    // Failure-isolated bodies run in a child, but the loop
+                    // always evaluates its own condition.
+                    if !config.continue_on_failure {
+                        pending.push(self.nodes.get(node.left_node.as_ref()?)?);
+                    }
+                    if let Some(condition) = config.condition_node {
+                        pending.push(self.nodes.get(&condition)?);
+                    }
+                }
+                // Parallel branches and nested loops have their own mailboxes.
+                "JOIN" | "RACE" | "LOOP" => {}
+                "SQL" | "HTTP" | "HTTP_MULTIPART" | "SLEEP" | "WAIT_SCHEDULE" | "BREAK" => {}
+                _ => return None,
+            }
+        }
+        Some(false)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalDelivery {
+    #[default]
+    Positional,
+    Queued,
+}
+
+impl SignalDelivery {
+    fn is_positional(&self) -> bool {
+        matches!(self, Self::Positional)
+    }
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -3291,6 +3372,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "SELECT 1, 'Bob'");
+    }
+
+    #[test]
+    fn signal_delivery_preserves_recorded_graph_bytes() {
+        let recorded = r#"{"instance_id":"instance","root_node_id":"root","nodes":{},"sql_quoting_version":"v1"}"#;
+        let mut graph: FunctionGraph = serde_json::from_str(recorded).unwrap();
+        assert_eq!(graph.signal_delivery, SignalDelivery::Positional);
+        assert_eq!(serde_json::to_string(&graph).unwrap(), recorded);
+
+        graph.signal_delivery = SignalDelivery::Queued;
+        let snapshot = serde_json::to_string(&graph).unwrap();
+        assert_eq!(
+            serde_json::from_str::<FunctionGraph>(&snapshot)
+                .unwrap()
+                .signal_delivery,
+            SignalDelivery::Queued
+        );
+    }
+
+    #[test]
+    fn signal_scope_includes_inline_conditions_but_not_delegated_bodies() {
+        let wait = |name: &str| {
+            serde_json::json!({
+                "id":name, "node_type":"SIGNAL", "submitted_by":"reader",
+                "query":serde_json::json!({"signal_name":name}).to_string()
+            })
+        };
+        let graph: FunctionGraph = serde_json::from_value(serde_json::json!({
+            "instance_id":"instance", "root_node_id":"outer",
+            "nodes":{
+                "outer":{"id":"outer", "node_type":"LOOP", "submitted_by":"reader",
+                         "left_node":"body", "query":r#"{"continue_on_failure":true,"condition_node":"if"}"#},
+                "if":{"id":"if", "node_type":"IF", "submitted_by":"reader",
+                      "left_node":"then", "right_node":"nested", "query":r#"{"condition_node":"check"}"#},
+                "nested":{"id":"nested", "node_type":"LOOP", "submitted_by":"reader","left_node":"inner"},
+                "body":wait("body"), "check":wait("check"), "then":wait("then"), "inner":wait("inner")
+            }
+        })).unwrap();
+        for name in ["check", "then"] {
+            assert_eq!(graph.can_wait_for_signal("outer", name), Some(true));
+        }
+        for (child, name) in [("body", "body"), ("nested", "inner")] {
+            assert_eq!(graph.can_wait_for_signal("outer", name), Some(false));
+            assert_eq!(graph.can_wait_for_signal(child, name), Some(true));
+        }
+        assert_eq!(graph.can_wait_for_signal("missing", "inner"), None);
     }
 
     #[test]

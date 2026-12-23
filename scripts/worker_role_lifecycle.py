@@ -189,7 +189,7 @@ def exercise_worker_lock_waits(cluster: Cluster) -> None:
                            role="df_e2e_user")
     wait_for(cluster, f"SELECT EXISTS (SELECT FROM {cluster.schema}.history "
              f"WHERE instance_id={literal(instance)} "
-             "AND event_data::jsonb->>'type'='ExternalSubscribed' "
+             "AND event_data::jsonb->>'type'='ExternalSubscribedPersistent' "
              "AND event_data::jsonb->>'name'='provider-lock');")
     with ThreadPoolExecutor(max_workers=1) as executor:
         signal = None
@@ -237,7 +237,7 @@ def exercise(cluster, pg_major):
             "'INSERT INTO public.worker_role_effects VALUES (''after'', current_user)')));",
             role="df_e2e_user")
         wait_for(cluster, f"SELECT EXISTS (SELECT FROM {cluster.schema}.history "
-                 f"WHERE instance_id={literal(instance)} AND event_data::jsonb->>'type'='ExternalSubscribed' "
+                 f"WHERE instance_id={literal(instance)} AND event_data::jsonb->>'type'='ExternalSubscribedPersistent' "
                  "AND event_data::jsonb->>'name'='worker-conversion');")
         # A workflow admitted before the role switch must not acquire worker rights on resume.
         cluster.sql(f"CREATE ROLE {WORKER_ROLE} LOGIN BYPASSRLS NOINHERIT; "
@@ -248,7 +248,7 @@ def exercise(cluster, pg_major):
             "'INSERT INTO public.worker_role_effects VALUES (''reserved'', current_user)'))",
             role=WORKER_ROLE)
         wait_for(cluster, f"SELECT EXISTS (SELECT FROM {cluster.schema}.history "
-                 f"WHERE instance_id={literal(reserved)} AND event_data::jsonb->>'type'='ExternalSubscribed')")
+                 f"WHERE instance_id={literal(reserved)} AND event_data::jsonb->>'type'='ExternalSubscribedPersistent')")
         cluster.sql(f"SELECT df.revoke_usage({literal(WORKER_ROLE)})")
         cluster.provision_worker()
         cluster.worker_role = WORKER_ROLE
