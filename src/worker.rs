@@ -2494,6 +2494,45 @@ async fn retire_engine_records_with_budget(
     .bind(fitting == 0)
     .fetch_one(&mut **tx)
     .await?;
+    if fitting == 0 && !tree.is_empty() {
+        // Without advisory locks, a dispatcher can hold a timer row before
+        // its dispatch token is visible. Ignore only timers we can lock.
+        let all_locked: bool = sqlx::query_scalar(&format!(
+            "WITH timers AS MATERIALIZED (
+                 SELECT q.id FROM {schema}.orchestrator_queue q
+                 JOIN pg_catalog.unnest($1::pg_catalog.text[]) AS t(id)
+                   ON t.id OPERATOR(pg_catalog.=) pg_catalog.split_part(q.instance_id, '::', 1)
+                 WHERE pg_catalog.starts_with(q.work_item, '{{\"TimerFired\":')
+             ), locked AS (
+                 SELECT q.id FROM {schema}.orchestrator_queue q
+                 JOIN timers t ON t.id OPERATOR(pg_catalog.=) q.id
+                 WHERE q.lock_token IS NULL FOR UPDATE OF q SKIP LOCKED
+             )
+             SELECT (SELECT pg_catalog.count(*) FROM timers)
+                    OPERATOR(pg_catalog.=) (SELECT pg_catalog.count(*) FROM locked)"
+        ))
+        .bind(&tree)
+        .fetch_one(&mut **tx)
+        .await?;
+        // A claim could have committed during the locking statement.
+        // Check its token in a fresh READ COMMITTED snapshot.
+        if !all_locked
+            || sqlx::query_scalar::<_, bool>(&format!(
+                "SELECT EXISTS (
+                     SELECT FROM {schema}.instance_locks l
+                     JOIN pg_catalog.unnest($1::pg_catalog.text[]) AS t(id)
+                       ON t.id OPERATOR(pg_catalog.=) pg_catalog.split_part(l.instance_id, '::', 1))"
+            ))
+            .bind(&tree)
+            .fetch_one(&mut **tx)
+            .await?
+        {
+            return Ok(EngineRetirement {
+                scanned,
+                ..Default::default()
+            });
+        }
+    }
     if !tree.is_empty() {
         // The provider's PL/pgSQL body has unqualified types and operators.
         sqlx::query("SET LOCAL search_path = pg_catalog, pg_temp")
@@ -2971,6 +3010,23 @@ mod tests {
                 assert!(retire_engine_records(&mut checks,"retention_engine",&root).await.unwrap().is_empty());
                 checks.rollback().await.unwrap();
                 sqlx::query("ROLLBACK TO fetching").execute(&mut *lock).await.unwrap();
+
+                // The dispatcher has claimed the timer but its token has
+                // not committed. The oversized tree gets no advisory locks.
+                sqlx::raw_sql(
+                    "SAVEPOINT timer_claim;
+                     SELECT id FROM retention_engine.orchestrator_queue
+                     WHERE instance_id='grandchild' FOR UPDATE SKIP LOCKED;
+                     INSERT INTO retention_engine.instance_locks(instance_id,lock_token,locked_at,locked_until)
+                     VALUES ('grandchild','claiming',1,2);"
+                ).execute(&mut *lock).await.unwrap();
+                let mut checks = pool.begin().await.unwrap();
+                sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *checks).await.unwrap();
+                let deferred = retire_engine_records_with_budget(&mut checks,"retention_engine",&root,2).await.unwrap();
+                assert_eq!(deferred.scanned,1);
+                assert!(deferred.is_empty(),"a claimed timer must defer the tree without waiting");
+                checks.rollback().await.unwrap();
+                sqlx::query("ROLLBACK TO timer_claim").execute(&mut *lock).await.unwrap();
 
                 let count_locks = "SELECT count(*) FROM pg_catalog.pg_locks
                     WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted";
