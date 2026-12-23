@@ -314,7 +314,9 @@ eventual cleanup, not an admission fence.
 
 ### Transient Graph Admission
 
-The transaction-aware graph activity preserves routing error classification.
+The transaction-aware graph activity limits lock waits on the satellite
+installation and graph to 150 ms. It logs the lock error (`55P03`) with the
+instance ID and lets the durable timer handle the wait, freeing the worker slot.
 Connection/resource waits, temporary disabled connections and retryable database
 errors feed the existing typed `retry` response and bounded orchestration backoff.
 Confirmed missing/replaced installations and malformed identities remain permanent

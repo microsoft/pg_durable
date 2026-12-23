@@ -10,11 +10,18 @@ CREATE TEMP TABLE _e87_state AS SELECT * FROM dblink('e87source', $sql$
         'pgdf-' || (SELECT oid FROM pg_database WHERE datname = current_database())
             || '-' || (SELECT replace(id::text, '-', '') FROM df._installation) || '-'
 $sql$) AS source(id text, prefix text);
-CREATE FUNCTION pg_temp.e87_wait(check_sql text, assertion text) RETURNS void LANGUAGE plpgsql AS $$
+CREATE FUNCTION pg_temp.e87_wait(check_sql text, assertion text, graph_admission boolean DEFAULT false)
+RETURNS void LANGUAGE plpgsql AS $$
 DECLARE deadline timestamptz := clock_timestamp() + interval '20 seconds'; ok bool;
 BEGIN
     LOOP
         PERFORM pg_stat_clear_snapshot();
+        IF graph_admission AND EXISTS (SELECT FROM pg_stat_activity
+                   WHERE datname = '_e87_origin' AND application_name = 'pg_durable:worker:management'
+                     AND state = 'active' AND query LIKE 'LOCK TABLE ONLY df._installation%'
+                     AND clock_timestamp() - query_start > interval '750 ms') THEN
+            RAISE EXCEPTION 'TEST FAILED: satellite graph admission held a worker slot too long';
+        END IF;
         EXECUTE check_sql INTO ok;
         IF ok IS TRUE THEN RETURN; END IF;
         IF clock_timestamp() > deadline THEN RAISE EXCEPTION 'TEST FAILED: %', assertion; END IF;
@@ -44,11 +51,16 @@ SELECT pg_temp.e87_wait('SELECT dblink_is_busy(''e87ddl'') = 0', 'DDL owns insta
 SELECT * FROM dblink_get_result('e87ddl') AS ddl(status text);
 SELECT * FROM dblink_get_result('e87ddl') AS ddl(status text);
 SELECT * FROM dblink_get_result('e87ddl') AS ddl(status text);
+CREATE TEMP TABLE _e87_before AS
+    SELECT count(*) AS waits FROM _e87_probe WHERE event->>'type' = 'ActivityCompleted'
+        AND event->>'result' LIKE '%in_progress%';
 SELECT pg_temp.e87_wait($check$
-    SELECT EXISTS (SELECT 1 FROM _e87_probe WHERE event->>'type' = 'ActivityCompleted'
-        AND event->>'result' LIKE '%%retry%%')
-        AND NOT EXISTS (SELECT 1 FROM _e87_probe WHERE event->>'type' = 'ActivityFailed')
-$check$, 'wrapper returns typed retry rather than terminal activity error');
+    SELECT (SELECT count(*) FROM _e87_probe WHERE event->>'type' = 'ActivityCompleted'
+        AND event->>'result' LIKE '%in_progress%') > (SELECT waits FROM _e87_before)
+        AND NOT EXISTS (SELECT 1 FROM _e87_probe WHERE event->>'type' = 'ActivityFailed'
+            OR event->>'result' LIKE '%retry%')
+$check$, 'waiting on the installation lock must not spend a graph retry', graph_admission => true);
+DROP TABLE _e87_before;
 SELECT dblink_exec('e87ddl', 'ROLLBACK');
 DO $$
 DECLARE status text; result jsonb;
@@ -93,5 +105,5 @@ SELECT dblink_disconnect('e87ddl');
 DROP DATABASE _e87_origin WITH (FORCE);
 DROP VIEW _e87_probe;
 DROP TABLE _e87_state;
-DROP FUNCTION pg_temp.e87_wait(text, text);
+DROP FUNCTION pg_temp.e87_wait(text, text, boolean);
 SELECT 'TEST PASSED: transaction-aware routing retries transient lock contention' AS result;

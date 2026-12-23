@@ -192,7 +192,9 @@ The caller transaction may remain open for an arbitrary amount of time after
 holding an execution connection: it begins the workflow after commit and
 terminates the engine record without executing SQL after rollback. Rolling back
 only the savepoint that contains `df.start()` is also treated as a rollback even
-if the enclosing transaction later commits.
+if the enclosing transaction later commits. A conflicting lock on `df.instances`
+or `df.nodes` can delay graph loading after commit. The worker waits for the
+lock without using up its retries for transient database failures.
 
 `'new'` provides the same rollback-survival outcome as Oracle autonomous
 transactions and `REQUIRES_NEW` propagation for **asynchronously started work**.
