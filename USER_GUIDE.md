@@ -2656,17 +2656,19 @@ Notes:
   what is removed.
 - In the control database, retention skips locked instances until a later pass.
   It waits for every known execution in the tree to finish and for queued
-  work and dispatch locks to clear. A delayed timer can therefore postpone
-  removal. Each transaction takes at most 64 dispatch advisory locks, or
+  work and dispatch locks to clear. An unused timer, such as a timeout
+  after a signal arrived, does not postpone removal of a finished workflow.
+  Each transaction takes at most 64 dispatch advisory locks, or
   `max_locks_per_transaction` if lower. A tree larger than that budget is
   checked on its own without those advisory locks, so the checks cannot
   exclude a simultaneous dispatch. The worker deletes engine records and
   `df` rows in one transaction.
-  A failed batch rolls back and is retried in smaller pages; an individual
-  failure is deferred until the next scan. For satellites, the two stores are in
-  different databases. The worker deletes engine records first; if the
-  satellite delete fails, `df` rows can remain without their engine records
-  until a later pass succeeds.
+  A failed batch rolls back and is retried in smaller pages. The worker
+  allows up to a minute to delete a single tree's engine history without
+  extending lock waits. An individual failure is deferred until the next scan.
+  For satellites, the two stores are in different databases. The worker
+  deletes engine records first; if the satellite delete fails, `df` rows
+  can remain without their engine records until a later pass succeeds.
 - Reconciliation is best-effort: if a pass fails it is logged and retried on the
   next interval; it never stops workflow execution.
 - If you need to retain terminal history beyond these limits (e.g. for auditing),

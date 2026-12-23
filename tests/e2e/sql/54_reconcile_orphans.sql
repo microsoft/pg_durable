@@ -82,6 +82,37 @@ END $$;
 
 DROP TABLE _orphan;
 
+-- An early signal leaves a losing timer, but not a live workflow.
+CREATE TEMP TABLE _early_signal AS
+    SELECT df.start(df.wait_for_signal('early', 86400), 'early-signal') AS id;
+DO $$
+DECLARE
+    target text := (SELECT id FROM _early_signal);
+    queued boolean;
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        EXECUTE format('SELECT EXISTS (SELECT FROM %I.orchestrator_queue
+            WHERE instance_id=$1 AND work_item::jsonb ? ''TimerFired'' AND visible_at>now())',
+            df.duroxide_schema()) INTO queued USING target;
+        EXIT WHEN queued;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT queued THEN RAISE EXCEPTION 'TEST FAILED: no signal timeout queued'; END IF;
+    PERFORM df.signal(target, 'early');
+END $$;
+DO $$
+DECLARE target text := (SELECT id FROM _early_signal);
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        IF NOT EXISTS (SELECT FROM df.instances WHERE id=target) AND NOT pg_temp.duroxide_has(target) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: losing timer prevented retirement of %', target;
+END $$;
+DROP TABLE _early_signal;
+
 -- ===========================================================================
 -- Scenario 2: a live, df-backed instance is left alone (reconciliation is not so
 -- aggressive that it touches instances pg_durable still tracks). A signal wait

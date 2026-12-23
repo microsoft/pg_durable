@@ -2461,11 +2461,13 @@ async fn retire_engine_records_with_budget(
     // A single oversized tree cannot be split. Keep the fresh snapshot,
     // terminal, queue and token checks but omit its per-member locks.
     let scanned = fitting.max(1) as usize;
-    // A queued child may not yet have an instances row. Both composed and
-    // legacy child names carry the root before the first `::`.
+    // A queued child may not yet have an instances row. A losing timer
+    // can outlive a terminal tree; its dispatch lock still blocks deletion.
+    // Both provider encodings start with the externally tagged variant.
     let (roots, tree): (Vec<String>, Vec<String>) = sqlx::query_as(&format!(
         "{trees}, busy AS (
              SELECT pg_catalog.split_part(instance_id, '::', 1) AS id FROM {schema}.orchestrator_queue
+             WHERE NOT pg_catalog.starts_with(work_item, '{{\"TimerFired\":')
              UNION ALL
              SELECT pg_catalog.split_part(instance_id, '::', 1) FROM {schema}.worker_queue
              UNION ALL
@@ -2497,6 +2499,13 @@ async fn retire_engine_records_with_budget(
         sqlx::query("SET LOCAL search_path = pg_catalog, pg_temp")
             .execute(&mut **tx)
             .await?;
+        // A long history cannot be split once the batch is down to one
+        // tree. Allow more time for the delete, not for acquiring locks.
+        if roots.len() == 1 {
+            sqlx::query("SET LOCAL statement_timeout = '60s'")
+                .execute(&mut **tx)
+                .await?;
+        }
         let deleted: i64 = sqlx::query_scalar(&format!(
             "SELECT instances_deleted FROM {schema}.delete_instances_atomic($1, false)"
         ))
@@ -2507,6 +2516,9 @@ async fn retire_engine_records_with_budget(
             return Err(sqlx::Error::Protocol(
                 "incomplete control engine deletion".into(),
             ));
+        }
+        if roots.len() == 1 {
+            crate::origin::configure_metadata_transaction(tx).await?;
         }
     }
     Ok(EngineRetirement { scanned, roots })
@@ -2944,6 +2956,8 @@ mod tests {
                 assert!(retire_engine_records(&mut checks,"retention_engine",&root).await.unwrap().is_empty());
                 sqlx::raw_sql(
                     "DELETE FROM retention_engine.orchestrator_queue;
+                     INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
+                     VALUES ('grandchild','{\"TimerFired\": {\"instance\": \"grandchild\"}}',now()+interval '1 day',now());
                      INSERT INTO retention_engine.instance_locks(instance_id,lock_token,locked_at,locked_until)
                      VALUES ('grandchild','held',1,2);"
                 ).execute(&mut *checks).await.unwrap();
@@ -2975,6 +2989,15 @@ mod tests {
                 assert!(retire_engine_records_with_budget(&mut checks,"retention_engine",&root,2).await.unwrap().is_empty());
                 sqlx::query("UPDATE retention_engine.executions SET status='Completed' WHERE instance_id='grandchild'")
                     .execute(&mut *checks).await.unwrap();
+                // Model a long history with a slow engine delete and a short
+                // transaction-local deadline instead of millions of events.
+                sqlx::raw_sql(
+                    "CREATE FUNCTION retention_engine.slow_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN PERFORM pg_sleep(0.75); RETURN NULL; END $$;
+                     CREATE TRIGGER slow_delete BEFORE DELETE ON retention_engine.instances
+                     FOR EACH STATEMENT EXECUTE FUNCTION retention_engine.slow_delete();
+                     SET LOCAL statement_timeout = '500ms';"
+                ).execute(&mut *checks).await.unwrap();
                 let oversized = retire_engine_records_with_budget(&mut checks,"retention_engine",&root,2).await.unwrap();
                 assert_eq!(oversized.roots,root);
                 let held: i64 = sqlx::query_scalar(count_locks).fetch_one(&mut *checks).await.unwrap();
@@ -2983,6 +3006,10 @@ mod tests {
                     "SELECT count(*) FROM retention_engine.instances WHERE instance_id IN ('000003eb','child','grandchild')"
                 ).fetch_one(&mut *checks).await.unwrap();
                 assert_eq!(remaining,0,"an oversized terminal tree must still retire");
+                let timers: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM retention_engine.orchestrator_queue WHERE instance_id='grandchild'"
+                ).fetch_one(&mut *checks).await.unwrap();
+                assert_eq!(timers,0,"retiring the terminal tree must remove its losing timer");
                 checks.rollback().await.unwrap();
 
                 sqlx::raw_sql(
