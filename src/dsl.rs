@@ -1076,43 +1076,29 @@ fn acquire_instance_quota_lock(user_oid: pg_sys::Oid) {
         locktag_type: pg_sys::LockTagType::LOCKTAG_ADVISORY as u8,
         locktag_lockmethodid: pg_sys::USER_LOCKMETHOD as u8,
     };
-    // A nested start occupies an activity slot. Bound only this wait, without
-    // changing lock_timeout for the rest of the workflow's SQL statement.
-    let deadline = is_in_workflow_context().then(|| {
-        let timeout_ms = match unsafe { pg_sys::LockTimeout } {
-            timeout @ 1..=1500 => timeout as u64,
-            _ => 1500,
-        };
-        Instant::now() + Duration::from_millis(timeout_ms)
-    });
-    loop {
-        let result = unsafe {
-            pg_sys::LockAcquire(
-                &tag,
-                pg_sys::ExclusiveLock as i32,
+    // A nested start needs a place in the lock queue, but cannot occupy an
+    // activity slot indefinitely. GUC_ACTION_SAVE scopes the cap to this wait;
+    // PostgreSQL also unwinds it on transaction or subtransaction abort.
+    let nested = is_in_workflow_context();
+    unsafe {
+        let saved = (nested && !matches!(pg_sys::LockTimeout, 1..=1500)).then(|| {
+            let level = pg_sys::NewGUCNestLevel();
+            pg_sys::set_config_option(
+                c"lock_timeout".as_ptr(),
+                c"1500ms".as_ptr(),
+                pg_sys::GucContext::PGC_USERSET,
+                pg_sys::GucSource::PGC_S_SESSION,
+                pg_sys::GucAction::GUC_ACTION_SAVE,
+                true,
+                PgLogLevel::ERROR as i32,
                 false,
-                deadline.is_some(),
-            )
-        };
-        if result != pg_sys::LockAcquireResult::LOCKACQUIRE_NOT_AVAIL {
-            return;
+            );
+            level
+        });
+        pg_sys::LockAcquire(&tag, pg_sys::ExclusiveLock as i32, false, false);
+        if let Some(level) = saved {
+            pg_sys::AtEOXact_GUC(true, level);
         }
-        let Some(deadline) = deadline else {
-            pgrx::error!("failed to acquire df.start() admission lock");
-        };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            ErrorReport::new(
-                PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
-                "df.start() in workflow timed out waiting for the instance quota lock",
-                function_name!(),
-            )
-            .set_hint("Finish the preceding submitting transaction for this role and database.")
-            .report(PgLogLevel::ERROR);
-        }
-        // Retry even after the final sleep: a short lock_timeout may fit in one poll.
-        std::thread::sleep(remaining.min(Duration::from_millis(10)));
-        pgrx::check_for_interrupts!();
     }
 }
 

@@ -178,9 +178,15 @@ CREATE TEMP TABLE _quota_nested AS SELECT * FROM dblink('quota_parent', $sql$
     SELECT df.start($step$
         DO $nested$ BEGIN
             PERFORM pg_advisory_xact_lock(910091, 1);
-            PERFORM df.start('SELECT 1', 'quota-nested-child');
-        EXCEPTION WHEN lock_not_available THEN
-            RAISE EXCEPTION 'nested lock timeout: %', SQLERRM;
+            SET LOCAL lock_timeout = '20s';
+            BEGIN
+                PERFORM df.start('SELECT 1', 'quota-nested-child');
+            EXCEPTION WHEN lock_not_available THEN
+                IF current_setting('lock_timeout') <> '20s' THEN
+                    RAISE EXCEPTION 'lock_timeout leaked after failed admission';
+                END IF;
+                RAISE EXCEPTION 'nested lock timeout: %', SQLSTATE;
+            END;
         END $nested$
     $step$, 'quota-parent')
 $sql$) AS started(id TEXT);
@@ -202,7 +208,7 @@ BEGIN
     outcome := df.await_instance(parent, 10);
     IF outcome IS DISTINCT FROM 'failed' OR NOT EXISTS (
         SELECT FROM df.nodes WHERE instance_id = parent AND status = 'failed'
-            AND result::text LIKE '%nested lock timeout:%instance quota lock%'
+            AND result::text LIKE '%nested lock timeout: 55P03%'
     ) OR EXISTS (SELECT FROM df.instances WHERE label = 'quota-nested-child') THEN
         RAISE EXCEPTION 'TEST FAILED: expected bounded in-workflow quota wait';
     END IF;
@@ -212,9 +218,73 @@ BEGIN
     END IF;
 END $$;
 SELECT dblink_exec('quota_parent', 'ROLLBACK');
-SELECT dblink_disconnect('quota_parent');
 DROP VIEW _quota_role_ids;
 DROP TABLE _quota_nested, _quota_before;
+
+-- Hold admission while the workflow queues, then line up three short
+-- submissions behind it. Nonblocking polling never enters this queue.
+SELECT dblink_connect('quota_peer_' || n, format(
+    'host=localhost dbname=%L port=%s user=start_limits_other',
+    current_database(), current_setting('port'))) FROM generate_series(1, 3) n;
+BEGIN;
+SELECT pg_advisory_xact_lock(910091, 2);
+CREATE TEMP TABLE _quota_queued AS SELECT * FROM dblink('quota_parent', $sql$
+    SELECT df.start($step$
+        DO $nested$ BEGIN
+            PERFORM pg_advisory_xact_lock(910091, 2);
+            SET LOCAL lock_timeout = '5s';
+            PERFORM df.start('SELECT 1', 'quota-queued-child');
+            IF current_setting('lock_timeout') <> '5s' THEN
+                RAISE EXCEPTION 'lock_timeout leaked after successful admission';
+            END IF;
+        END $nested$
+    $step$, 'quota-queued-parent')
+$sql$) AS started(id TEXT);
+SELECT dblink_exec('quota_parent', 'BEGIN');
+SELECT * FROM dblink('quota_parent', 'SELECT df.start(''SELECT 1'')') AS started(id TEXT);
+COMMIT;
+DO $$
+DECLARE
+    nested_pid INTEGER;
+    peers INTEGER;
+BEGIN
+    FOR attempt IN 1..500 LOOP
+        SELECT pid INTO nested_pid FROM pg_locks
+        WHERE locktype = 'advisory' AND classid = x'50474451'::int AND objsubid = 3
+          AND objid = 'start_limits_other'::regrole::oid AND NOT granted;
+        EXIT WHEN FOUND;
+        PERFORM pg_sleep(0.01);
+    END LOOP;
+    IF nested_pid IS NULL THEN
+        RAISE EXCEPTION 'TEST FAILED: nested start did not join the admission queue';
+    END IF;
+    FOR i IN 1..3 LOOP
+        IF dblink_send_query('quota_peer_' || i, 'SELECT df.start(''SELECT 1'')') <> 1 THEN
+            RAISE EXCEPTION 'TEST FAILED: could not send peer start';
+        END IF;
+    END LOOP;
+    FOR attempt IN 1..100 LOOP
+        SELECT count(*) INTO peers FROM pg_locks
+        WHERE locktype = 'advisory' AND classid = x'50474451'::int AND objsubid = 3
+          AND NOT granted AND nested_pid = ANY(pg_blocking_pids(pid));
+        EXIT WHEN peers = 3;
+        PERFORM pg_sleep(0.01);
+    END LOOP;
+    PERFORM dblink_exec('quota_parent', 'COMMIT');
+    IF peers <> 3 THEN
+        RAISE EXCEPTION 'TEST FAILED: expected three clients queued behind the nested start, got %', peers;
+    END IF;
+    FOR i IN 1..3 LOOP
+        PERFORM pg_temp.quota_finish('quota_peer_' || i, false);
+        PERFORM dblink_disconnect('quota_peer_' || i);
+    END LOOP;
+    IF df.await_instance((SELECT id FROM _quota_queued), 10) IS DISTINCT FROM 'completed'
+       OR NOT EXISTS (SELECT FROM df.instances WHERE label = 'quota-queued-child') THEN
+        RAISE EXCEPTION 'TEST FAILED: queued nested start did not submit its child';
+    END IF;
+END $$;
+SELECT dblink_disconnect('quota_parent');
+DROP TABLE _quota_queued;
 
 SELECT df.cancel(id) FROM df.instances
 WHERE submitted_by IN ('start_limits_race'::regrole, 'start_limits_other'::regrole);
