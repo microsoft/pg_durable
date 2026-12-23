@@ -850,8 +850,8 @@ SELECT job.id, v.ord, v.name, v.query, v.deps FROM job, (VALUES
               <h3>Postgres Native AI pipeline, built on pg_durable</h3>
               <p class="hp-sub">
                 HorizonDB layers a managed, end-to-end AI pipeline on top of pg_durable's durable
-                execution — every stage is checkpointed, retried, and crash-safe, from raw data to
-                ready-to-query vectors.
+                execution, from raw data to ready-to-query vectors. pg_durable checkpoints every
+                stage so the pipeline survives crashes, and the managed service retries stages that fail.
               </p>
               <div class="hp-flow">
                 <div class="hp-stage"><span class="hp-num">1</span><strong>Ingest</strong><span>Load docs &amp; data</span></div>
