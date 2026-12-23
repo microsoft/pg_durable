@@ -63,7 +63,7 @@ A pg_durable function is a graph of SQL steps that PostgreSQL executes and check
 - The workflow definition moves into SQL and starts with `df.start(...)`.
 - Retry state, progress tracking, and checkpointing move into Postgres instead of bespoke app code.
 - Some app-tier workers, queue consumers, or scheduler glue can disappear entirely.
-- Operational visibility comes from Postgres tables such as `df.instances`, using the same auth and backup model as your data.
+- Check workflow status in Postgres tables such as `df.instances`. To preserve workflows, use a physical cluster backup. [A logical dump omits workflow metadata](USER_GUIDE.md#backup-and-restore).
 
 ### When not to use it
 
@@ -366,7 +366,7 @@ measurements are opt-in.
 pg_durable is a PostgreSQL extension (built with [pgrx](https://github.com/pgcentralfoundation/pgrx)) — everything runs inside the PostgreSQL server, no external services. The extension exposes a SQL DSL for building function graphs and registers a background worker that executes them durably on top of two lower-level Rust libraries:
 
 - [duroxide](https://github.com/microsoft/duroxide) — a durable task framework providing the orchestration runtime (deterministic replay, checkpoints, sub-orchestrations, timers).
-- [duroxide-pg](https://github.com/microsoft/duroxide-pg) — a PostgreSQL-backed state provider for duroxide. It persists runtime state (instances, history, work queues) in a dedicated `duroxide.*` schema owned by the extension.
+- [duroxide-pg](https://github.com/microsoft/duroxide-pg) — a PostgreSQL-backed state provider for duroxide. The worker creates the runtime tables (instances, history, work queues) in the control database's `_duroxide` schema (`duroxide` on older installations).
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
@@ -389,7 +389,7 @@ pg_durable is a PostgreSQL extension (built with [pgrx](https://github.com/pgcen
 │                                                                    │
 │  Schemas                                                           │
 │    df.*         DSL graphs (nodes, instances, vars)                │
-│    duroxide.*   runtime state (owned by duroxide-pg)               │
+│    _duroxide.*  runtime state in the control database              │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
