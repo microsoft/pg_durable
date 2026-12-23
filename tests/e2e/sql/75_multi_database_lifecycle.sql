@@ -277,13 +277,16 @@ SELECT dblink_exec('e2e72_peer', $remote$
         EXCEPTION WHEN object_not_in_prerequisite_state THEN
             NULL;
         END;
+        -- Cancel the shadow before a signal can put work in its empty engine queue.
+        UPDATE df.instances SET status = 'running' WHERE id = local_id;
+        cancel_result := df.cancel(local_id, 'e2e72 peer shadow cancellation');
+        IF cancel_result IS DISTINCT FROM format('Instance %s cancelled: e2e72 peer shadow cancellation', local_id)
+            OR df.status(local_id) IS DISTINCT FROM 'cancelled' THEN
+            RAISE EXCEPTION 'TEST FAILED [peer shadow cancellation]: %', cancel_result;
+        END IF;
         -- A terminal check alone does not exercise routing to the local engine.
         UPDATE df.instances SET status = 'running' WHERE id = local_id;
         PERFORM df.signal(local_id, 'e2e72-release', '{"source":"wrong-peer"}');
-        cancel_result := df.cancel(local_id, 'e2e72 peer shadow cancellation');
-        IF cancel_result IS DISTINCT FROM format('Instance %s cancelled: e2e72 peer shadow cancellation', local_id) THEN
-            RAISE EXCEPTION 'TEST FAILED [peer shadow cancellation]: %', cancel_result;
-        END IF;
     END $check$;
 $remote$);
 
@@ -308,11 +311,13 @@ BEGIN
         NULL;
     END;
     UPDATE df.instances SET status = 'running' WHERE id = local_id;
-    PERFORM df.signal(local_id, 'e2e72-release', '{"source":"wrong-control"}');
     cancel_result := df.cancel(local_id, 'e2e72 control shadow cancellation');
-    IF cancel_result IS DISTINCT FROM format('Instance %s cancelled: e2e72 control shadow cancellation', local_id) THEN
+    IF cancel_result IS DISTINCT FROM format('Instance %s cancelled: e2e72 control shadow cancellation', local_id)
+        OR df.status(local_id) IS DISTINCT FROM 'cancelled' THEN
         RAISE EXCEPTION 'TEST FAILED [control shadow cancellation]: %', cancel_result;
     END IF;
+    UPDATE df.instances SET status = 'running' WHERE id = local_id;
+    PERFORM df.signal(local_id, 'e2e72-release', '{"source":"wrong-control"}');
 END $$;
 RESET SESSION AUTHORIZATION;
 
