@@ -445,6 +445,16 @@ Give each column a distinct alias in `SELECT` or `RETURNING` to keep all
 values. Cast unsupported types to a supported type such as `text`. An error
 reading a particular value can still occur after the statement has committed.
 
+PostgreSQL `json` accepts `\u0000` in a key or string, but `jsonb` cannot
+store that character. The SQL step still succeeds and its writes stand.
+The worker logs a warning and leaves the node's stored `result` as SQL
+`NULL`, not a zero-row result. This also applies to other nodes such as
+`df.break()`. Return the `json` column as `text` to preserve its escapes.
+
+If a later step substitutes a literal U+0000 into SQL, that step fails before
+its statement runs. Look for `U+0000` in the failed node's `result` using
+`df.instance_nodes()`.
+
 ### Cron Expression Format
 
 ```
@@ -963,10 +973,11 @@ verbatim in a JSON envelope. pg_durable base64-encodes it and sets `"encoding": 
 {"status": 200, "body": "SUQzBAAAAAAA…", "encoding": "base64", "ok": true}
 ```
 
-A body is treated as text when the `Content-Type` is missing, `text/*`, a `+json` / `+xml`
-/ `+yaml` type, or one of the common application types (`application/json`,
-`application/xml`, `application/yaml`, `application/x-www-form-urlencoded`, and friends).
-Everything else is base64.
+For `text/*`, common text types such as `application/json`, and types ending
+in `+json`, `+xml` or `+yaml`, pg_durable decodes the body as text. If the
+decoded text contains U+0000, the response keeps its status and headers but
+returns the original body bytes as base64. For other or missing content
+types, the body is text only if it is valid UTF-8 without U+0000.
 
 To store the raw bytes, decode on the way in:
 
@@ -3574,13 +3585,17 @@ SELECT df.status('a1b2c3d4');
 
 If the status is `Failed`, proceed to the next steps. If it's `Completed` but results are wrong, skip to Step 3.
 
-#### Step 2: Check the Overall Result
+#### Step 2: Check Failed Nodes
 
 ```sql
-SELECT df.result('a1b2c3d4');
+SELECT node_id, node_type, result
+FROM df.instance_nodes('a1b2c3d4')
+WHERE status = 'failed';
 ```
 
-For failed instances, this often contains an error message from the runtime. Look for clues like connection errors, permission denied, or SQL syntax errors.
+The failed node's `result` can contain an error message, such as a permission
+error or a `U+0000` substitution error. `df.result()` only returns the stored
+result of a completed root node.
 
 #### Step 3: Visualize the Execution Tree
 
@@ -3613,7 +3628,8 @@ This shows every node in the graph with its status and result. Key things to loo
 | What to check | What it means |
 |---------------|---------------|
 | A node with `status = 'failed'` | This is the node that caused the failure |
-| A node with `result = NULL` and `status = 'completed'` | The SQL returned no rows |
+| A completed node with `result IS NULL` | No result was stored. For example, the worker discarded a value containing U+0000. |
+| A SQL result with `"row_count": 0` and `"rows": []` | The statement returned no rows. |
 | A node with `inferred_status = 'skipped'` | The node was on a branch that was decided against (untaken `df.if()` arm, right side of a failed `df.then()`, or losing `df.race()` arm) and never (further) ran |
 | `inferred_status = 'pending'` on a node that previously completed | The node belongs to an earlier loop iteration and will re-run |
 | Result contains `{"jsonb": null}` | Possible type extraction issue — see "Known Limitations" below |
@@ -3651,11 +3667,11 @@ WHERE result_name = 'total';
 #### Known Limitations of Node Inspection
 
 - **Template SQL only**: The `query` column shows the SQL template with `$name` placeholders, not the substituted SQL that actually ran. If variable substitution caused the bug, you won't see the final SQL.
-- **No per-node error messages**: When a node fails, the error details are in the PostgreSQL server logs, not in the nodes table. The `result` column for a failed node may be NULL.
+- **Missing error details**: If a failed node's `result` is `NULL`, check the PostgreSQL server logs for details.
 
 #### Debugging Checklist
 
-1. **Status is `Failed`?** → Check `df.result()` for the error, then `df.instance_nodes()` to find which node failed
+1. **Status is `Failed`?** → Check the failed node's `result` in `df.instance_nodes()`
 2. **Status is `Completed` but wrong results?** → Trace variable flow through `df.instance_nodes()`, check each named result
 3. **Status stuck on `Pending` or `Running`?** → Check that the background worker is alive (see "Extension Exists But Workflows Don't Start")
 4. **Variable has unexpected value?** → Check the producing node's `result` column; remember results are JSON objects, not bare values

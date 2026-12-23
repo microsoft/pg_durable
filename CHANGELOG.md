@@ -34,6 +34,13 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   binary-only upgrade causes the step to fail the next time it runs, for
   example in an existing loop. Restart affected workflows with distinct
   aliases in `SELECT` or `RETURNING`.
+- **JSON results (#456):** When a `json` key or string contains U+0000, the
+  worker records the node's status, logs a warning and leaves its stored
+  result `NULL`. The SQL step still succeeds. A later step that substitutes
+  U+0000 into SQL fails before running its statement.
+- **HTTP responses (#456):** If a response declared as text decodes to a
+  string containing U+0000, the inline response now preserves the original
+  bytes as base64 along with the status and headers.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
