@@ -2430,6 +2430,11 @@ async fn retire_engine_records_with_budget(
     if ids.is_empty() {
         return Ok(EngineRetirement::default());
     }
+    // Fetch picks the oldest visible item before taking either lock. Leave
+    // two minutes beyond the single-tree delete deadline for both paths.
+    let timer = r#"pg_catalog.starts_with(q.work_item, '{"TimerFired":')"#;
+    let distant = "COALESCE(q.visible_at OPERATOR(pg_catalog.>) (pg_catalog.clock_timestamp()
+                   OPERATOR(pg_catalog.+) pg_catalog.make_interval(mins => 3)), false)";
     let trees = format!(
         "WITH RECURSIVE trees(root, id, ord) AS (
              SELECT d.id, d.id, d.ord FROM pg_catalog.unnest($1::pg_catalog.text[]) WITH ORDINALITY AS d(id, ord)
@@ -2439,7 +2444,8 @@ async fn retire_engine_records_with_budget(
          )"
     );
     // A loop can have many more descendants than roots. Materialize a prefix
-    // of whole trees before attempting any provider dispatch locks.
+    // of whole trees before attempting any provider dispatch locks. Do not
+    // hold a near timer's advisory lock through a different tree's delete.
     let (fitting, locked): (i64, Vec<String>) = sqlx::query_as(&format!(
         "{trees}, costs AS (
              SELECT ord, pg_catalog.sum(pg_catalog.count(*)) OVER (ORDER BY ord) AS locks
@@ -2449,6 +2455,9 @@ async fn retire_engine_records_with_budget(
                  $2::pg_catalog.int8, pg_catalog.current_setting('max_locks_per_transaction')::pg_catalog.int8)
          ), members AS MATERIALIZED (
              SELECT t.id FROM trees t JOIN fitting f ON t.ord OPERATOR(pg_catalog.=) f.ord
+             WHERE NOT EXISTS (SELECT FROM {schema}.orchestrator_queue q
+                               WHERE q.instance_id OPERATOR(pg_catalog.=) t.id
+                                 AND {timer} AND NOT {distant})
          )
          SELECT (SELECT pg_catalog.count(*) FROM fitting),
                 ARRAY(SELECT id FROM members WHERE pg_catalog.pg_try_advisory_xact_lock(
@@ -2461,17 +2470,19 @@ async fn retire_engine_records_with_budget(
     // A single oversized tree cannot be split. Keep the fresh snapshot,
     // terminal, queue and token checks but omit its per-member locks.
     let scanned = fitting.max(1) as usize;
-    // A queued child may not yet have an instances row. A losing timer
-    // can outlive a terminal tree; its dispatch lock still blocks deletion.
-    // Both provider encodings start with the externally tagged variant.
+    // A queued child may not yet have an instances row. If a near timer
+    // appeared on a locked key since the first snapshot, release the batch
+    // rather than hold up its dispatcher through a peer's deletion.
     let (roots, tree): (Vec<String>, Vec<String>) = sqlx::query_as(&format!(
         "{trees}, busy AS (
-             SELECT pg_catalog.split_part(instance_id, '::', 1) AS id FROM {schema}.orchestrator_queue
-             WHERE NOT pg_catalog.starts_with(work_item, '{{\"TimerFired\":')
+             SELECT pg_catalog.split_part(q.instance_id, '::', 1) AS id,
+                    {timer} AND q.instance_id OPERATOR(pg_catalog.=) ANY($2::pg_catalog.text[]) AS held_timer
+             FROM {schema}.orchestrator_queue q
+             WHERE NOT {timer} OR NOT {distant}
              UNION ALL
-             SELECT pg_catalog.split_part(instance_id, '::', 1) FROM {schema}.worker_queue
+             SELECT pg_catalog.split_part(instance_id, '::', 1), false FROM {schema}.worker_queue
              UNION ALL
-             SELECT pg_catalog.split_part(instance_id, '::', 1) FROM {schema}.instance_locks
+             SELECT pg_catalog.split_part(instance_id, '::', 1), false FROM {schema}.instance_locks
          ), checked AS (
              SELECT t.root, t.id, i.instance_id,
                     pg_catalog.bool_and(
@@ -2485,6 +2496,7 @@ async fn retire_engine_records_with_budget(
              LEFT JOIN {schema}.instances i ON i.instance_id OPERATOR(pg_catalog.=) t.id
              LEFT JOIN {schema}.executions e ON e.instance_id OPERATOR(pg_catalog.=) t.id
                   AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+             WHERE NOT EXISTS (SELECT FROM busy WHERE held_timer)
          )
          SELECT ARRAY(SELECT root FROM checked WHERE ready AND id OPERATOR(pg_catalog.=) root),
                 ARRAY(SELECT instance_id FROM checked WHERE ready AND instance_id IS NOT NULL)"
@@ -2496,20 +2508,17 @@ async fn retire_engine_records_with_budget(
     .await?;
     if fitting == 0 && !tree.is_empty() {
         // Without advisory locks, a dispatcher can hold a timer row before
-        // its dispatch token is visible. Locking a due timer can stall the
-        // queue, so leave two minutes beyond the one-minute delete deadline.
+        // its dispatch token is visible. Ignore only timers we can lock.
         let all_locked: bool = sqlx::query_scalar(&format!(
             "WITH timers AS MATERIALIZED (
                  SELECT q.id FROM {schema}.orchestrator_queue q
                  JOIN pg_catalog.unnest($1::pg_catalog.text[]) AS t(id)
                    ON t.id OPERATOR(pg_catalog.=) pg_catalog.split_part(q.instance_id, '::', 1)
-                 WHERE pg_catalog.starts_with(q.work_item, '{{\"TimerFired\":')
+                 WHERE {timer}
              ), locked AS (
                  SELECT q.id FROM {schema}.orchestrator_queue q
                  JOIN timers t ON t.id OPERATOR(pg_catalog.=) q.id
-                 WHERE q.lock_token IS NULL
-                   AND q.visible_at OPERATOR(pg_catalog.>) (pg_catalog.clock_timestamp()
-                       OPERATOR(pg_catalog.+) pg_catalog.make_interval(mins => 3))
+                 WHERE q.lock_token IS NULL AND {distant}
                  FOR UPDATE OF q SKIP LOCKED
              )
              SELECT (SELECT pg_catalog.count(*) FROM timers)
@@ -3032,18 +3041,30 @@ mod tests {
                 checks.rollback().await.unwrap();
                 sqlx::query("ROLLBACK TO timer_claim").execute(&mut *lock).await.unwrap();
 
+                // Include a peer that can be deleted even when the timer's
+                // tree cannot. Its delete must not hold up timer dispatch.
+                let pair = [root[0].clone(), "00000000".to_string()];
                 for seconds in [0, 120] {
                     sqlx::query("UPDATE retention_engine.orchestrator_queue
                                  SET visible_at=clock_timestamp()+make_interval(secs=>$1)")
                         .bind(f64::from(seconds)).execute(&pool).await.unwrap();
-                    let mut checks = pool.begin().await.unwrap();
-                    let due = retire_engine_records_with_budget(&mut checks,"retention_engine",&root,2).await.unwrap();
-                    assert!(due.is_empty(),"defer a timer due in {seconds}s");
-                    sqlx::query("SELECT id FROM retention_engine.orchestrator_queue
-                                 WHERE instance_id='grandchild' FOR UPDATE NOWAIT")
-                        .fetch_one(&mut *lock).await.unwrap();
-                    sqlx::query("ROLLBACK TO timer_claim").execute(&mut *lock).await.unwrap();
-                    checks.rollback().await.unwrap();
+                    for budget in [2, 4] {
+                        let mut checks = pool.begin().await.unwrap();
+                        let due = retire_engine_records_with_budget(&mut checks,"retention_engine",&pair,budget).await.unwrap();
+                        if budget == 2 {
+                            assert!(due.is_empty(),"defer a timer due in {seconds}s");
+                        } else {
+                            assert_eq!(due.roots, ["00000000"],"only the peer can retire");
+                        }
+                        let available: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext('grandchild'))")
+                            .fetch_one(&mut *lock).await.unwrap();
+                        assert!(available, "the dispatcher must not wait on the timer's advisory lock");
+                        sqlx::query("SELECT id FROM retention_engine.orchestrator_queue
+                                     WHERE instance_id='grandchild' FOR UPDATE NOWAIT")
+                            .fetch_one(&mut *lock).await.unwrap();
+                        sqlx::query("ROLLBACK TO timer_claim").execute(&mut *lock).await.unwrap();
+                        checks.rollback().await.unwrap();
+                    }
                 }
                 sqlx::query("UPDATE retention_engine.orchestrator_queue SET visible_at=now()+interval '1 day'")
                     .execute(&pool).await.unwrap();
