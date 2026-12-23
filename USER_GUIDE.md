@@ -1932,13 +1932,19 @@ A retry is a new message, and up to 100 unmatched messages per recipient
 carry over to the next iteration. Workflows loaded before the upgrade still
 need a matching wait in place when a signal arrives.
 
-`df.signal()` checks the recorded workflow and sends a copy to each active
-recipient that can wait on the name. For example, if `approval` occurs only
-in two of three parallel branches, each of those branches gets one copy.
-Neither the third branch nor the parent gets it. If the workflow has not
-loaded yet, the send still goes through. A child that does not yet exist
-misses the signal. All copies are enqueued in one transaction. `OK` is
-also possible when no recipient matches.
+If two parallel branches can wait on `approval`, each gets one copy.
+Their parent does not also get a copy for a later `approval` wait. All
+copies are enqueued in one transaction.
+
+**Wait for the branch to start.** `df.join()` and `df.join3()` branches,
+`df.race()` branches, non-root loops and the bodies of `continue_on_failure`
+loops run as child workflows. A signal sent before a child exists cannot
+reach it. Wait until the branch is running, or send again then if the
+decision is still pending.
+
+If the recorded workflow contains a wait for the name but no active
+recipient matches, `df.signal()` issues a warning and returns `OK`. There
+is no such warning before the workflow loads or if even one branch matches.
 
 **Parameters:**
 - `instance_id` - The durable function instance ID (required)
@@ -1987,24 +1993,36 @@ SELECT df.signal('a1b2c3d4', 'approval', '{"approved": true, "approver": "jane@a
 
 ### Example: Multi-Party Approval
 
-Wait for multiple approvals using `df.join3()`:
+Use a distinct signal name for each approver. Each branch waits up to one
+hour. A timeout or a negative reply leaves the document unchanged.
 
 ```sql
 SELECT df.start(
     'SELECT id FROM documents WHERE id = 1' |=> 'doc'
-    ~> df.join3(
-        df.wait_for_signal('legal_approval'),
-        df.wait_for_signal('tech_approval'),
-        df.wait_for_signal('mgmt_approval')
-    ) |=> 'approvals'
-    ~> 'UPDATE documents SET status = ''approved'' WHERE id = $doc.id',
+    ~> (df.join3(
+        df.wait_for_signal('legal_approval', 3600),
+        df.wait_for_signal('tech_approval', 3600),
+        df.wait_for_signal('mgmt_approval', 3600)
+    ) |=> 'approvals')
+    ~> $sql$
+        UPDATE documents SET status = 'approved'
+        WHERE id = $doc.id AND (
+            SELECT bool_and(reply @> '{"timed_out":false,"data":{"approved":true}}')
+            FROM jsonb_array_elements($approvals::jsonb) AS decisions(reply)
+        )
+    $sql$,
     'multi-approval'
 );
 
--- Each approver sends their signal independently
-SELECT df.signal('abc123', 'legal_approval', '{"approved": true}');
-SELECT df.signal('abc123', 'tech_approval', '{"approved": true}');
-SELECT df.signal('abc123', 'mgmt_approval', '{"approved": true}');
+-- For a newly loaded workflow, use the returned ID to check each branch.
+SELECT query::jsonb->>'signal_name' AS signal_name
+FROM df.instance_nodes('a1b2c3d4')
+WHERE node_type = 'SIGNAL' AND inferred_status = 'running';
+
+-- Send each decision only once its own branch appears above.
+SELECT df.signal('a1b2c3d4', 'legal_approval', '{"approved": true}');
+SELECT df.signal('a1b2c3d4', 'tech_approval', '{"approved": true}');
+SELECT df.signal('a1b2c3d4', 'mgmt_approval', '{"approved": true}');
 ```
 
 ### Example: Webhook Callback Pattern

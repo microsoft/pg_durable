@@ -161,6 +161,24 @@ CREATE TEMP TABLE _child AS SELECT df.start(
         'SELECT count(*) < 2 FROM test_signal_iterations'
     )
 ) AS id;
+-- The root has loaded the graph but its SQL prefix still holds up the child.
+-- EXPECT WARNING: no active recipient for signal "resume-child"
+DO $$
+DECLARE
+    instance text := (SELECT id FROM _child);
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        IF EXISTS (SELECT FROM df.nodes WHERE instance_id = instance
+                   AND node_type = 'SQL' AND status = 'running') THEN
+            IF df.signal(instance, 'resume-child', '0') IS DISTINCT FROM 'OK' THEN
+                RAISE EXCEPTION 'TEST FAILED: missing child should warn and return OK';
+            END IF;
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: child workflow prefix did not start';
+END $$;
 RESET SESSION AUTHORIZATION;
 SELECT id AS parent FROM _child \gset
 CREATE FUNCTION public.hold_child_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$

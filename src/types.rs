@@ -1354,6 +1354,16 @@ pub struct FunctionNode {
     pub database: Option<String>,
 }
 
+impl FunctionNode {
+    pub(crate) fn waits_for_signal(&self, name: &str) -> Option<bool> {
+        if !self.node_type.eq_ignore_ascii_case("SIGNAL") {
+            return Some(false);
+        }
+        let config: serde_json::Value = serde_json::from_str(self.query.as_deref()?).ok()?;
+        Some(config["signal_name"].as_str()? == name)
+    }
+}
+
 /// Supplies graph-local node IDs during materialization.
 ///
 /// IDs must be unique within a graph. Callers that persist the result must also
@@ -1572,9 +1582,7 @@ impl FunctionGraph {
             let kind = node.node_type.to_ascii_uppercase();
             match kind.as_str() {
                 "SIGNAL" => {
-                    let config: serde_json::Value =
-                        serde_json::from_str(node.query.as_deref()?).ok()?;
-                    if config["signal_name"].as_str()? == name {
+                    if node.waits_for_signal(name)? {
                         return Some(true);
                     }
                 }

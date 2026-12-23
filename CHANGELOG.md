@@ -33,11 +33,14 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   grants). The lock lasts until the transaction ends, but a workflow can
   still finish between the check and delivery.
 - **Early signals (#456):** Newly loaded graphs queue signals by name.
-  The root and active children, including children between loop iterations,
-  receive a copy only if they can wait on that name or their graph is not
-  yet known. All copies are enqueued atomically. Each recipient consumes
-  its own copy in order, including signals sent before its wait or after an
-  earlier timeout. Children that do not yet exist still miss the signal.
+  Matching parallel branches each receive a copy, but their parent does
+  not also get a copy for a later wait. All copies are enqueued atomically.
+  Children between loop iterations can receive signals. A `df.join()`,
+  `df.join3()` or `df.race()` branch, a non-root loop or the body of a
+  `continue_on_failure` loop misses signals sent before that child starts.
+  Wait until the branch is running or send again then. If the recorded
+  graph contains a matching wait but no active recipient can receive the
+  signal, `df.signal()` warns and still returns `OK`.
   Up to 100 unmatched signals carry over to the next loop execution.
   Already loaded graphs retain their original delivery behavior.
 - **Periodic metrics queries:** The background worker no longer has duroxide

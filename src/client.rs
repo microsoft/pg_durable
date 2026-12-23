@@ -427,7 +427,7 @@ async fn signal_recipients(
     schema: &str,
     root_instance_id: &str,
     signal_name: &str,
-) -> Result<Vec<SignalRecipient>, String> {
+) -> Result<(Vec<SignalRecipient>, bool), String> {
     let (root_graph, _) = recorded_signal_graph(pool, schema, root_instance_id, true).await?;
     let mut recipients = Vec::new();
     let mut consider = |instance: &str, graph: Option<&FunctionGraph>, scope: Option<&str>| {
@@ -505,7 +505,14 @@ async fn signal_recipients(
         }
     }
     recipients.retain(|r| !blocked.contains(r.instance.as_str()));
-    Ok(recipients)
+    let missed_wait = recipients.is_empty()
+        && root.is_some_and(|graph| {
+            graph
+                .nodes
+                .values()
+                .any(|node| node.waits_for_signal(signal_name) == Some(true))
+        });
+    Ok((recipients, missed_wait))
 }
 
 pub(crate) struct PendingSubmission {
@@ -935,9 +942,9 @@ async fn enqueue_signal(
 pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> Result<(), String> {
     let inst_id = crate::origin::backend_engine_id(instance_id)?;
 
-    with_backend_client(|backend, rt| {
+    let missed_wait = with_backend_client(|backend, rt| {
         rt.block_on(async {
-            let recipients = signal_recipients(
+            let (recipients, missed_wait) = signal_recipients(
                 backend.provider.pool(),
                 backend.control.schema,
                 &inst_id,
@@ -952,9 +959,16 @@ pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> 
                 data,
                 SIGNAL_BATCH_BYTES,
             )
-            .await
+            .await?;
+            Ok(missed_wait)
         })
-    })
+    })?;
+    if missed_wait {
+        warning!(
+            "pg_durable: no active recipient for signal {event_name:?} on instance {instance_id}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -1046,7 +1060,8 @@ mod tests {
                         CASE WHEN nextval('signal_tree_test.reads') > 0 THEN event_data END AS event_data
                  FROM signal_tree_test.events;",
             ).execute(pool).await.unwrap();
-            let routes = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            let (routes, missed_wait) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            assert!(!missed_wait);
             let reads: i64 = sqlx::query_scalar("SELECT last_value FROM signal_tree_test.reads")
                 .fetch_one(pool).await.unwrap();
             assert_eq!(reads, 1);
@@ -1060,14 +1075,16 @@ mod tests {
             sqlx::query("UPDATE signal_tree_test.instances SET orchestration_version = '2.0.0'
                          WHERE instance_id = $1")
                 .bind(&ids[64]).execute(pool).await.unwrap();
-            let routes = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
             assert_eq!(routes.len(), 32);
             let reads: i64 = sqlx::query_scalar("SELECT last_value FROM signal_tree_test.reads")
                 .fetch_one(pool).await.unwrap();
             assert_eq!(reads, 3, "second send should read only the root and the unfamiliar child");
+            let (routes, missed_wait) = signal_recipients(pool, SCHEMA, &ids[0], "unused").await.unwrap();
+            assert!(routes.is_empty() && !missed_wait);
             sqlx::query("DELETE FROM signal_tree_test.events WHERE instance_id = $1")
                 .bind(&ids[64]).execute(pool).await.unwrap();
-            let routes = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
             assert!(routes.iter().any(|r| r.instance == ids[64] && r.delivery.is_none()));
             sqlx::query("DROP SCHEMA signal_tree_test CASCADE")
                 .execute(&mut caller).await.unwrap();
