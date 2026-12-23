@@ -2957,9 +2957,13 @@ Check direct grants and inherited role privileges separately.
 
 > **Granting to `PUBLIC`:** `df.grant_usage('public')` grants every role access to
 > this database's `df` installation, not other installations. This defeats the
-> local deny-by-default posture. Combining it with `with_grant => true` also
-> exposes shared-engine metrics and delegation rights to every role. Naming a
-> role that does not exist fails on the first `GRANT`.
+> local deny-by-default posture. PostgreSQL does not allow `WITH GRANT OPTION`
+> for `PUBLIC`, so leave `with_grant` off.
+
+Use lowercase `'public'` to target all roles unambiguously. PostgreSQL reserves
+that spelling. Starting in 0.2.10, both grant helpers also accept `'PUBLIC'`
+for all roles unless a quoted role named `"PUBLIC"` exists. In that case,
+`'PUBLIC'` still targets just that role. Other role names remain case-sensitive.
 
 **Parameters:**
 
@@ -3058,8 +3062,8 @@ For non-superusers, `df.revoke_usage()` is subject to PostgreSQL's normal granto
 Installs upgraded from v0.1.1 retain legacy PUBLIC grants. To lock down an upgraded install to match the fresh-install security posture:
 
 ```sql
--- Revoke legacy PUBLIC grants
-SELECT df.revoke_usage('PUBLIC');
+-- Lowercase also works with older installed versions of the helper.
+SELECT df.revoke_usage('public');
 
 -- Then grant to specific roles
 SELECT df.grant_usage('app_role');

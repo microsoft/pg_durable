@@ -70,6 +70,12 @@ AS $fn$
 DECLARE
     grant_opt TEXT := '';
 BEGIN
+    -- PostgreSQL reserves lowercase public, but "PUBLIC" can be a real role.
+    IF p_role COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) 'PUBLIC'
+       AND pg_catalog.to_regrole('"PUBLIC"') IS NULL THEN
+        p_role := 'public';
+    END IF;
+
     IF with_grant THEN
         grant_opt := ' WITH GRANT OPTION';
     END IF;
@@ -114,6 +120,12 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $fn$
 BEGIN
+    -- PostgreSQL reserves lowercase public, but "PUBLIC" can be a real role.
+    IF p_role COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) 'PUBLIC'
+       AND pg_catalog.to_regrole('"PUBLIC"') IS NULL THEN
+        p_role := 'public';
+    END IF;
+
     -- Mirror of df.grant_usage(): undo exactly what it grants. Revoking schema
     -- USAGE is the access gate that locks the role out of ordinary df.*
     -- functions; the sensitive functions and table privileges are undone below.

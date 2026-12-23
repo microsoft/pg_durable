@@ -21,6 +21,10 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **PUBLIC privileges:** `df.grant_usage('PUBLIC')` and `df.revoke_usage('PUBLIC')`
+  now target all roles unless a role named `"PUBLIC"` exists. Use lowercase
+  `'public'` to target all roles unambiguously. Existing installations need
+  `ALTER EXTENSION pg_durable UPDATE` for the uppercase spelling.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
