@@ -204,9 +204,11 @@ The **epoch sentinel** solves this:
   If the initial insert failed, it compares the extension OID with the one captured
   before initialization instead. Both checks run on one polling connection in one
   transaction with a 1.5-second lock timeout and a 5-second statement timeout.
-- A rejected identity, a missing or changed OID, or an update that finds no row,
-  table or schema stops the runtime. A missing table or schema during login or
-  identity lookup is not evidence that the extension was dropped.
+- A rejected identity, a missing or changed OID, or a sentinel update that finds
+  no row, table or schema stops the runtime. A permission denial on that update
+  also stops dispatch so initialization can diagnose missing grants and retry.
+  Errors during login or identity lookup do not establish that the sentinel is
+  missing or inaccessible.
 - A failed connection or other query error, including a timeout, leaves the
   runtime running. The worker logs the error and retries at the next heartbeat.
 

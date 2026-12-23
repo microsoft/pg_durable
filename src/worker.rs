@@ -1093,14 +1093,14 @@ async fn heartbeat(pool: &sqlx::PgPool, epoch: &WorkerEpoch) -> Result<bool, sql
             .bind(id)
             .execute(&mut *tx)
             .await;
-            // A missing relation or schema during connection setup or identity
-            // validation says nothing about the sentinel.
+            // Only the UPDATE establishes that the sentinel is missing or
+            // inaccessible. Initialization diagnoses and retries missing grants.
             match updated {
                 Ok(result) => result.rows_affected() != 0,
                 Err(error)
                     if matches!(
                         error.as_database_error().and_then(|e| e.code()).as_deref(),
-                        Some("42P01" | "3F000")
+                        Some("42P01" | "3F000" | "42501")
                     ) =>
                 {
                     log!("pg_durable: epoch sentinel unavailable: {error}");

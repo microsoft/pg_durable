@@ -21,7 +21,7 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
-- **Worker heartbeat:** A connection or query failure no longer causes the
+- **Worker heartbeat:** A transient connection or query failure no longer causes the
   worker to rebuild a healthy runtime and risk repeating in-flight steps.
   Heartbeats now time out on lock waits and retry at the next interval.
   If the initial sentinel write fails, the worker still detects a drop and
