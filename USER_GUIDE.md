@@ -2960,10 +2960,11 @@ Check direct grants and inherited role privileges separately.
 > local deny-by-default posture. PostgreSQL does not allow `WITH GRANT OPTION`
 > for `PUBLIC`, so leave `with_grant` off.
 
-Use lowercase `'public'` to target all roles unambiguously. PostgreSQL reserves
-that spelling. Starting in 0.2.10, both grant helpers also accept `'PUBLIC'`
-for all roles unless a quoted role named `"PUBLIC"` exists. In that case,
-`'PUBLIC'` still targets just that role. Other role names remain case-sensitive.
+With helper definitions from 0.2.4 onward, use lowercase `'public'` to target
+all roles unambiguously. PostgreSQL reserves that spelling. Starting in
+0.2.10, both grant helpers also accept `'PUBLIC'` for all roles unless a
+quoted role named `"PUBLIC"` exists. In that case, `'PUBLIC'` still targets
+just that role. Other role names remain case-sensitive.
 
 **Parameters:**
 
@@ -3059,15 +3060,53 @@ For non-superusers, `df.revoke_usage()` is subject to PostgreSQL's normal granto
 
 ### Hardening Upgraded Installs
 
-Installs upgraded from v0.1.1 retain legacy PUBLIC grants. To lock down an upgraded install to match the fresh-install security posture:
+Databases upgraded from 0.1.1 retain legacy `PUBLIC` grants. Remove them as
+the extension owner in each affected database. Choose the procedure by the
+`pg_durable` version in `pg_extension.extversion`: replacing the library
+alone does not update the SQL helpers.
+
+**Using the helper:** The 0.2.2 and 0.2.3 helpers require a matching
+`pg_roles` row, which the `PUBLIC` pseudo-role does not have. On those
+schemas, either use the manual revokes below or update the extension first.
+If replacing a pre-0.2.4 binary, drain in-flight workflows before installing
+0.2.4 or later. Once the newer version is installed on the server, run:
 
 ```sql
--- Lowercase also works with older installed versions of the helper.
-SELECT df.revoke_usage('public');
+ALTER EXTENSION pg_durable UPDATE;
+```
 
--- Then grant to specific roles
+With helper definitions from **0.2.4 onward**, run:
+
+```sql
+SELECT df.revoke_usage('public');
+```
+
+**Without updating a 0.2.2 or 0.2.3 schema:** Revoke the grants directly.
+Leave `EXECUTE` on ordinary functions intact; schema `USAGE` controls access
+to them.
+
+```sql
+BEGIN;
+REVOKE USAGE ON SCHEMA df FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION df.http(text, text, text, jsonb, integer),
+    df.metrics(), df.grant_usage(text, boolean, boolean), df.revoke_usage(text)
+    FROM PUBLIC;
+REVOKE SELECT, INSERT (id, label, root_node, submitted_by, database),
+    UPDATE (status, updated_at) ON df.instances FROM PUBLIC;
+REVOKE SELECT, INSERT (id, instance_id, node_type, query, result_name,
+    left_node, right_node, submitted_by, database) ON df.nodes FROM PUBLIC;
+REVOKE SELECT, INSERT, UPDATE, DELETE ON df.vars FROM PUBLIC;
+COMMIT;
+```
+
+After either path, grant access only to the roles that need it:
+
+```sql
 SELECT df.grant_usage('app_role');
 ```
+
+On 0.2.2 and 0.2.3 this also grants `df.metrics()`. If the role does not
+need it, run `REVOKE EXECUTE ON FUNCTION df.metrics() FROM app_role;`.
 
 ---
 
