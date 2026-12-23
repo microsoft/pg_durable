@@ -1091,8 +1091,12 @@ test_b1_mixed_version_multidb() (
             SELECT ''control'', current_database()::text, current_user::text RETURNING database_name',
             'b1-multidb-control');") || return 1
     [[ "$control_id" =~ ^[0-9a-f]{8}$ ]] || return 1
-    run_sql_capture "DO \$\$ BEGIN
-        FOR attempt IN 1..200 LOOP
+    # The deadline must stay below the 8-second statement_timeout set above.
+    run_sql_capture "DO \$\$
+    DECLARE
+        deadline TIMESTAMPTZ := clock_timestamp() + interval '6 seconds';
+    BEGIN
+        LOOP
             IF EXISTS (SELECT 1 FROM duroxide.history h JOIN duroxide.instances i
                 ON i.instance_id = h.instance_id AND i.current_execution_id = h.execution_id
                 WHERE h.instance_id = '${control_id}' AND h.event_data::jsonb->>'type' = 'ExternalSubscribed'
@@ -1100,6 +1104,7 @@ test_b1_mixed_version_multidb() (
                 AND EXISTS (SELECT 1 FROM duroxide.get_instance_info('${control_id}') WHERE status = 'Running') THEN
                 RETURN;
             END IF;
+            EXIT WHEN clock_timestamp() >= deadline;
             PERFORM pg_sleep(0.01);
         END LOOP;
         RAISE EXCEPTION 'Legacy control root did not enter its signal wait';
