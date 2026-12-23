@@ -48,15 +48,45 @@ $sql$);
 SELECT dblink_exec('_e88_busy', $sql$
     BEGIN;
     SET CONSTRAINTS ALL DEFERRED;
+    -- 1,011 candidates require three 500-candidate pages. The 10,000th
+    -- newest row (10751 = 000029ff) is in the second page's ID range.
+    -- Re-ranking after a new completion would evict it early.
     INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
         SELECT lpad(to_hex(n),8,'0'),lpad(to_hex(n),8,'0'),current_user::regrole,'completed',
-            now()+interval '1 day',now()+interval '1 day' FROM generate_series(1,10010) n;
+            now()-interval '31 days',
+            CASE WHEN n<=10 THEN now()
+                 WHEN n<=10009 THEN now()+interval '1 day'
+                 WHEN n=10751 THEN now()+interval '12 hours'
+                 ELSE now()-interval '31 days' END
+        FROM generate_series(1,11011) n;
     INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
-        SELECT lpad(to_hex(n),8,'0'),lpad(to_hex(n),8,'0'),current_user::regrole,'completed',
-            now()-interval '31 days',now()-interval '31 days' FROM generate_series(10011,12011) n;
+        VALUES ('d0000001','d0000001','pg_monitor'::regrole,'completed',now()-interval '1 day',now()-interval '1 day'),
+               ('d0000002','d0000002',current_user::regrole,'running',now(),NULL);
     INSERT INTO df.nodes(id,instance_id,node_type,query,submitted_by,status,result)
-        SELECT id,id,'SQL','SELECT 1',current_user::regrole,'completed','{}'::jsonb FROM df.instances;
+        SELECT id,id,'SQL','SELECT 1',submitted_by,'completed','{}'::jsonb FROM df.instances;
     COMMIT;
+$sql$);
+CREATE TEMP TABLE _e88_live AS
+SELECT 'pgdf-' || o.oid || '-' || replace(o.installation::text, '-', '') || '-' || started.id AS engine_id
+FROM _e88_origins o CROSS JOIN dblink('_e88_busy',
+    'SELECT df.start(df.wait_for_signal(''e88-hold''), ''e88-active'')') AS started(id text)
+WHERE o.name = '_e88_busy';
+DO $$
+DECLARE subscribed bool;
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        EXECUTE format('SELECT EXISTS (SELECT FROM %I.history
+            WHERE instance_id = $1 AND event_data::jsonb->>''type'' IN
+                (''ExternalSubscribed'', ''ExternalSubscribedPersistent''))',
+            df.duroxide_schema()) INTO subscribed USING (SELECT engine_id FROM _e88_live);
+        EXIT WHEN subscribed;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT subscribed THEN RAISE EXCEPTION 'TEST FAILED: live workflow never subscribed'; END IF;
+END $$;
+SELECT dblink_exec('_e88_busy', $sql$
+    UPDATE df.instances SET status='completed', completed_at=now()+interval '2 days'
+    WHERE label='e88-active';
 $sql$);
 SELECT dblink_exec('_e88_peer', $sql$
     BEGIN;
@@ -71,10 +101,49 @@ DO $$
 DECLARE item record;
 BEGIN
     FOR item IN SELECT * FROM _e88_origins LOOP
-        EXECUTE format('INSERT INTO %I._origins(database_oid,installation_id) VALUES ($1,$2)',
+        EXECUTE format('INSERT INTO %I._origins(database_oid,installation_id) VALUES ($1,$2) ON CONFLICT DO NOTHING',
             df.duroxide_schema()) USING item.oid::bigint,item.installation;
     END LOOP;
 END $$;
+-- Keep a concurrent start and cancellation queued through the first scan.
+CREATE OR REPLACE FUNCTION public.e88_defer_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.instance_id LIKE TG_ARGV[0] THEN NEW.visible_at := now() + interval '1 day'; END IF;
+    RETURN NEW;
+END $$;
+DO $$
+BEGIN
+    EXECUTE format('DROP TRIGGER IF EXISTS e88_defer_dispatch ON %I.orchestrator_queue', df.duroxide_schema());
+    EXECUTE format('CREATE TRIGGER e88_defer_dispatch BEFORE INSERT ON %I.orchestrator_queue
+        FOR EACH ROW EXECUTE FUNCTION public.e88_defer_dispatch(%L)', df.duroxide_schema(),
+        (SELECT 'pgdf-' || oid || '-%' FROM _e88_origins WHERE name='_e88_busy'));
+END $$;
+SELECT dblink_exec('_e88_busy', $sql$
+    BEGIN;
+    -- The snapshot reads take ACCESS SHARE. Commit the new row while the
+    -- first candidate's separate row-version check waits for ROW SHARE.
+    LOCK TABLE df.instances IN EXCLUSIVE MODE;
+    DO $submit$
+    DECLARE target text;
+    BEGIN
+        FOR attempt IN 1..10000 LOOP
+            IF EXISTS (SELECT FROM pg_locks WHERE relation='df.instances'::regclass
+                AND mode='RowShareLock' AND NOT granted
+                AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) THEN
+                target := df.start(df.wait_for_signal('e88-concurrent'), 'e88-concurrent');
+                PERFORM df.cancel(target);
+                UPDATE df.instances SET completed_at=now()+interval '3 days' WHERE id=target;
+                UPDATE df.instances SET status='completed',completed_at=now()+interval '2 days'
+                    WHERE id='d0000002';
+                UPDATE df.instances SET updated_at=clock_timestamp() WHERE id='00000001';
+                RETURN;
+            END IF;
+            PERFORM pg_sleep(0.01);
+        END LOOP;
+        RAISE EXCEPTION 'TEST FAILED: satellite selection did not reach the metadata lock';
+    END $submit$;
+    COMMIT;
+$sql$);
 CREATE TEMP TABLE _e88_progress(first_progress timestamptz, peer_done timestamptz,
     busy_done timestamptz, first_attempt timestamptz, next_cycle_attempt timestamptz);
 INSERT INTO _e88_progress VALUES (NULL,NULL,NULL,NULL,NULL);
@@ -92,9 +161,21 @@ BEGIN
         IF attempts > 1 THEN
             RAISE EXCEPTION 'TEST FAILED: exhausted origin retried within the same maintenance cycle (% attempts)', attempts;
         END IF;
-        IF busy_count < 12011 THEN UPDATE _e88_progress SET first_progress=COALESCE(first_progress,clock_timestamp()); END IF;
+        IF busy_count < 11015 THEN UPDATE _e88_progress SET first_progress=COALESCE(first_progress,clock_timestamp()); END IF;
         IF peer_count = 0 THEN UPDATE _e88_progress SET peer_done=COALESCE(peer_done,clock_timestamp()); END IF;
-        IF busy_count = 10000 THEN
+        IF busy_count <= 10005 THEN
+            IF NOT EXISTS (SELECT FROM dblink('_e88_busy',
+                'SELECT id FROM df.instances WHERE id=''d0000001''') AS protected(id text)) THEN
+                RAISE EXCEPTION 'TEST FAILED: excess completions displaced another role';
+            END IF;
+            IF NOT EXISTS (SELECT FROM dblink('_e88_busy',
+                'SELECT id FROM df.instances WHERE id=''00000001''') AS changed(id text)) THEN
+                RAISE EXCEPTION 'TEST FAILED: a changed candidate was not deferred';
+            END IF;
+            IF busy_count <> 10005 OR NOT EXISTS (SELECT FROM dblink('_e88_busy',
+                'SELECT id FROM df.instances WHERE id=''000029ff''') AS protected(id text)) THEN
+                RAISE EXCEPTION 'TEST FAILED: live or mid-scan work displaced a retained instance';
+            END IF;
             UPDATE _e88_progress SET busy_done=clock_timestamp();
             EXIT;
         END IF;
@@ -111,6 +192,27 @@ BEGIN
         RAISE EXCEPTION 'TEST FAILED: persistent retirement failure was not exercised';
     END IF;
 END $$;
+DO $$
+DECLARE running bool; released int;
+BEGIN
+    EXECUTE format('SELECT EXISTS (SELECT FROM %1$I.instances i JOIN %1$I.executions e
+        ON e.instance_id=i.instance_id AND e.execution_id=i.current_execution_id
+        WHERE i.instance_id = $1 AND e.status=''Running'')', df.duroxide_schema())
+        INTO running USING (SELECT engine_id FROM _e88_live);
+    IF NOT running THEN RAISE EXCEPTION 'TEST FAILED: live engine instance lost'; END IF;
+    EXECUTE format('DROP TRIGGER e88_defer_dispatch ON %I.orchestrator_queue', df.duroxide_schema());
+    EXECUTE format('UPDATE %I.orchestrator_queue SET visible_at=now() WHERE instance_id=$1',
+        df.duroxide_schema()) USING (SELECT left(engine_id,-8) || submitted.id FROM _e88_live
+            CROSS JOIN dblink('_e88_busy','SELECT id FROM df.instances WHERE label=''e88-concurrent''') AS submitted(id text));
+    GET DIAGNOSTICS released = ROW_COUNT;
+    IF released <> 2 THEN RAISE EXCEPTION 'TEST FAILED: expected the queued start and cancellation'; END IF;
+END $$;
+DROP FUNCTION public.e88_defer_dispatch();
+SELECT dblink_exec('_e88_busy', $sql$
+    UPDATE df.instances SET status='running' WHERE label='e88-active';
+    DO $cancel$ BEGIN PERFORM df.cancel(id) FROM df.instances WHERE label='e88-active'; END $cancel$;
+    UPDATE df.instances SET completed_at=now()-interval '31 days' WHERE label IN ('e88-active','e88-concurrent');
+$sql$);
 -- The short scan must stay exhausted after its cursor reaches the end, but
 -- become eligible again once the worker starts its next scheduled cycle.
 DO $$
@@ -133,6 +235,24 @@ BEGIN
     END LOOP;
     RAISE NOTICE 'E88 exhaustion evidence: %', (SELECT row_to_json(p) FROM _e88_progress p);
 END $$;
+SELECT dblink_exec('_e88_busy', $sql$
+    DO $wait$ BEGIN
+        FOR attempt IN 1..300 LOOP
+            EXIT WHEN NOT EXISTS (SELECT FROM df.instances
+                WHERE label IN ('e88-active','e88-concurrent') OR id IN ('00000001','000029ff'));
+            PERFORM pg_sleep(0.1);
+        END LOOP;
+        IF EXISTS (SELECT FROM df.instances WHERE label IN ('e88-active','e88-concurrent')) THEN
+            RAISE EXCEPTION 'TEST FAILED: cancelled instance was not retired on the next scan';
+        END IF;
+        IF EXISTS (SELECT FROM df.instances WHERE id='000029ff') THEN
+            RAISE EXCEPTION 'TEST FAILED: the next scan did not count the new completion';
+        END IF;
+        IF EXISTS (SELECT FROM df.instances WHERE id='00000001') THEN
+            RAISE EXCEPTION 'TEST FAILED: the next scan did not revisit the changed candidate';
+        END IF;
+    END $wait$;
+$sql$);
 DO $$
 DECLARE registered bool;
 BEGIN

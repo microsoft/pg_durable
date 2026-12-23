@@ -286,14 +286,35 @@ Idle scans follow `pg_durable.reconcile_interval`; pending pages continue after 
 satellite-retention, satellite-engine and registration-cleanup scans so an
 exhausted scan is not restarted on every continuation. Satellite retention takes
 one bounded page per origin, rotates to peers, and resumes saved per-origin
-cursors on subsequent rounds. Origins that finish or cannot make progress stay exhausted
-for the entire maintenance cycle, including while other scans continue. They are
-eligible again at the next scheduled cycle; a replacement installation UUID has
-its own independent cursor state. Satellite queries filter age/max-keep eligibility before
-the 500-row candidate limit and retain at most the newest 10,000 IDs instead
-of ranking the entire terminal population. This bounds result size, not a
-guarantee of constant server work: catalog/metadata queries and origin operations
-still have deadlines. An unreachable origin is never proof of removal.
+cursors on subsequent rounds. If a deadline expires before candidate processing,
+the worker gives age-only cleanup one more slice. If it interrupts a deletion,
+the worker retries that candidate with the saved cutoff before skipping a
+persistently stalled row. An exhausted origin waits for the next scheduled
+cycle; a replacement installation UUID has its own independent cursor state.
+
+Once per scan, the worker finds the cutoff for each role's newest 10,000
+terminal instances, then the cutoff for the newest 100,000 survivors in
+that database. Control ranking reads the local history and engine activity
+in one statement. For a satellite the worker takes a repeatable-read
+snapshot of local metadata before reading engine activity, so a concurrent
+submission cannot displace history even if cancelled immediately.
+
+The ranking statement gets up to 30 seconds in control. A satellite shares
+the first 10 seconds of its 15-second slice between connection setup,
+activity lookup and ranking. The worker shortens the ranking timeout as
+that budget runs down, leaving time to check age alone. Ordinary page
+queries retain their usual timeout. Each page compares timestamps and IDs with
+the saved cutoffs before limiting the result to 500 satellite candidates.
+The worker reads satellite pages without row locks, then locks and checks
+each row version separately. A concurrent change defers only that row.
+
+The worker falls back to age alone for this scan if ranking times out or
+more than 4,096 roles reach the per-role limit. Smaller roles need no
+cutoff key and do not count against that limit. The same fallback applies
+if the satellite activity lookup times out or more than 100,000 active
+roots need to be excluded. These limits bound the lists returned to the
+worker, not the rows or roles PostgreSQL examines. The log identifies the
+affected database. An unreachable origin is never proof of removal.
 
 Legacy Failed candidates exclude `pgdf-` roots and children in SQL and use keyset
 pages before materialization. Registration cleanup separately scans even origins
