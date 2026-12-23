@@ -21,9 +21,12 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
-- **Nested starts:** Workflow SQL that calls `df.start()` now waits at most
-  1.5 seconds for the role's instance quota lock before raising `55P03`,
-  instead of holding an activity slot indefinitely.
+- **Nested starts:** If another transaction by the same role in the same
+  database keeps a nested `df.start()` waiting for the start lock for
+  1.5 seconds (or a shorter nonzero `lock_timeout`), the call raises
+  `55P03`. An uncaught timeout fails the SQL step without a retry. Keep
+  transactions that call `df.start()` short and avoid starting many children
+  from parallel branches in one long statement.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
