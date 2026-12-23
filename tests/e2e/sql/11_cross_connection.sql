@@ -50,6 +50,23 @@ BEGIN
     RAISE NOTICE 'Workflow % is waiting (status: %)', inst_id, status;
 END $$;
 
+-- A cancellation that cannot acquire the status row must not reach the
+-- engine. The workflow must still be able to consume the signal below.
+BEGIN;
+SELECT id FROM df.instances WHERE id = (SELECT instance_id FROM _test_cross_signal) FOR UPDATE;
+DO $$
+DECLARE
+    inst_id TEXT := (SELECT instance_id FROM _test_cross_signal);
+    connstr TEXT := (SELECT c.connstr FROM _dblink_conn c);
+BEGIN
+    PERFORM * FROM dblink(connstr || ' options=''-c lock_timeout=250ms''',
+        format('SELECT df.cancel(%L)', inst_id)) AS t(result TEXT);
+    RAISE EXCEPTION 'TEST FAILED: cancellation did not wait for the status row';
+EXCEPTION WHEN lock_not_available THEN
+    NULL;
+END $$;
+COMMIT;
+
 -- Signal from DIFFERENT connection using dblink
 DO $$
 DECLARE
@@ -133,7 +150,10 @@ BEGIN
     RAISE NOTICE 'Workflow % is running (status: %, iterations: %)', inst_id, status, iteration_count;
 END $$;
 
--- Cancel from DIFFERENT connection using dblink
+-- A signal can hold KEY SHARE until its transaction ends. Cancellation
+-- changes no key and must not wait for this lock.
+BEGIN;
+SELECT id FROM df.instances WHERE id = (SELECT instance_id FROM _test_cross_cancel) FOR KEY SHARE;
 DO $$
 DECLARE
     inst_id TEXT;
@@ -144,12 +164,13 @@ BEGIN
     SELECT c.connstr INTO connstr FROM _dblink_conn c;
     
     SELECT * INTO result FROM dblink(
-        connstr,
+        connstr || ' options=''-c lock_timeout=1s''',
         format('SELECT df.cancel(%L, ''Canceled from external system'')', inst_id)
     ) AS t(result TEXT);
     
     RAISE NOTICE 'Cancel sent from other connection: %', result;
 END $$;
+COMMIT;
 
 DO $$
 DECLARE
