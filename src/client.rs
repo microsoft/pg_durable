@@ -10,6 +10,7 @@
 //! recover from connection failures by re-creating the pool on next call.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -479,17 +480,31 @@ async fn signal_recipients(
     .fetch_all(pool)
     .await
     .map_err(|e| format!("Failed to inspect signal recipients: {e}"))?;
-    for (instance, parent, inherited) in children {
+    let mut parents = HashMap::with_capacity(children.len());
+    for (instance, parent, inherited) in &children {
+        parents.insert(instance.as_str(), parent.as_str());
         let scope = root
-            .filter(|_| inherited)
-            .and_then(|graph| inherited_signal_scope(graph, root_instance_id, &parent, &instance));
+            .filter(|_| *inherited)
+            .and_then(|graph| inherited_signal_scope(graph, root_instance_id, parent, instance));
         if let Some(scope) = scope {
-            consider(&instance, root, Some(scope));
+            consider(instance, root, Some(scope));
         } else {
-            let (graph, scope) = recorded_signal_graph(pool, schema, &instance, false).await?;
-            consider(&instance, graph.as_ref(), scope.as_deref());
+            let (graph, scope) = recorded_signal_graph(pool, schema, instance, false).await?;
+            consider(instance, graph.as_ref(), scope.as_deref());
         }
     }
+
+    // An ancestor blocked on a matching descendant would consume its copy
+    // at a later wait. Follow only live links and visit each edge at most once.
+    let mut blocked = HashSet::new();
+    for recipient in &recipients {
+        let mut id = recipient.instance.as_str();
+        while let Some(parent) = parents.remove(id) {
+            blocked.insert(parent);
+            id = parent;
+        }
+    }
+    recipients.retain(|r| !blocked.contains(r.instance.as_str()));
     Ok(recipients)
 }
 

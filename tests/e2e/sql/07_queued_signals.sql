@@ -41,6 +41,37 @@ BEGIN
     END IF;
 END $$;
 
+-- The parent cannot use a copy of the RACE winner's approval for a later gate.
+CREATE TEMP TABLE _gates AS SELECT df.start(
+    df.race(df.wait_for_signal('approve'), df.sleep(60))
+    ~> 'SELECT 1'
+    ~> df.wait_for_signal('approve')
+) AS id;
+DO $$
+DECLARE
+    instance text := (SELECT id FROM _gates);
+    ready boolean;
+    state text;
+BEGIN
+    FOR gate IN 1..2 LOOP
+        FOR attempt IN 1..300 LOOP
+            SELECT count(*) FILTER (WHERE status = 'completed') = gate - 1
+               AND count(*) FILTER (WHERE status = 'running') = 1
+            INTO ready FROM df.nodes WHERE instance_id = instance AND node_type = 'SIGNAL';
+            EXIT WHEN ready OR df.status(instance) IN ('completed', 'failed', 'cancelled');
+            PERFORM pg_sleep(0.1);
+        END LOOP;
+        IF NOT ready THEN
+            RAISE EXCEPTION 'TEST FAILED: expected approval gate % to wait, status %', gate, df.status(instance);
+        END IF;
+        PERFORM df.signal(instance, 'approve', gate::text);
+    END LOOP;
+    state := df.await_instance(instance, 30);
+    IF state IS DISTINCT FROM 'completed' OR df.result(instance)::jsonb->>'data' IS DISTINCT FROM '2' THEN
+        RAISE EXCEPTION 'TEST FAILED [sequential approvals]: status %, result %', state, df.result(instance);
+    END IF;
+END $$;
+
 -- A root loop consumes one message per generation, not both on the first wait.
 CREATE TABLE test_signal_iterations (iteration serial PRIMARY KEY, item int NOT NULL);
 SELECT pg_advisory_lock(456, 7);
@@ -182,6 +213,6 @@ BEGIN
     END IF;
 END $$;
 
-DROP TABLE _early, _loop, _parallel, _child, test_signal_iterations;
+DROP TABLE _early, _gates, _loop, _parallel, _child, test_signal_iterations;
 RESET SESSION AUTHORIZATION;
 SELECT 'TEST PASSED' AS result;
