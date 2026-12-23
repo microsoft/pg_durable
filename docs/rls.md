@@ -50,7 +50,7 @@ RLS solves this: keep the DML grants (users need them for the SPI calls inside `
 
 ### Functions that need RLS-aware data access
 
-These `df.*` functions access `df.instances` or `df.nodes` via SPI (which runs as the calling user and therefore goes through RLS):
+Direct SPI access to `df.instances`, `df.nodes`, and `df.vars` uses the calling role's privileges. Variable removal through a view is an exception, explained below.
 
 | Function | Tables accessed | Access type | RLS effect |
 |----------|----------------|-------------|------------|
@@ -66,8 +66,14 @@ These `df.*` functions access `df.instances` or `df.nodes` via SPI (which runs a
 | `df.instance_nodes()` | `df.nodes` (SELECT) | Read | User sees only own |
 | `df.setvar()` | `df.vars` (INSERT/UPDATE) | Write | User can only set own vars (RLS + owner DEFAULT + ON CONFLICT) |
 | `df.getvar()` | `df.vars` (SELECT) | Read | User can only read own vars (RLS + explicit owner filter) |
-| `df.unsetvar()` | `df.vars` (DELETE) | Write | User can only delete own vars (RLS + explicit owner filter) |
-| `df.clearvars()` | `df.vars` (DELETE) | Write | User can only clear own vars (RLS + explicit owner filter) |
+| `df.unsetvar()` | `df._variable_removals` (INSERT name) → `df.vars` (DELETE) | Write | The rule matches the caller's role and the supplied name |
+| `df.clearvars()` | `df._variable_removals` (INSERT NULL) → `df.vars` (DELETE) | Write | The rule matches the caller's role for all names |
+
+With the grants introduced in 0.2.10, the `remove_variables` rule deletes
+using the view owner's privileges, which can bypass RLS. Only its explicit
+`CURRENT_USER` filter limits deletion to the caller's variables. On older
+schemas or for roles that already have table-wide `DELETE`, the helpers
+still delete directly from `df.vars`.
 
 ### Background worker access (NOT affected by RLS)
 

@@ -684,6 +684,16 @@ CREATE POLICY vars_user_isolation ON df.vars
     USING (owner OPERATOR(pg_catalog.=) pg_catalog.quote_ident(current_user)::pg_catalog.regrole)
     WITH CHECK (owner OPERATOR(pg_catalog.=) pg_catalog.quote_ident(current_user)::pg_catalog.regrole);
 
+-- DELETE cannot be granted per column. The rule checks base-table privileges
+-- as the view owner, but CURRENT_USER remains the invoking role. Never accept
+-- an owner from the caller or depend on the view owner being subject to RLS.
+CREATE VIEW df._variable_removals AS SELECT NULL::pg_catalog.text AS name WHERE false;
+REVOKE ALL ON df._variable_removals FROM PUBLIC;
+CREATE RULE remove_variables AS ON INSERT TO df._variable_removals DO INSTEAD
+    DELETE FROM ONLY df.vars AS v
+    WHERE v.owner OPERATOR(pg_catalog.=) pg_catalog.quote_ident(CURRENT_USER)::pg_catalog.regrole
+      AND (NEW.name IS NULL OR v.name OPERATOR(pg_catalog.=) NEW.name);
+
 -- No automatic PUBLIC schema access — admins call df.grant_usage('role') after
 -- CREATE EXTENSION (or see USER_GUIDE.md "Privilege Grants" for manual GRANTs).
 
@@ -747,7 +757,8 @@ BEGIN
     EXECUTE pg_catalog.format('GRANT SELECT ON df.nodes TO %I', p_role) OPERATOR(pg_catalog.||) grant_opt;
     EXECUTE pg_catalog.format('GRANT INSERT (id, label, root_node, submitted_by, database) ON df.instances TO %I', p_role) OPERATOR(pg_catalog.||) grant_opt;
     EXECUTE pg_catalog.format('GRANT INSERT (id, instance_id, node_type, query, result_name, left_node, right_node, submitted_by, database) ON df.nodes TO %I', p_role) OPERATOR(pg_catalog.||) grant_opt;
-    EXECUTE pg_catalog.format('GRANT SELECT, INSERT, UPDATE, DELETE ON df.vars TO %I', p_role) OPERATOR(pg_catalog.||) grant_opt;
+    EXECUTE pg_catalog.format('GRANT SELECT, INSERT (name, value), UPDATE (value) ON df.vars TO %I', p_role) OPERATOR(pg_catalog.||) grant_opt;
+    EXECUTE pg_catalog.format('GRANT INSERT (name) ON df._variable_removals TO %I', p_role) OPERATOR(pg_catalog.||) grant_opt;
 
     RAISE NOTICE 'pg_durable: granted df usage privileges to "%"', p_role;
 END;
@@ -807,7 +818,14 @@ BEGIN
 
     -- Table privileges.
     -- Column-level revokes must match the column-level grants from grant_usage().
-    EXECUTE pg_catalog.format('REVOKE SELECT, INSERT, UPDATE, DELETE ON df.vars FROM %I CASCADE', p_role);
+    IF pg_catalog.has_table_privilege(CURRENT_USER, 'df.vars', 'DELETE WITH GRANT OPTION') THEN
+        -- Also remove table grants made by earlier versions.
+        EXECUTE pg_catalog.format('REVOKE INSERT, UPDATE, DELETE ON df.vars FROM %I CASCADE', p_role);
+    END IF;
+    EXECUTE pg_catalog.format('REVOKE SELECT, INSERT (name, value), UPDATE (value) ON df.vars FROM %I CASCADE', p_role);
+    IF pg_catalog.has_column_privilege(CURRENT_USER, 'df._variable_removals', 'name', 'INSERT WITH GRANT OPTION') THEN
+        EXECUTE pg_catalog.format('REVOKE INSERT (name) ON df._variable_removals FROM %I CASCADE', p_role);
+    END IF;
     EXECUTE pg_catalog.format('REVOKE INSERT (id, instance_id, node_type, query, result_name, left_node, right_node, submitted_by, database) ON df.nodes FROM %I CASCADE', p_role);
     EXECUTE pg_catalog.format('REVOKE SELECT ON df.nodes FROM %I CASCADE', p_role);
     EXECUTE pg_catalog.format('REVOKE INSERT (id, label, root_node, submitted_by, database) ON df.instances FROM %I CASCADE', p_role);
