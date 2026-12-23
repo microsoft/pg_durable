@@ -673,9 +673,11 @@ FROM df.list_instances(NULL, 100, 'nightly-report');
 SELECT * FROM df.list_instances(NULL, 50, NULL, '323032362d...');
 ```
 
-Both overloads include local instances even before first dispatch, when the
-engine registers them. Missing engine metadata appears as `NULL` in
-`function_name`, `execution_count`, and `output`. It does not affect the cursor.
+Both overloads return `NULL` for `function_name`, `execution_count`, and
+`output` before first dispatch. If the monitoring connection or the engine
+metadata query fails, PostgreSQL emits a warning and returns these fields
+as `NULL` for the whole page, including completed instances. Missing engine
+metadata does not affect the cursor.
 Pass `next_cursor` back verbatim: a malformed `after_cursor` raises an error.
 
 ---
