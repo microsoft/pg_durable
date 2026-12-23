@@ -3433,6 +3433,10 @@ satellite also creates a new installation identity.
    `pg_dump` records function grants but does not pin the extension version.
    If the source still grants access to functions that the destination's
    default version no longer provides, those grants can abort the restore.
+
+   Before dumping, run `SELECT df.grant_usage('app_role');` for each role
+   that relies on legacy `PUBLIC` grants on `df` objects from v0.1.1, since
+   `pg_dump` omits those grants.
 3. In the source control database, run `SELECT df.duroxide_schema();` to
    identify the engine schema. Exclude it from the dump. The example uses
    `_duroxide`; substitute `duroxide` if the function returns that name.
