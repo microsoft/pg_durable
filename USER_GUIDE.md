@@ -3421,23 +3421,34 @@ satellite also creates a new installation identity.
    their work has stopped before dumping. Save any variables or workflow
    records you need separately. Protect those records and the dump as
    [sensitive data](#variables-and-secrets).
-2. In the source control database, run `SELECT df.duroxide_schema();` to
+2. Use the same pg_durable release on the source and destination. Before
+   dumping, run the following as the extension owner in the source control
+   database and then in each source satellite:
+
+   ```sql
+   ALTER EXTENSION pg_durable UPDATE;
+   ```
+
+   Installing the new binary alone does not update the SQL schema.
+   `pg_dump` records function grants but does not pin the extension version.
+   If the source still grants access to functions that the destination's
+   default version no longer provides, those grants can abort the restore.
+3. In the source control database, run `SELECT df.duroxide_schema();` to
    identify the engine schema. Exclude it from the dump. The example uses
-   `_duroxide`; substitute `duroxide` if the function returns that name or
-   the installation predates the function.
+   `_duroxide`; substitute `duroxide` if the function returns that name.
 
    ```sh
    pg_dump --format=custom --exclude-schema=_duroxide --file=control.dump --dbname=postgres
    pg_restore --list control.dump > control.list
    ```
 
-3. Inspect `control.list` before restoring. `pg_dump` can retain privileges
+4. Inspect `control.list` before restoring. `pg_dump` can retain privileges
    on the extension-owned schema even when you exclude its contents. If
    the source used `duroxide` and the destination will create `_duroxide`,
    comment out the obsolete `ACL - SCHEMA duroxide` entry by putting `;`
    at the start of that line. Otherwise the restore can fail when it tries
    to grant privileges on a schema that no longer exists. Keep other grants.
-4. Copy `control.dump` and `control.list` to the destination. Install
+5. Copy `control.dump` and `control.list` to the destination. Install
    pg_durable and provision the required roles before
    [preloading the extension and restarting PostgreSQL](#prerequisites).
    Restore into an empty control database **without** pre-creating the
@@ -3451,12 +3462,12 @@ satellite also creates a new installation identity.
    The single transaction keeps `CREATE EXTENSION` invisible to the worker
    until the restore commits. Otherwise the worker can start migrations
    while `pg_restore` is still creating objects.
-5. If you use a [dedicated worker role](#dedicated-worker-role), restore its
+6. If you use a [dedicated worker role](#dedicated-worker-role), restore its
    metadata grants, `CONNECT` and `CREATE` on the control database, and
    ownership of the destination provider schema (`_duroxide` on a fresh
    install). The worker needs these privileges to initialize. Do not repeat
    `CREATE EXTENSION`.
-6. [Check that the control worker is running](#worker-liveness). Restore
+7. [Check that the control worker is running](#worker-liveness). Restore
    each satellite from its own dump using `--single-transaction`; satellites
    have no engine schema to exclude. Check grants, reapply variables as their
    owners, and start new workflows as needed. The old instances are not restored.
