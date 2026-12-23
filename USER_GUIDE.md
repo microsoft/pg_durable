@@ -2611,7 +2611,7 @@ later scan, without blocking cleanup of later eligible instances.
 Once a scan begins, unfinished pages continue after a 100 ms yield rather than
 waiting for another `reconcile_interval`. Each slice visits one registered origin
 for at most one 500-candidate page, then other origins get a turn before a busy
-origin resumes. Only age-expired or excess-over-10,000 rows consume the retention
+origin resumes. Only age-expired or over-cap rows consume the retention
 candidate budget. Legacy orphan candidates exclude satellite roots and children
 in SQL before their bounded page is loaded into memory.
 The worker also discovers satellite installations from their submissions,
@@ -2640,17 +2640,26 @@ pg_durable.reconcile_interval = 3600
 pg_durable.retention_days = 30
 ```
 
-Retention combines that window with a fixed hard cap:
+Retention combines the age window with two fixed limits:
 
-- **Hard cap per origin — at most 10,000 terminal instances are retained, regardless of
-  age.** The newest 10,000 terminal instances are kept; any beyond that are
-  removed even if they are only minutes old. (This cap is fixed, not a GUC.)
-- **Retention window — `retention_days`.** Terminal instances older than the
-  window are removed even if the table holds fewer than 10,000 of them.
+- **Per submitting role:** each role can retain its newest 10,000 terminal
+  instances in each database. Another role reaching 10,000 completions does
+  not by itself displace that history.
+- **Per database:** after applying the per-role limit, the worker keeps
+  the newest 100,000 remaining terminal instances across all roles. Above
+  that ceiling a busy role can still displace another role's history.
 
-Equivalently, a terminal instance is retained only while it is **both** among the
-newest 10,000 terminal instances **and** younger than `retention_days`; otherwise
-it is eligible for removal.
+A run beyond either limit is eligible for removal even if it ended only
+minutes ago. `retention_days` still applies below both limits. The worker
+sets the age and count cutoffs once per database scan, so later completions
+do not displace history between pages. It checks engine activity and queues
+before ranking. Instance IDs break timestamp ties, with larger IDs kept first.
+Legacy rows with neither a completion nor a creation time rank last.
+
+If ranking times out or more than 4,096 roles have eligible history, the
+worker checks only age for that database until the next scan. This also
+applies if a satellite's activity lookup times out or returns more than
+100,000 active roots.
 
 Notes:
 
@@ -3168,7 +3177,7 @@ removes the engine state and protected submission accounting. If reconciliation
 is disabled, or retained work has not aged out, an administrator must adjust
 retention or raise the quota.
 
-The default retained quota equals reconciliation's 10,000-terminal-instance
+The default retained quota equals reconciliation's per-role 10,000-terminal-instance
 retention cap. A role with 10,000 recent instances can therefore remain blocked
 until its history ages out under `pg_durable.retention_days` (30 days by default);
 running reconciliation alone need not free a slot. Tune the quota for the

@@ -289,11 +289,23 @@ one bounded page per origin, rotates to peers, and resumes saved per-origin
 cursors on subsequent rounds. Origins that finish or cannot make progress stay exhausted
 for the entire maintenance cycle, including while other scans continue. They are
 eligible again at the next scheduled cycle; a replacement installation UUID has
-its own independent cursor state. Satellite queries filter age/max-keep eligibility before
-the 500-row candidate limit and retain at most the newest 10,000 IDs instead
-of ranking the entire terminal population. This bounds result size, not a
-guarantee of constant server work: catalog/metadata queries and origin operations
-still have deadlines. An unreachable origin is never proof of removal.
+its own independent cursor state.
+
+Once per scan, the worker finds the cutoff for each role's newest 10,000
+terminal instances, then the cutoff for the newest 100,000 survivors in
+that database. Control ranking reads the local history and engine activity
+in one statement. For a satellite the worker takes a repeatable-read
+snapshot of local metadata before reading engine activity, so a concurrent
+submission cannot displace history even if cancelled immediately.
+
+Each page compares timestamps and IDs against the saved cutoffs before
+limiting the result to 500 satellite candidates. A retry reuses the same
+cutoffs but rechecks the rows and engine state. The worker falls back to
+age alone for this scan if ranking times out or more than 4,096 submitting
+roles have eligible history. The same fallback applies if the satellite
+activity lookup times out or more than 100,000 active roots need to be
+excluded. These limits bound worker memory, not the number of rows
+PostgreSQL examines. An unreachable origin is never proof of removal.
 
 Legacy Failed candidates exclude `pgdf-` roots and children in SQL and use keyset
 pages before materialization. Registration cleanup separately scans even origins
