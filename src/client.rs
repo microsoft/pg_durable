@@ -481,7 +481,9 @@ async fn signal_recipients(
 
     // The handlers registered at duroxide's default version (1.0.0) pass
     // the immutable graph through build_subtree_input and every restart.
-    // Walk through terminal ancestors too; a live child still owns its mailbox.
+    // Walk through terminal ancestors, but prune cancelling subtrees: a RACE
+    // loser can still look Running after its parent resumes. Check the queue
+    // by child ID, including cancellations fetched but not acknowledged yet.
     let children: Vec<(String, String, bool)> = sqlx::query_as(&format!(
         "WITH RECURSIVE tree(id, parent, inherited, status) AS (
              SELECT $1::pg_catalog.text, NULL::pg_catalog.text, EXISTS (
@@ -500,6 +502,10 @@ async fn signal_recipients(
              LEFT JOIN {schema}.executions e
                ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
               AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+             WHERE (SELECT true FROM {schema}.orchestrator_queue q
+                    WHERE q.instance_id OPERATOR(pg_catalog.=) i.instance_id
+                      AND q.work_item::pg_catalog.jsonb OPERATOR(pg_catalog.?) 'CancelInstance'
+                    LIMIT 1) IS NULL
          )
          SELECT id, parent, inherited FROM tree
          WHERE parent IS NOT NULL AND (status IS NULL OR pg_catalog.lower(status)
@@ -1146,6 +1152,21 @@ mod tests {
                 .bind(&ids[64]).execute(pool).await.unwrap();
             let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
             assert!(routes.iter().any(|r| r.instance == ids[64] && r.delivery.is_none()));
+
+            // Cancelling a JOIN excludes its entire half of the tree, even
+            // the descendant with an unknown graph.
+            sqlx::query(
+                "INSERT INTO signal_tree_test.orchestrator_queue(instance_id, work_item, visible_at, created_at)
+                 VALUES ($1, $2, now(), now())",
+            )
+            .bind(&ids[1])
+            .bind(serde_json::to_string(&WorkItem::CancelInstance {
+                instance: ids[1].clone(), reason: "lost race".into(),
+            }).unwrap())
+            .execute(pool).await.unwrap();
+            let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            assert_eq!(routes.len(), 16);
+            assert!(routes.iter().all(|r| r.instance.starts_with(&ids[2])));
 
             // Interleaved arrivals can push the completion past the usual prefix.
             sqlx::query(

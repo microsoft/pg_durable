@@ -73,6 +73,7 @@ BEGIN
 END $$;
 
 -- A root loop consumes one message per generation, not both on the first wait.
+DROP TABLE IF EXISTS test_signal_iterations;
 CREATE TABLE test_signal_iterations (iteration serial PRIMARY KEY, item int NOT NULL);
 SELECT pg_advisory_lock(456, 7);
 CREATE TEMP TABLE _loop AS SELECT df.start(df.loop(
@@ -214,7 +215,6 @@ SET SESSION AUTHORIZATION df_e2e_user;
 SELECT df.signal(id, 'resume-child', '7') FROM _child;
 RESET SESSION AUTHORIZATION;
 DROP TRIGGER hold_child_dispatch ON :"engine_schema".orchestrator_queue;
-DROP FUNCTION public.hold_child_dispatch();
 UPDATE :"engine_schema".orchestrator_queue
 SET visible_at = statement_timestamp()
 WHERE instance_id IN (SELECT instance_id FROM _continuing) AND visible_at = 'infinity';
@@ -231,6 +231,70 @@ BEGIN
     END IF;
 END $$;
 
-DROP TABLE _early, _gates, _loop, _parallel, _child, test_signal_iterations;
+-- A RACE loser can still look Running after its parent moves to the next gate.
+CREATE TEMP TABLE _race AS SELECT df.start(
+    df.race(df.wait_for_signal('advance'), df.wait_for_signal('approve'))
+    ~> (df.wait_for_signal('approve', 10) |=> 'after_race')
+) AS id;
+DO $$
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        IF (SELECT count(*) FROM df.nodes WHERE instance_id = (SELECT id FROM _race)
+            AND node_type = 'SIGNAL' AND status = 'running') = 2 THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: both RACE branches must be waiting';
+END $$;
+RESET SESSION AUTHORIZATION;
+SELECT id AS race FROM _race \gset
+CREATE TRIGGER hold_child_dispatch BEFORE INSERT ON :"engine_schema".orchestrator_queue
+    FOR EACH ROW WHEN (NEW.instance_id LIKE :'race' || '::%'
+        AND NEW.work_item::jsonb ? 'CancelInstance')
+    EXECUTE FUNCTION public.hold_child_dispatch();
+SET SESSION AUTHORIZATION df_e2e_user;
+SELECT df.signal(id, 'advance') FROM _race;
+RESET SESSION AUTHORIZATION;
+CREATE TEMP VIEW _held_loser AS
+SELECT i.instance_id FROM :"engine_schema".instances i
+JOIN :"engine_schema".executions e ON e.instance_id = i.instance_id
+    AND e.execution_id = i.current_execution_id
+JOIN :"engine_schema".orchestrator_queue q ON q.instance_id = i.instance_id
+JOIN df.nodes n ON n.instance_id = i.parent_instance_id
+WHERE i.parent_instance_id = :'race' AND e.status = 'Running'
+    AND q.work_item::jsonb ? 'CancelInstance' AND q.visible_at = 'infinity'
+    AND n.result_name = 'after_race' AND n.status = 'running';
+DO $$
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        IF EXISTS (SELECT FROM _held_loser) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: parent did not reach its wait while loser cancellation was pending';
+END $$;
+SET SESSION AUTHORIZATION df_e2e_user;
+SELECT df.signal(id, 'approve', '8') FROM _race;
+RESET SESSION AUTHORIZATION;
+DROP TRIGGER hold_child_dispatch ON :"engine_schema".orchestrator_queue;
+DROP FUNCTION public.hold_child_dispatch();
+UPDATE :"engine_schema".orchestrator_queue SET visible_at = statement_timestamp()
+WHERE instance_id LIKE :'race' || '::%' AND visible_at = 'infinity'
+    AND work_item::jsonb ? 'CancelInstance';
+DROP VIEW _held_loser;
+SET SESSION AUTHORIZATION df_e2e_user;
+DO $$
+DECLARE
+    instance text := (SELECT id FROM _race);
+    state text := df.await_instance(instance, 30);
+BEGIN
+    IF state IS DISTINCT FROM 'completed' OR df.result(instance)::jsonb->>'data' IS DISTINCT FROM '8' THEN
+        RAISE EXCEPTION 'TEST FAILED [pending loser cancellation]: status %, result %', state, df.result(instance);
+    END IF;
+END $$;
+
+DROP TABLE _early, _gates, _loop, _parallel, _child, _race, test_signal_iterations;
 RESET SESSION AUTHORIZATION;
 SELECT 'TEST PASSED' AS result;

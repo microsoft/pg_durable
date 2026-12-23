@@ -55,7 +55,7 @@ The test suite is organized into 23 files. Files `01`–`09` open with `SET SESS
 | `04_variables_and_results.sql` | `\|=>` / `df.as()`, `df.setvar()` / `df.getvar()` / `{var}` templates, dot-notation (`$name.col`), `$name.*` expansion, result-name validation |
 | `05_monitoring_and_explain.sql` | `df.list_instances()`, `df.instance_info()`, `df.status()`, `df.result()`, `df.explain()` dry-run and live modes |
 | `06_http_and_ssrf.sql` | HTTP allow-list enforcement and SSRF protection in restricted mode with the configured test domains |
-| `07_queued_signals.sql` | Early signals, delivery modes before and after graph loading, FIFO consumption across loop restarts, parallel delivery and separate approvals for sequential gates |
+| `07_queued_signals.sql` | Early signals, delivery modes before and after graph loading, FIFO across loop restarts, parallel delivery, separate approvals for sequential gates, and parent delivery while RACE cancellation is pending |
 | `07_signals.sql` | Send signals to a running workflow and reject signals for terminal instances |
 | `08_scenarios.sql` | End-to-end workflow scenarios using `playground.*` tables (ETL, parallel counts, conditional load, order processing, three-step) |
 | `09_graph_and_validation.sql` | `df.explain()` graph reuse, invalid `node_type` rejection |
