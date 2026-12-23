@@ -165,8 +165,8 @@ $remote$);
 SELECT pg_temp.capture_ids(origin_name)
 FROM unnest(ARRAY['_e2e73_origin', '_e2e73_peer', '_e2e73_removed']) AS origins(origin_name);
 
--- Register the origin before dispatch and give it a terminal peer. The
--- peer's removal proves reclamation ran while the installation was open.
+-- A restored peer can have a transaction ID this cluster hasn't assigned.
+-- Its removal proves reclamation ran while the installation was open.
 SELECT pg_temp.wait_engine(engine_id, 'Running') FROM _e2e73_ids WHERE scenario = 'removed';
 CREATE TEMP TABLE _e2e73_install AS SELECT engine_id,
     left(engine_id, -1) || CASE WHEN right(engine_id, 1) = '0' THEN '1' ELSE '0' END AS peer
@@ -185,7 +185,7 @@ BEGIN
     EXECUTE format('INSERT INTO %I.history (instance_id, execution_id, event_id, event_type, event_data, created_at)
         VALUES ($1, 1, 1, ''Event'', $2, now())', df.duroxide_schema())
         USING item.peer, json_build_object('type','OrchestrationStarted','input',
-            json_build_object('instance_id',right(item.peer,8),'origin_xid',pg_current_xact_id()::text)::text)::text;
+            json_build_object('instance_id',right(item.peer,8),'origin_xid','18446744073709551615')::text)::text;
 END $$;
 SELECT pg_temp.wait_engine(peer, NULL) FROM _e2e73_install;
 DO $$

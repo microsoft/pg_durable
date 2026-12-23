@@ -300,11 +300,12 @@ pages before materialization. Registration cleanup scans even origins with no
 remaining engine roots. Satellite orphan reclamation uses the removal decisions
 from that scan only to select candidates for one cycle. It pages only age-expired
 failed roots for existing origins. For potential removals it checks all root
-statuses, logs and defers starts whose submission transaction is still open,
+statuses, defers starts whose submission transaction is still open,
 and reconfirms absence before cancelling or deleting work. A recorded
 transaction ID not yet assigned in this cluster is not an open transaction.
 Unreadable recorded history defers only its own root; an installation probe
-error defers the batch.
+error defers the batch. The worker logs one summary of deferred roots per
+scan, not a separate message for each root.
 After catalog-confirmed removal/replacement, registration cleanup
 locks the registration and deletes only if a fresh query finds no engine instance,
 execution, history, queue or instance-lock rows for that origin prefix. Registration

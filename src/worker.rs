@@ -1265,7 +1265,7 @@ async fn run_until_extension_dropped_or_shutdown(
     let router = Router::new(Arc::new(maintenance_pool.clone()));
     let mut control_cursor = None;
     let mut origin_cursor = OriginRetentionCursor::default();
-    let mut engine_cursor = String::new();
+    let mut engine_cursor = OriginReclaimCursor::default();
     let mut legacy_cursor = String::new();
     let mut registration_cursor = (0i64, uuid::Uuid::nil());
     let mut removed_origins = Vec::new();
@@ -1390,11 +1390,16 @@ async fn run_until_extension_dropped_or_shutdown(
                     if let Err(error) = reclaim_origin_instances(
                         maintenance_pool, &client, &router, &schema, retention, &mut engine_cursor, &removed_origins,
                     ).await {
-                        engine_cursor.clear();
+                        engine_cursor.after_id.clear();
                         log!("pg_durable: origin reconciliation failed: {error}");
                     }
-                    pending.engine = !engine_cursor.is_empty();
+                    pending.engine = !engine_cursor.after_id.is_empty();
                     if !pending.engine {
+                        if engine_cursor.open > 0 || engine_cursor.unreadable > 0 {
+                            log!("pg_durable: deferred origin roots: {} open submissions, {} unreadable history or transaction status",
+                                engine_cursor.open, engine_cursor.unreadable);
+                        }
+                        engine_cursor = OriginReclaimCursor::default();
                         removed_origins.clear();
                         registration_cursor = (0, uuid::Uuid::nil());
                     } }
@@ -1728,10 +1733,17 @@ fn select_origin_orphans(
         .collect()
 }
 
+#[derive(Default)]
+struct OriginReclaimCursor {
+    after_id: String,
+    open: u64,
+    unreadable: u64,
+}
+
 async fn origin_reclaim_candidates(
     pool: &sqlx::PgPool,
     schema: &str,
-    cursor: &mut String,
+    cursor: &mut OriginReclaimCursor,
     removed_origins: &[String],
     retention: Duration,
 ) -> Result<Vec<(String, String)>, String> {
@@ -1757,7 +1769,7 @@ async fn origin_reclaim_candidates(
                      OPERATOR(pg_catalog.||) '-%'))
          ORDER BY i.instance_id LIMIT $2"
     ))
-    .bind(cursor.as_str())
+    .bind(cursor.after_id.as_str())
     .bind(ORIGIN_ENGINE_BATCH)
     .bind(removed_origins)
     .bind(retention.as_secs_f64())
@@ -1776,13 +1788,22 @@ async fn origin_reclaim_candidates(
     };
     // The first submission can precede the installation commit. Isolate
     // each check so unreadable recorded history only defers its own root.
-    let recorded_xid = format!(
-        "SELECT pg_catalog.json_extract_path_text(
-             pg_catalog.json_extract_path_text(h.event_data::pg_catalog.json, 'input')::pg_catalog.json,
-             'origin_xid')::pg_catalog.xid8::pg_catalog.text
-         FROM {schema}.history h
-         WHERE h.instance_id OPERATOR(pg_catalog.=) $1
-         ORDER BY h.execution_id, h.event_id LIMIT 1"
+    // The first probe assigns this transaction's full XID after selecting
+    // the page. It bounds all submissions we could have seen, even while
+    // older transactions remain open. Restored history can contain later IDs.
+    let submission_open = format!(
+        "SELECT CASE WHEN xid IS NULL THEN NULL
+                     WHEN xid OPERATOR(pg_catalog.>=) pg_catalog.pg_current_xact_id() THEN false
+                     ELSE COALESCE(pg_catalog.pg_xact_status(xid) OPERATOR(pg_catalog.=) 'in progress', false)
+                END
+         FROM (
+             SELECT pg_catalog.json_extract_path_text(
+                 pg_catalog.json_extract_path_text(h.event_data::pg_catalog.json, 'input')::pg_catalog.json,
+                 'origin_xid')::pg_catalog.xid8 AS xid
+             FROM {schema}.history h
+             WHERE h.instance_id OPERATOR(pg_catalog.=) $1
+             ORDER BY h.execution_id, h.event_id LIMIT 1
+         ) submission"
     );
     let mut eligible = Vec::with_capacity(candidates.len());
     for (id, status, removed) in candidates {
@@ -1790,45 +1811,25 @@ async fn origin_reclaim_candidates(
             let mut probe = sqlx::Acquire::begin(&mut tx)
                 .await
                 .map_err(|error| error.to_string())?;
-            let Ok(Some(Some(xid))) = sqlx::query_scalar::<_, Option<String>>(&recorded_xid)
+            let Ok(Some(Some(open))) = sqlx::query_scalar::<_, Option<bool>>(&submission_open)
                 .bind(&id)
                 .fetch_optional(&mut *probe)
                 .await
             else {
                 probe.rollback().await.map_err(|error| error.to_string())?;
-                log!("pg_durable: deferring root {id} with unreadable recorded history");
+                cursor.unreadable += 1;
                 continue;
             };
-            // Only interpret 22023 from pg_xact_status on a validated xid.
-            // A restored database can refer to IDs this cluster hasn't assigned.
-            match sqlx::query_scalar::<_, Option<String>>(
-                "SELECT pg_catalog.pg_xact_status($1::pg_catalog.text::pg_catalog.xid8)",
-            )
-            .bind(&xid)
-            .fetch_one(&mut *probe)
-            .await
-            {
-                Ok(state) => {
-                    probe.commit().await.map_err(|error| error.to_string())?;
-                    if state.as_deref() == Some("in progress") {
-                        log!("pg_durable: deferring root {id} while origin transaction {xid} is in progress");
-                        continue;
-                    }
-                }
-                Err(error) => {
-                    probe.rollback().await.map_err(|error| error.to_string())?;
-                    if error.as_database_error().and_then(|e| e.code()).as_deref() != Some("22023")
-                    {
-                        log!("pg_durable: deferring root {id} after origin transaction check failed: {error}");
-                        continue;
-                    }
-                }
+            probe.commit().await.map_err(|error| error.to_string())?;
+            if open {
+                cursor.open += 1;
+                continue;
             }
         }
         eligible.push((id, status));
     }
     tx.commit().await.map_err(|error| error.to_string())?;
-    *cursor = next;
+    cursor.after_id = next;
     Ok(eligible)
 }
 
@@ -1838,7 +1839,7 @@ async fn reclaim_origin_instances(
     router: &Router,
     schema: &str,
     retention: Duration,
-    cursor: &mut String,
+    cursor: &mut OriginReclaimCursor,
     removed_origins: &[String],
 ) -> Result<(), String> {
     let candidates =
@@ -2818,12 +2819,12 @@ mod tests {
                                    WHEN instance_id LIKE '%1' THEN 'Running' ELSE 'Completed' END,
                      completed_at = CASE WHEN instance_id LIKE '%00000dac' THEN now()-interval '2 days' ELSE now() END;",
             ).execute(&mut connection).await.unwrap();
-            let mut cursor = String::new();
+            let mut cursor = OriginReclaimCursor::default();
             let retention = Duration::from_secs(86400);
             let active = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&[],retention).await.unwrap();
             assert_eq!(active.len(),1,"active origins should only page failed roots");
             assert!(active[0].0.ends_with("00000dac"),"new failures must not consume the page");
-            assert!(cursor.is_empty());
+            assert!(cursor.after_id.is_empty());
             let removed = ["pgdf-42-00000000000000000000000000000001-%".to_owned()];
             sqlx::query("INSERT INTO maintenance_candidate_test.history
                          SELECT instance_id,1,1,json_build_object('input',
@@ -2839,15 +2840,16 @@ mod tests {
                 .bind(first).bind(xid).execute(&pool).await.unwrap();
             let pending = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
             assert!(!pending.iter().any(|(id,_)| id==first));
+            assert_eq!((cursor.open,cursor.unreadable),(1,0));
             installing.commit().await.unwrap();
-            cursor.clear();
+            cursor = OriginReclaimCursor::default();
             let all = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
             assert_eq!(all[0].0,first);
             assert_eq!(all.len(),ORIGIN_ENGINE_BATCH as usize);
             assert!(all.iter().any(|(_, status)| status == "Running"));
             assert!(all.iter().any(|(_, status)| status == "Completed"));
-            assert!(!cursor.is_empty());
-            let boundary = std::mem::take(&mut cursor);
+            assert!(!cursor.after_id.is_empty());
+            let boundary = std::mem::take(&mut cursor.after_id);
             sqlx::query("UPDATE maintenance_candidate_test.history SET
                          event_data=json_build_object('input',json_build_object('origin_xid','18446744073709551615')::text)::text
                          WHERE instance_id=$1")
@@ -2857,9 +2859,10 @@ mod tests {
                 .bind(first).bind(&boundary).execute(&pool).await.unwrap();
             let readable = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
             assert_eq!(readable, all[1..all.len()-1], "a future transaction ID is not open; defer only unreadable roots");
-            assert_eq!(cursor,boundary,"the last unreadable root must not reset the scan");
+            assert_eq!(cursor.after_id,boundary,"the last unreadable root must not reset the scan");
             let next = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
             assert!(next[0].0 > boundary, "later roots must remain reachable");
+            assert_eq!((cursor.open,cursor.unreadable),(0,2),"keep deferral counts across pages");
             sqlx::query("DROP SCHEMA maintenance_candidate_test CASCADE").execute(&mut connection).await.unwrap();
             pool.close().await;
 
