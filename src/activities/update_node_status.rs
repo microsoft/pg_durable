@@ -7,10 +7,12 @@ use duroxide::ActivityContext;
 use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use std::sync::Arc;
 
+use crate::origin::{retry_metadata, Origin, RoutingError};
+
 /// Activity name for registration and scheduling
 pub const NAME: &str = "pg_durable::activity::update-node-status";
 
-async fn status_details_present(connection: &mut sqlx::PgConnection) -> Result<bool, String> {
+async fn status_details_present(connection: &mut sqlx::PgConnection) -> Result<bool, RoutingError> {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
          WHERE table_schema OPERATOR(pg_catalog.=) 'df' AND table_name OPERATOR(pg_catalog.=) 'nodes' \
@@ -18,7 +20,7 @@ async fn status_details_present(connection: &mut sqlx::PgConnection) -> Result<b
     )
     .fetch_one(connection)
     .await
-    .map_err(|error| format!("Node status schema lookup failed: {error}"))
+    .map_err(|error| RoutingError::database("Node status schema lookup failed", error))
 }
 
 fn execution_id_from_details(status_details: Option<&serde_json::Value>) -> Option<&str> {
@@ -165,13 +167,38 @@ pub async fn execute(
     // stamp's second token (the root loop generation) to derive pending/skipped.
     let execution_id = input.get("execution_id").and_then(|v| v.as_str());
 
+    let origin = Origin::from_engine_id(ctx.instance_id())?;
+    retry_metadata!(
+        ctx.cancelled(),
+        write_status(
+            &pool,
+            origin.as_ref(),
+            instance_id,
+            node_id,
+            status,
+            result,
+            execution_id,
+        )
+    )
+    .await
+    .inspect_err(|error| ctx.trace_warn(format!("Node {node_id} status not recorded: {error}")))
+}
+
+async fn write_status(
+    pool: &PgPool,
+    origin: Option<&Origin>,
+    instance_id: &str,
+    node_id: &str,
+    status: &str,
+    result: Option<&str>,
+    execution_id: Option<&str>,
+) -> Result<String, RoutingError> {
     // Only write status_details when the binary supplies a stamp AND the running
     // schema actually has the column (Scenario B1: a newer .so may run against a
     // pre-0.2.4 schema lacking it -- degrade to the plain status/result write).
-    let origin = crate::origin::Origin::from_engine_id(ctx.instance_id())?;
-    let mut tx = crate::origin::begin_metadata(&pool, origin.as_ref())
+    let mut tx = crate::origin::begin_metadata(pool, origin)
         .await
-        .map_err(|error| format!("Node status origin validation failed: {error}"))?;
+        .map_err(|error| RoutingError::database("Node status origin validation failed", error))?;
     let write_details = execution_id.is_some() && status_details_present(&mut tx).await?;
 
     let mut update = QueryBuilder::<Postgres>::new("");
@@ -190,47 +217,21 @@ pub async fn execute(
         .bind(instance_id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to lock node status row: {e}"))?;
+        .map_err(|e| RoutingError::database("Failed to lock node status row", e))?;
 
         let Some(existing_details) = existing_details else {
-            let err_msg = format!(
+            return Err(RoutingError::Permanent(format!(
                 "update_node_status affected 0 rows: node {node_id} \
                  not found in instance {instance_id}"
-            );
-            ctx.trace_info(&err_msg);
-            return Err(err_msg);
+            )));
         };
 
         let existing_execution_id = execution_id_from_details(existing_details.as_ref());
         if incoming_stamp_is_superseded(execution_id.unwrap_or_default(), existing_execution_id) {
-            return finish_fenced_status_update(tx).await;
+            return finish_fenced_status_update(tx)
+                .await
+                .map_err(RoutingError::Permanent);
         }
-
-        update
-            .push(", updated_at = pg_catalog.now() WHERE id OPERATOR(pg_catalog.=) ")
-            .push_bind(node_id)
-            .push(" AND instance_id OPERATOR(pg_catalog.=) ")
-            .push_bind(instance_id);
-
-        let done = update
-            .build()
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("Failed to update node status: {e}"))?;
-        let rows = done.rows_affected();
-        if rows != 1 {
-            let err_msg = format!(
-                "update_node_status affected {rows} row(s) for node {node_id} \
-                 in instance {instance_id} (expected exactly 1)"
-            );
-            ctx.trace_info(&err_msg);
-            return Err(err_msg);
-        }
-
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit node status update transaction: {e}"))?;
-        return Ok("Node status updated".to_string());
     }
 
     update
@@ -239,32 +240,22 @@ pub async fn execute(
         .push(" AND instance_id OPERATOR(pg_catalog.=) ")
         .push_bind(instance_id);
 
-    match update.build().execute(&mut *tx).await {
-        Ok(done) => {
-            let rows = done.rows_affected();
-            if rows == 1 {
-                tx.commit()
-                    .await
-                    .map_err(|error| format!("Node status commit failed: {error}"))?;
-                Ok("Node status updated".to_string())
-            } else {
-                // No fence in play: exactly one row must match (instance_id, id).
-                // Anything else (typically zero rows: a missing node or a
-                // mismatched instance_id) is a correctness violation.
-                let err_msg = format!(
-                    "update_node_status affected {rows} row(s) for node {node_id} \
-                     in instance {instance_id} (expected exactly 1)"
-                );
-                ctx.trace_info(&err_msg);
-                Err(err_msg)
-            }
-        }
-        Err(e) => {
-            let err_msg = format!("Failed to update node status: {e}");
-            ctx.trace_info(&err_msg);
-            Err(err_msg)
-        }
+    let done = update
+        .build()
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| RoutingError::database("Failed to update node status", error))?;
+    let rows = done.rows_affected();
+    if rows != 1 {
+        return Err(RoutingError::Permanent(format!(
+            "update_node_status affected {rows} row(s) for node {node_id} \
+             in instance {instance_id} (expected exactly 1)"
+        )));
     }
+    tx.commit()
+        .await
+        .map_err(|error| RoutingError::database("Node status commit failed", error))?;
+    Ok("Node status updated".to_string())
 }
 
 #[cfg(test)]

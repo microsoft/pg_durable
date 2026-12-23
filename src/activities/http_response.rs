@@ -203,9 +203,10 @@ fn sink_error(operation: &str, error: sqlx::Error) -> String {
     }
 }
 
-struct SinkDestination<'a> {
-    database: Option<&'a str>,
-    source: &'a crate::origin::Route,
+pub(super) struct SinkDestination<'a> {
+    pub database: Option<&'a str>,
+    pub source: &'a crate::origin::Route,
+    pub ctx: &'a duroxide::ActivityContext,
 }
 
 async fn store_response(
@@ -223,12 +224,12 @@ async fn store_response(
         crate::types::get_max_user_connections(),
     )
     .await?;
-    destination.source.validate().await?;
+    destination.source.validate(destination.ctx).await?;
     let database = destination
         .database
         .or(destination.source.database.as_deref());
     let mut connection = crate::types::connect_as_user(submitted_by, database).await?;
-    destination.source.validate().await?;
+    destination.source.validate(destination.ctx).await?;
     let mut transaction = connection
         .begin()
         .await
@@ -298,9 +299,10 @@ async fn store_response(
     let (table, database) =
         table_location.ok_or("HTTP response sink requires a permanent table")?;
     if Some(database.as_str()) != destination.source.database.as_deref() {
-        destination.source.validate().await?;
+        destination.source.validate(destination.ctx).await?;
     }
     let key = uuid::Uuid::new_v4();
+    super::check_dispatch(destination.ctx)?;
     let inserted = sqlx::query(&format!(
         "INSERT INTO {table} (sink_key, body) VALUES ($1::pg_catalog.uuid, $2::pg_catalog.bytea)"
     ))
@@ -368,14 +370,13 @@ impl ResponseContent {
         )
     }
 
-    pub(crate) async fn store_in_sink(
+    pub(super) async fn store_in_sink(
         &mut self,
         options: &HttpBodyOptions,
         submitted_by: &str,
-        database: Option<&str>,
+        destination: SinkDestination<'_>,
         semaphore: &Semaphore,
         timeout: Duration,
-        source: &crate::origin::Route,
     ) -> Result<(), String> {
         let Some(body) = self.sink_body.as_deref() else {
             return Ok(());
@@ -395,7 +396,7 @@ impl ResponseContent {
                 body,
                 sha256,
                 submitted_by,
-                SinkDestination { database, source },
+                destination,
                 semaphore,
                 timeout,
             ),

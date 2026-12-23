@@ -104,9 +104,8 @@ enum ErrorClass {
 /// exactly the bug class this classification exists to prevent.
 fn classify_sqlstate(code: &str) -> ErrorClass {
     match code {
-        // Connection Exception class: transport/connection-level failures
-        // that are expected to be transient.
-        "08000" | "08001" | "08003" | "08004" | "08006" | "08007" | "08P01" => {
+        // Connection exceptions and temporary exhaustion of connection slots.
+        "08000" | "08001" | "08003" | "08004" | "08006" | "08007" | "08P01" | "53300" => {
             ErrorClass::Transient
         }
         // Concurrency conflicts that are expected to clear on retry.
@@ -320,7 +319,10 @@ async fn load_visible_graph(
     // submitted_by = <superuser> directly, bypassing the df.start() check.
     let allow_super = superuser_instances_enabled();
     if !allow_super || instance_submitted_by == crate::types::get_worker_role() {
-        let is_super = is_role_superuser_name(pool, &instance_submitted_by)
+        let tx = crate::origin::begin_route_transaction(pool, origin)
+            .await
+            .map_err(|e| classified_load_graph_error("superuser check connection", e))?;
+        let is_super = is_role_superuser_name(tx, &instance_submitted_by)
             .await
             .map_err(|e| {
                 LoadGraphError::Retryable(format!(
@@ -794,7 +796,7 @@ mod tests {
     fn classify_sqlstate_allows_connection_and_our_own_timeout_codes() {
         for code in [
             "08000", "08001", "08003", "08004", "08006", "08007", "08P01", "40001", "40P01",
-            "57014", "55P03", "57P01", "57P02", "57P03",
+            "53300", "57014", "55P03", "57P01", "57P02", "57P03",
         ] {
             assert_eq!(
                 classify_sqlstate(code),
@@ -806,7 +808,9 @@ mod tests {
 
     #[test]
     fn classify_sqlstate_treats_privilege_and_schema_errors_as_permanent() {
-        for code in ["42501", "42883", "42P01", "22P02", "23505"] {
+        for code in [
+            "42501", "42883", "42P01", "22P02", "23505", "3D000", "55000",
+        ] {
             assert_eq!(
                 classify_sqlstate(code),
                 ErrorClass::Permanent,

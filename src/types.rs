@@ -175,7 +175,7 @@ pub fn is_role_superuser_oid(role_oid: pgrx::pg_sys::Oid) -> Result<bool, String
 }
 
 /// Returns `true` if the role identified by `role_name` is a PostgreSQL superuser.
-/// Issues a single async query against `pg_catalog.pg_roles` using the provided pool.
+/// Issues a single async query against `pg_catalog.pg_roles` in the provided transaction.
 /// Must be called from an async context (background worker).
 ///
 /// The lookup runs inside a short-lived transaction that applies server-side
@@ -183,9 +183,11 @@ pub fn is_role_superuser_oid(role_oid: pgrx::pg_sys::Oid) -> Result<bool, String
 /// conflicting lock on the role catalog) is cancelled by PostgreSQL and its
 /// connection returned cleanly to the pool, rather than pinning a management
 /// connection until a client-side deadline drops the in-flight future.
-pub async fn is_role_superuser_name(pool: &sqlx::PgPool, role_name: &str) -> Result<bool, String> {
+pub async fn is_role_superuser_name(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    role_name: &str,
+) -> Result<bool, String> {
     let err = |e: sqlx::Error| format!("superuser check failed for role '{}': {}", role_name, e);
-    let mut tx = pool.begin().await.map_err(err)?;
     sqlx::query("SET LOCAL statement_timeout = '1500ms'")
         .execute(&mut *tx)
         .await

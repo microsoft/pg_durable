@@ -3298,9 +3298,23 @@ see the [deferred lifetime guarantees](docs/multi-database-installation.md#relea
 
 ### Backpressure Behavior
 
-Origin routes and maintenance share a semaphore. Admission waits up to 30 seconds
-for origin slots before returning an error. Increasing
+Origin routes and maintenance share a semaphore. Each admission attempt waits
+up to 30 seconds for an origin slot. Increasing
 `max_management_connections` does not raise this satellite budget.
+
+After graph admission, the worker retries temporary failures in origin
+routing, SQL connection validation, HTTP privilege checks and node status
+writes up to three times with backoff. Terminal instance updates use the
+workflow's durable retry schedule instead of retrying routing in the worker.
+A denied privilege or a confirmed installation replacement stops the step.
+These retries do not repeat the workflow's SQL or HTTP request. A persistent
+write failure can still leave `df.result()` unavailable even if the step
+succeeded.
+
+Cancellation is not immediate. The worker checks the activity's cancellation
+token during retries and just before dispatch. The runtime signals the token
+when it cannot renew the activity lock, normally checked every 25 seconds.
+SQL or HTTP can still start in that window after `df.cancel()` returns.
 
 Origin metadata queries have a 1.5-second lock timeout and a 5-second statement
 timeout. These limits bound metadata contention and cancellation cleanup; they

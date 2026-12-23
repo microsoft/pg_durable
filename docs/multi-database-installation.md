@@ -317,9 +317,26 @@ eventual cleanup, not an admission fence.
 The transaction-aware graph activity preserves routing error classification.
 Connection/resource waits, temporary disabled connections and retryable database
 errors feed the existing typed `retry` response and bounded orchestration backoff.
-Confirmed missing/replaced installations and malformed identities remain permanent
-errors. Other activities retain their existing error handling; no activity name,
-recorded input shape or SQL API changes are required.
+The `running` instance update retries routing locally. Terminal instance
+updates route once per activity attempt: the orchestration already schedules
+retries on durable timers that leave the worker slot free. Other activities
+retry transient routing and validation failures locally, up to three times
+with backoff. The execution connection check and HTTP privilege checks use
+fresh transactions. For both initial and replacement metadata connections,
+the worker retries PostgreSQL's refusal when the database has connections
+disabled (`FATAL 55000` from `CheckMyDatabase`). The same SQLSTATE from a
+login trigger or workflow SQL does not trigger this retry.
+Node status writes use the same bound and recheck the installation and
+execution generation on each attempt. These retries never repeat user SQL
+or HTTP. Confirmed removal, malformed identities and denied user privileges
+remain permanent errors.
+
+The worker checks a local cancellation token during retries and immediately
+before dispatch, not the engine's current instance status. The runtime signals
+the token on a failed activity lock renewal. With the default renewal interval,
+it can take up to about 25 seconds to notice cancellation. A step can still
+start in that window, and the check cannot recall SQL or HTTP already sent.
+No activity name, recorded input shape or SQL API changes are required.
 
 ### Satellite Drop
 
@@ -360,7 +377,9 @@ in-process control recreation as a safe cancellation boundary.
 
 ### Database Rename Or Drop
 
-Origin routing resolves the current database name from its OID before connecting.
+Origin routing resolves the database name from its OID when creating a route.
+An existing route keeps that name. A rename can therefore cause reconnection
+to fail with `3D000` (database does not exist).
 Reconciliation treats a missing database OID, missing extension-owned installation
 table, or replaced installation UUID as removal. An unreachable database, denied
 connection, or failed probe is **not** evidence of absence: cleanup is deferred.

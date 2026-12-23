@@ -4,8 +4,8 @@
 //! UpdateInstanceStatus activity - updates df.instances status
 
 use duroxide::ActivityContext;
-use sqlx::PgPool;
-use std::sync::Arc;
+
+use crate::origin::{Route, Router};
 
 /// Activity name for registration and scheduling
 pub const NAME: &str = "pg_durable::activity::update-instance-status";
@@ -18,9 +18,9 @@ enum StatusUpdate {
 }
 
 /// Update the status of an instance in df.instances
-pub async fn execute(
+pub(crate) async fn execute(
     ctx: ActivityContext,
-    pool: Arc<PgPool>,
+    router: &Router,
     input_json: String,
 ) -> Result<String, String> {
     let input: serde_json::Value = serde_json::from_str(&input_json)
@@ -28,8 +28,24 @@ pub async fn execute(
 
     let instance_id = input["instance_id"].as_str().ok_or("Missing instance_id")?;
     let status = input["status"].as_str().ok_or("Missing status")?;
-    let origin = crate::origin::Origin::from_engine_id(ctx.instance_id())?;
-    let mut tx = crate::origin::begin_metadata(&pool, origin.as_ref())
+    // Only the running update lacks the orchestration's durable retry timer.
+    let route = if status == "running" {
+        router.route(&ctx).await?
+    } else {
+        router.route_typed(ctx.instance_id()).await?
+    };
+    let result = write_status(&ctx, &route, instance_id, status).await;
+    route.close().await;
+    result
+}
+
+async fn write_status(
+    ctx: &ActivityContext,
+    route: &Route,
+    instance_id: &str,
+    status: &str,
+) -> Result<String, String> {
+    let mut tx = crate::origin::begin_metadata(&route.pool, route.origin.as_ref())
         .await
         .map_err(|error| format!("Instance status origin validation failed: {error}"))?;
 

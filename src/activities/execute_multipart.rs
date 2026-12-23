@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
-use crate::activities::execute_http::{check_http_privilege, http_client};
+use crate::activities::execute_http::{authorize_request, http_client};
 use crate::ssrf::HttpPolicy;
 use crate::types::{HttpBodyOptions, MultipartConfig, MultipartPart};
 
@@ -129,19 +129,13 @@ pub(crate) async fn execute(
     //   3. DNS resolver (SsrfSafeResolver): catches DNS rebinding.
 
     // --- Privilege check (Layer 0) ---
-    check_http_privilege(
-        &route.pool,
-        audit_user,
-        config.endpoint.is_some(),
-        true,
-        route.origin.as_ref(),
-    )
-    .await
-    .inspect_err(|_| {
-        ctx.trace_info(format!(
-            "HTTP_MULTIPART BLOCKED (privilege) url={safe_url} submitted_by={audit_user}"
-        ));
-    })?;
+    authorize_request(&ctx, route, audit_user, config.endpoint.is_some(), true)
+        .await
+        .inspect_err(|_| {
+            ctx.trace_info(format!(
+                "HTTP_MULTIPART BLOCKED (privilege) url={safe_url} submitted_by={audit_user}"
+            ));
+        })?;
 
     config
         .secret_options
@@ -255,14 +249,8 @@ pub(crate) async fn execute(
     let request = build_multipart_request(request, &config.parts, &config.body_options)?;
 
     // Execute request
-    check_http_privilege(
-        &route.pool,
-        audit_user,
-        config.endpoint.is_some(),
-        true,
-        route.origin.as_ref(),
-    )
-    .await?;
+    authorize_request(&ctx, route, audit_user, config.endpoint.is_some(), true).await?;
+    super::check_dispatch(&ctx)?;
     let response = client.execute(request).await.map_err(|e| {
         let e = e.without_url();
         let err_string = e.to_string();
@@ -308,10 +296,13 @@ pub(crate) async fn execute(
             .store_in_sink(
                 &config.body_options,
                 audit_user,
-                config.database.as_deref(),
+                super::http_response::SinkDestination {
+                    database: config.database.as_deref(),
+                    source: route,
+                    ctx: &ctx,
+                },
                 &semaphore,
                 Duration::from_secs(config.timeout_seconds),
-                route,
             )
             .await?;
     }

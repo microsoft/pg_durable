@@ -21,6 +21,11 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **Satellite workflows:** The worker retries transient failures in routing,
+  SQL connection validation, HTTP privilege checks and node status writes
+  without repeating the step's SQL or HTTP request. The worker can take up
+  to about 25 seconds to notice cancellation at the next activity lock
+  renewal. A step can still start after `df.cancel()` returns.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
