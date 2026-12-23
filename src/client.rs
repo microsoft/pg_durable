@@ -305,6 +305,11 @@ struct SignalInput {
     graph: Option<String>,
 }
 
+// OrchestrationStarted, then at most one activity and one timer (two
+// events each) per admission poll, absent interleaved external events.
+const GRAPH_LOAD_PREFIX: i64 =
+    1 + 4 * execute_function_graph::GRAPH_WAIT_POLLS_PER_EXECUTION as i64;
+
 async fn loaded_signal_graph(
     pool: &sqlx::PgPool,
     schema: &str,
@@ -313,12 +318,14 @@ async fn loaded_signal_graph(
 ) -> Result<Option<String>, String> {
     // Correlate the completion with its schedule: another activity's result
     // must never be mistaken for a graph. A probe can have earlier retries.
-    let load: Option<(String, Option<String>)> = sqlx::query_as(&format!(
+    let query = format!(
         "WITH history AS NOT MATERIALIZED (
              SELECT event_id, event_data::pg_catalog.json AS event
              FROM {schema}.history
              WHERE instance_id OPERATOR(pg_catalog.=) $1
                AND execution_id OPERATOR(pg_catalog.=) $2
+               AND event_id OPERATOR(pg_catalog.>) 1
+               AND event_id OPERATOR(pg_catalog.<=) $5
          )
          SELECT s.event OPERATOR(pg_catalog.->>) 'name',
                 c.event OPERATOR(pg_catalog.->>) 'result'
@@ -330,23 +337,47 @@ async fn loaded_signal_graph(
            AND (s.event OPERATOR(pg_catalog.->>) 'name')
                OPERATOR(pg_catalog.=) ANY (ARRAY[$3, $4]::pg_catalog.text[])
          ORDER BY c.event_id DESC LIMIT 1"
-    ))
-    .bind(instance)
-    .bind(execution)
-    .bind(load_function_graph::NAME)
-    .bind(load_function_graph::TRANSACTION_AWARE_NAME)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("Failed to inspect recorded graph: {e}"))?;
+    );
+    let mut end = GRAPH_LOAD_PREFIX;
+    loop {
+        let load: Option<(String, Option<String>)> = sqlx::query_as(&query)
+            .bind(instance)
+            .bind(execution)
+            .bind(load_function_graph::NAME)
+            .bind(load_function_graph::TRANSACTION_AWARE_NAME)
+            .bind(end)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| format!("Failed to inspect recorded graph: {e}"))?;
+        match load {
+            Some((name, result)) if name == load_function_graph::NAME => return Ok(result),
+            Some((_, Some(result))) => match serde_json::from_str(&result) {
+                Ok(TransactionGraphProbe::Ready { graph }) => return Ok(Some(graph)),
+                Ok(TransactionGraphProbe::InProgress | TransactionGraphProbe::Retry) => {}
+                _ => return Ok(None),
+            },
+            _ => {}
+        }
 
-    Ok(match load {
-        Some((name, result)) if name == load_function_graph::NAME => result,
-        Some((_, Some(result))) => match serde_json::from_str(&result) {
-            Ok(TransactionGraphProbe::Ready { graph }) => Some(graph),
-            _ => None,
-        },
-        _ => None,
-    })
+        // Signals received during admission also take event IDs. Widen the
+        // prefix only if the graph is still pending and history extends past it.
+        let more: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS (SELECT FROM {schema}.history
+             WHERE instance_id OPERATOR(pg_catalog.=) $1
+               AND execution_id OPERATOR(pg_catalog.=) $2
+               AND event_id OPERATOR(pg_catalog.>) $3)"
+        ))
+        .bind(instance)
+        .bind(execution)
+        .bind(end)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| format!("Failed to inspect graph admission history: {e}"))?;
+        if !more {
+            return Ok(None);
+        }
+        end = end.saturating_mul(2);
+    }
 }
 
 fn signal_input(event: &str, root: bool) -> Option<SignalInput> {
@@ -1044,20 +1075,46 @@ mod tests {
                      event_type, event_data, created_at)
                  SELECT instance_id, 1, 1, 'Event', json_build_object(
                      'type', 'OrchestrationStarted', 'name', orchestration_name, 'version', '1.0.0',
-                     'input', json_build_object('node_id', right(instance_id, 8), 'graph', $1::text)::text
+                     'input', CASE WHEN parent_instance_id IS NULL
+                         THEN json_build_object('instance_id', instance_id, 'origin_xid', '123')::text
+                         ELSE json_build_object('node_id', right(instance_id, 8), 'graph', $1::text)::text
+                     END
                  )::text, now() FROM signal_tree_test.instances",
             )
             .bind(graph.to_string())
             .execute(pool).await.unwrap();
-            // Count projections of the actual start events, not wall-clock time.
+            sqlx::query(
+                "INSERT INTO signal_tree_test.history(instance_id, execution_id, event_id,
+                     event_type, event_data, created_at)
+                 VALUES ($1, 1, 2, 'Event', json_build_object('type', 'ActivityScheduled',
+                             'name', $2::text, 'input', '{}')::text, now()),
+                        ($1, 1, 3, 'Event', json_build_object('type', 'ActivityCompleted',
+                             'source_event_id', 2, 'result', $3::text)::text, now())",
+            )
+            .bind(&ids[0])
+            .bind(load_function_graph::TRANSACTION_AWARE_NAME)
+            .bind(serde_json::to_string(&TransactionGraphProbe::Ready { graph: graph.to_string() }).unwrap())
+            .execute(pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO signal_tree_test.history(instance_id, execution_id, event_id,
+                     event_type, event_data, created_at)
+                 SELECT $1, 1, n, 'Event', json_build_object('type', 'ExternalEventPersistent',
+                        'name', 'other', 'data', n::text)::text, now() FROM generate_series(4, 2048) n",
+            )
+            .bind(&ids[0])
+            .execute(pool).await.unwrap();
+            // Count start and history projections separately, not wall-clock time.
             sqlx::raw_sql(
                 "INSERT INTO signal_tree_test.executions(instance_id, execution_id, status, started_at)
                  SELECT instance_id, 1, 'Running', now() FROM signal_tree_test.instances;
                  ALTER TABLE signal_tree_test.history RENAME TO events;
                  CREATE SEQUENCE signal_tree_test.reads;
+                 CREATE SEQUENCE signal_tree_test.inspected;
                  CREATE VIEW signal_tree_test.history AS
                  SELECT instance_id, execution_id, event_id,
-                        CASE WHEN nextval('signal_tree_test.reads') > 0 THEN event_data END AS event_data
+                        CASE WHEN (CASE WHEN event_id = 1 THEN nextval('signal_tree_test.reads')
+                                        ELSE nextval('signal_tree_test.inspected') END) > 0
+                             THEN event_data END AS event_data
                  FROM signal_tree_test.events;",
             ).execute(pool).await.unwrap();
             let (routes, missed_wait) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
@@ -1065,6 +1122,9 @@ mod tests {
             let reads: i64 = sqlx::query_scalar("SELECT last_value FROM signal_tree_test.reads")
                 .fetch_one(pool).await.unwrap();
             assert_eq!(reads, 1);
+            let inspected: i64 = sqlx::query_scalar("SELECT last_value FROM signal_tree_test.inspected")
+                .fetch_one(pool).await.unwrap();
+            assert!((2..=2 * GRAPH_LOAD_PREFIX).contains(&inspected), "inspected {inspected} events");
             assert_eq!(routes.len(), 32);
             for id in ids[63..].iter().step_by(2) {
                 assert!(routes.iter().any(|r| &r.instance == id && r.delivery == Some(SignalDelivery::Queued)));
@@ -1086,6 +1146,18 @@ mod tests {
                 .bind(&ids[64]).execute(pool).await.unwrap();
             let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
             assert!(routes.iter().any(|r| r.instance == ids[64] && r.delivery.is_none()));
+
+            // Interleaved arrivals can push the completion past the usual prefix.
+            sqlx::query(
+                "UPDATE signal_tree_test.events e SET event_data = other.event_data
+                 FROM signal_tree_test.events other
+                 WHERE e.instance_id = $1 AND other.instance_id = $1
+                   AND e.event_id IN (3, $2) AND other.event_id IN (3, $2)
+                   AND e.event_id <> other.event_id",
+            )
+            .bind(&ids[0]).bind(GRAPH_LOAD_PREFIX + 1).execute(pool).await.unwrap();
+            let (loaded, _) = recorded_signal_graph(pool, SCHEMA, &ids[0], true).await.unwrap();
+            assert_eq!(loaded.unwrap().signal_delivery, SignalDelivery::Queued);
             sqlx::query("DROP SCHEMA signal_tree_test CASCADE")
                 .execute(&mut caller).await.unwrap();
             pool.close().await;

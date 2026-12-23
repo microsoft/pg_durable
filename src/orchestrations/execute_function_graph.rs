@@ -146,7 +146,7 @@ type NodeResult = Result<String, NodeError>;
 
 const INITIAL_TRANSACTION_POLL_MS: u64 = 100;
 const MAX_TRANSACTION_POLL_MS: u64 = 5_000;
-const GRAPH_WAIT_POLLS_PER_EXECUTION: u32 = 64;
+pub(crate) const GRAPH_WAIT_POLLS_PER_EXECUTION: u32 = 64;
 /// Bound on how many transient `Retry` outcomes (DB errors, query timeouts,
 /// snapshot-visibility lag - see `probe_transaction`) a single graph admission
 /// will absorb before failing the orchestration outright. Unlike waiting on
