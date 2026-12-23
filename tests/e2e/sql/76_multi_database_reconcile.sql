@@ -48,7 +48,9 @@ BEGIN
             CREATE FUNCTION public.e2e73_hold_metadata() RETURNS trigger LANGUAGE plpgsql AS $hold$
             BEGIN
                 IF NEW.label LIKE 'e2e73-held-%' THEN
-                    NEW.created_at := clock_timestamp() + interval '31 days';
+                    IF NEW.label <> 'e2e73-held-rollback' THEN
+                        NEW.created_at := clock_timestamp() + interval '31 days';
+                    END IF;
                     IF NEW.status IN ('completed', 'failed', 'cancelled') THEN
                         NEW.completed_at := clock_timestamp() + interval '31 days';
                     END IF;
@@ -135,6 +137,7 @@ SELECT dblink_exec('_e2e73_origin', $remote$
     INSERT INTO test_state VALUES ('completed', df.start('SELECT 73', 'e2e73-held-completed'));
     INSERT INTO test_state VALUES ('failed', df.start('SELECT 1 / 0', 'e2e73-held-failed'));
     INSERT INTO test_state VALUES ('cancelled', df.start(df.wait_for_signal('cancel-me'), 'e2e73-held-cancelled'));
+    INSERT INTO test_state VALUES ('rollback', df.start(df.wait_for_signal('rollback'), 'e2e73-held-rollback'));
     INSERT INTO test_state VALUES ('live', df.start(df.wait_for_signal('release'), 'e2e73-live'));
 $remote$);
 SELECT dblink_exec('_e2e73_peer', $remote$
@@ -158,6 +161,30 @@ SELECT dblink_exec('_e2e73_origin', $remote$
     END $cancel$;
 $remote$);
 SELECT pg_temp.wait_engine(engine_id, 'Failed') FROM _e2e73_ids WHERE scenario = 'cancelled';
+
+SELECT pg_temp.wait_subscription(engine_id, 'rollback') FROM _e2e73_ids WHERE scenario = 'rollback';
+SELECT dblink_exec('_e2e73_origin', $remote$
+    BEGIN;
+    DO $cancel$ BEGIN
+        PERFORM df.cancel((SELECT local_id FROM test_state WHERE scenario = 'rollback'));
+    END $cancel$;
+    ROLLBACK;
+$remote$);
+SELECT pg_temp.wait_engine(engine_id, 'Failed') FROM _e2e73_ids WHERE scenario = 'rollback';
+DO $$
+BEGIN
+    EXECUTE format('UPDATE %I.executions SET completed_at = now() - interval ''2 minutes''
+        WHERE instance_id = $1', df.duroxide_schema())
+        USING (SELECT engine_id FROM _e2e73_ids WHERE scenario = 'rollback');
+END $$;
+SELECT dblink_exec('_e2e73_origin', $remote$
+    DO $repaired$ BEGIN
+        IF df.await_instance((SELECT local_id FROM test_state WHERE scenario = 'rollback'), 30)
+            IS DISTINCT FROM 'cancelled' THEN
+            RAISE EXCEPTION 'TEST FAILED: rolled-back cancellation not reconciled';
+        END IF;
+    END $repaired$;
+$remote$);
 
 DO $$
 DECLARE
@@ -202,7 +229,7 @@ SELECT dblink_exec('_e2e73_origin', $remote$
     WHERE label LIKE 'e2e73-held-%';
 $remote$);
 SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids
-WHERE origin = '_e2e73_origin' AND scenario IN ('completed', 'failed', 'cancelled');
+WHERE origin = '_e2e73_origin' AND scenario IN ('completed', 'failed', 'cancelled', 'rollback');
 SELECT dblink_exec('_e2e73_origin', $remote$
     DO $clean$
     BEGIN
@@ -212,13 +239,13 @@ SELECT dblink_exec('_e2e73_origin', $remote$
         END LOOP;
         IF EXISTS (SELECT 1 FROM df.instances WHERE label LIKE 'e2e73-held-%') OR
             EXISTS (SELECT 1 FROM df.nodes WHERE instance_id IN
-                (SELECT local_id FROM test_state WHERE scenario IN ('completed', 'failed', 'cancelled'))) THEN
+                (SELECT local_id FROM test_state WHERE scenario IN ('completed', 'failed', 'cancelled', 'rollback'))) THEN
             RAISE EXCEPTION 'TEST FAILED [terminal retention]: satellite metadata survived';
         END IF;
     END $clean$;
 $remote$);
 SELECT pg_temp.assert_engine_gone(engine_id) FROM _e2e73_ids
-WHERE origin = '_e2e73_origin' AND scenario IN ('completed', 'failed', 'cancelled');
+WHERE origin = '_e2e73_origin' AND scenario IN ('completed', 'failed', 'cancelled', 'rollback');
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM df.instances WHERE label = 'e2e73-shadow' AND status = 'running') OR
