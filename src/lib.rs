@@ -217,8 +217,8 @@ pub extern "C-unwind" fn _PG_init() {
 
     GucRegistry::define_int_guc(
         c"pg_durable.max_duroxide_connections",
-        c"Maximum number of connections in the duroxide provider pool (orchestration state + listener)",
-        c"",
+        c"Maximum number of connections in the duroxide provider pool",
+        c"The background worker requires at least 2 connections. Requires a server restart to change.",
         &MAX_DUROXIDE_CONNECTIONS,
         1,
         1000,

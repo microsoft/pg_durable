@@ -1404,7 +1404,8 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
             "pg_durable: superuser instances are disabled. \
              current_user \"{}\" is a superuser, but \
              pg_durable.enable_superuser_instances is off. \
-             Set pg_durable.enable_superuser_instances = on to allow this.",
+             To allow this, set pg_durable.enable_superuser_instances = on \
+             and restart PostgreSQL.",
             current_user_name
         );
     }

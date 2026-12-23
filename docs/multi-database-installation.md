@@ -136,9 +136,11 @@ CREATE EXTENSION pg_durable;
 CREATE EXTENSION pg_durable;
 ```
 
-Satellite creation verifies over SQLx that the control installation exists and its
-worker readiness schema version is at least `2`, which includes the `_origins`
-registry. It does not create the control extension automatically.
+Satellite creation verifies over SQLx that the control installation exists and
+its readiness record meets the binary's minimum
+[`WORKER_SCHEMA_VERSION`](../src/lib.rs), currently `3`. This includes both the
+`_origins` registry and the `_submissions` ledger. Satellite creation does
+not install the control extension automatically.
 An automatic remote `CREATE EXTENSION` would commit independently from the local
 installation transaction, so a local rollback could leave an unexpected control
 installation and provider schema behind.
@@ -371,7 +373,8 @@ Explicit SQL target names remain names and are not rename-tracked by this route.
 The shared object is cluster-wide, but `pg_extension.extversion` is per database.
 An older supported control schema works with the new binary without local
 `df._installation`; its IDs and replay path remain unchanged. Satellites require
-the new local identity/validator DDL and control worker readiness version `2`.
+the local identity/validator DDL and a control worker that has initialized the
+schema required by the installed binary.
 This readiness protocol, not equal extension version strings, gates installation.
 
 ## Security Considerations
@@ -494,7 +497,7 @@ runtime routing. It does not change recorded orchestration or activity payloads.
   by the upgrade. There is no engine-ID mapping column or provider DDL in this SQL.
   The shipped 0.2.7 to 0.2.8 migration remains unchanged.
 - **Runtime schema detection:** satellites resolve control schema/readiness over
-  SQLx. The worker creates `_origins` before publishing readiness version `2`;
+  SQLx. The worker creates `_origins` and `_submissions` before publishing readiness;
   worker-only `ApplyAll` manages provider migrations in control, never satellites.
 - **Upgrade order and gates:** deploy/restart the new binary and wait for a ready
   control installation before creating satellites. Equal extension schema versions

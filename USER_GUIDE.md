@@ -3223,8 +3223,8 @@ The main connection categories are:
 |----------|---------|-----|---------|
 | **Management pool** | Control metadata, origin lookup and registration | `pg_durable.max_management_connections` | 6 |
 | **Origin routes** | Satellite metadata connections, shared by activities and maintenance | `pg_durable.max_origin_connections` | 12 |
-| **Duroxide pool** | Orchestration state, LISTEN/NOTIFY for work dispatch | `pg_durable.max_duroxide_connections` | 10 |
-| **User-execution** | SQL execution and HTTP credential catalog reads, authenticated as the submitting user | `pg_durable.max_user_connections` | 10 |
+| **Duroxide pool** | Orchestration history and work queues | `pg_durable.max_duroxide_connections` | 10 |
+| **User-execution** | SQL steps, HTTP credential lookups and response sink writes as the submitting user | `pg_durable.max_user_connections` | 10 |
 | **New-start loopback** | Extra launch sessions in the caller's database, capped per database | `pg_durable.max_new_transaction_starts` | 2 |
 
 The worker also has a dedicated one-connection control polling pool. Backend API
@@ -3249,16 +3249,14 @@ pg_durable.max_management_connections = 6
 # Range: 2..1000. Each active route reserves 1 metadata slot.
 pg_durable.max_origin_connections = 12
 
-# Duroxide provider pool: orchestration state + LISTEN/NOTIFY
-# Minimum: 2 (1 reserved for listener). Worker refuses to start if < 2.
+# Duroxide provider pool: the worker requires at least 2 connections.
 pg_durable.max_duroxide_connections = 10
 
-# Maximum concurrent SQL execution and HTTP catalog connections
-# Additional executions queue until a slot frees up or timeout expires.
+# Limit on connections as submitting users. The two activity slots
+# currently make values above 2 equivalent to 2.
 pg_durable.max_user_connections = 10
 
-# How long (seconds) SQL execution or HTTP catalog lookup waits for a slot
-# before failing with an error.
+# Seconds an activity waits for a user connection slot, not time in the engine queue.
 pg_durable.execution_acquire_timeout = 30
 
 # Maximum concurrent transaction_mode => 'new' launch sessions PER DATABASE.
@@ -3274,25 +3272,27 @@ pg_durable.new_transaction_start_timeout = 5
 
 ### Connection Budget Formula
 
-Budget the worker's configured ceilings separately from backend API calls and
-per-database launch sessions:
+Budget the worker's connections separately from backend API calls and
+per-database launch sessions. Each of the two activity slots can hold at
+most one user connection at a time:
 
 ```
 Worker ceiling = max_management_connections
     + max_origin_connections
-      + max_duroxide_connections
-      + max_user_connections
+    + max_duroxide_connections
+    + min(max_user_connections, 2)
     + 1 (dedicated polling connection)
 
 Additional = sum of active new-start loopbacks across databases
          + backend control-client/readiness connections
 ```
 
-The configured steady-epoch worker ceiling is `6 + 12 + 10 + 10 + 1 = 39`, not an idle allocation.
+With the default settings, the budget for one running worker is
+`6 + 12 + 10 + 2 + 1 = 31` connections. This is a ceiling, not a reservation.
 Each database can additionally admit up to two new-start loopbacks by default.
 Allow headroom for backend API connections as well as ordinary application sessions.
 This formula does not certify old-task quiescence during control-runtime replacement;
-see the [deferred lifetime guarantees](docs/multi-database-installation.md#release-blockers).
+see the [deferred lifetime guarantees](docs/multi-database-installation.md#deferred-lifetime-guarantees).
 
 > **Tip**: Ensure PostgreSQL's `max_connections` is large enough to accommodate pg_durable's budget plus your application's direct connections.
 
@@ -3308,23 +3308,25 @@ do not limit user SQL or HTTP duration. Remote control-state probes have 1.5-sec
 server deadlines and a 5-second overall deadline. An unavailable control
 installation returns an error instead of reusing stale readiness.
 
-SQL execution and HTTP credential lookup share user-execution slots. When all slots
-are occupied, additional work **queues** before opening a caller connection. The
-semaphore-based backpressure ensures:
+All roles share **two worker activity slots**. When both are busy, other
+activities wait in the engine queue. `pg_durable.execution_acquire_timeout`
+does not apply to that wait. Two long SQL steps can therefore delay work for
+every role, even when PostgreSQL has connections available.
 
-- Queued executions proceed as slots free up
-- If the wait exceeds `execution_acquire_timeout`, the waiting node fails with:
-  ```
-  pg_durable: connection limit reached (max_user_connections=10).
-  Timed out after 30s waiting for an available execution slot.
-  ```
-- The failed node causes the workflow to enter `failed` status
-- Other nodes in the same workflow that have already acquired slots continue normally
+`pg_durable.max_user_connections` limits connections **within** running
+activities. Values above `2` currently have no effect on concurrency.
+SQL steps hold a connection as the submitting user. HTTP activities release
+the credential lookup connection before sending the request and acquire a
+separate connection only if they write the response to a sink.
 
-An HTTP request uses at most one catalog connection for its endpoint and named
-bindings, and releases that slot before sending the request. Network transfer does
-not occupy a database slot. Raw HTTP and literal forms without credential references
-do not acquire a slot.
+With `max_user_connections = 1`, the second activity can wait for the
+first to release its user connection slot. This is the wait that
+`execution_acquire_timeout` limits. With the default 30-second timeout,
+the waiting step fails with:
+
+```text
+pg_durable: connection limit reached (max_user_connections=1). Timed out after 30s waiting for an available execution slot.
+```
 
 For `df.start(..., transaction_mode => 'new')`, admission control applies
 *before* the loopback session is opened:
@@ -3345,7 +3347,10 @@ For `df.start(..., transaction_mode => 'new')`, admission control applies
 
 The background worker validates GUC values at startup:
 
-- `max_duroxide_connections < 2` → worker **refuses to start** (logs error and exits)
+- PostgreSQL accepts `max_duroxide_connections = 1`, but the worker exits
+  with an error. The postmaster restarts it every five seconds. Set
+  `pg_durable.max_duroxide_connections` to at least `2` and restart
+  PostgreSQL to apply the change.
 - `max_management_connections = 1` → worker starts but logs a **warning**
 - `max_origin_connections` accepts `2` through `1000` (default `12`)
 - Invalid values are caught before any connections are created
@@ -3367,23 +3372,22 @@ If you use per-role connection limits, ensure each role's limit accounts for pg_
 ```ini
 pg_durable.max_management_connections = 3
 pg_durable.max_duroxide_connections = 5
-pg_durable.max_user_connections = 5
-# Worker ceiling including default origin budget and polling: 3 + 12 + 5 + 5 + 1 = 26
+pg_durable.max_user_connections = 2
+# Worker ceiling including default origin budget and polling: 3 + 12 + 5 + 2 + 1 = 23
 # Add per-database loopbacks and backend API/application connections.
 ```
 
 **Medium deployment** (defaults — suitable for most workloads):
 ```ini
-# Default worker ceiling: 39; add loopbacks and backend API/application connections.
+# Default worker ceiling: 31; add loopbacks and backend API/application connections.
 ```
 
-**Large deployment** (high concurrency, many parallel workflows):
+**Large deployment** (more capacity for metadata and provider queries, still two activity slots):
 ```ini
 pg_durable.max_management_connections = 10
 pg_durable.max_duroxide_connections = 15
-pg_durable.max_user_connections = 50
-pg_durable.execution_acquire_timeout = 60
-# Worker ceiling including default origin budget and polling: 10 + 12 + 15 + 50 + 1 = 88
+pg_durable.max_user_connections = 2
+# Worker ceiling including default origin budget and polling: 10 + 12 + 15 + 2 + 1 = 40
 # Add per-database loopbacks and backend API/application connections.
 ```
 
@@ -3514,7 +3518,7 @@ wait for control readiness before starting new work or installing satellites.
 
 **Symptom**: A superuser calling `df.start()` gets an error like:
 ```
-pg_durable: superuser instances are disabled. current_user "postgres" is a superuser, but pg_durable.enable_superuser_instances is off. Set pg_durable.enable_superuser_instances = on to allow this.
+pg_durable: superuser instances are disabled. current_user "postgres" is a superuser, but pg_durable.enable_superuser_instances is off. To allow this, set pg_durable.enable_superuser_instances = on and restart PostgreSQL.
 ```
 
 **Cause**: By default, `pg_durable.enable_superuser_instances` is `false`. This is a security safeguard — superuser-submitted workflows bypass RLS and run with full privileges, which could be dangerous in shared environments.

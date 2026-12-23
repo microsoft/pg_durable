@@ -152,7 +152,7 @@ The extension demonstrates strong security design for its core threat model:
 | D-1 | **No rate limiting on df.start()**: Any user can create unbounded instances, consuming storage and worker capacity | High | ⛔ NOT IMPLEMENTED |
 | D-2 | **No per-user instance/node quotas**: Storage can be exhausted by mass creation | High | ⛔ NOT IMPLEMENTED |
 | D-3 | **No rate limiting on df.http()**: Outbound HTTP connections are unbounded | High | ⛔ NOT IMPLEMENTED |
-| D-4 | **No timeout enforcement on user SQL**: execute_sql activity has no query timeout. Long-running queries block per-user connections (not worker pool). | Medium | ⚠️ Recommend statement_timeout |
+| D-4 | **No timeout enforcement on user SQL**: Each SQL step holds a connection as the submitting role and one of two activity slots shared by all roles. Two long queries can block other workflows' activities. | Medium | ⚠️ Recommend `statement_timeout` |
 | D-5 | **Worker fixed connection pool**: 5 connections, prevents resource exhaustion but limits throughput | Info | ✅ Appropriate |
 | D-6 | **HTTP timeout configurable**: Default 30s, minimum enforced (>0) | Info | ✅ Good |
 | D-7 | **No queue depth limit**: duroxide work queue has no maximum depth | Medium | ⚠️ Recommend limit |
