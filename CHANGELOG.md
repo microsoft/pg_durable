@@ -25,6 +25,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
   history tables, so its cost grew with retained history.
+- **`df.explain()` (#456):** Very long labels such as signal names no longer
+  cause a formatting error. The tree keeps the full label and omits trailing
+  padding when a line is too wide to align.
 
 ### Security
 
