@@ -1926,13 +1926,19 @@ Retrying the whole statement can send duplicates. Send each signal in its
 own transaction, or catch `object_not_in_prerequisite_state` per instance
 in PL/pgSQL.
 
-For newly loaded workflows, each signal name has a FIFO queue on the root
-and on each active child. A signal sent before a wait can satisfy that wait,
-even across a loop restart. Each send enqueues a copy for every active
-recipient in one transaction. A child that doesn't exist yet misses the
-signal. A retry is a new message, and up to 100 unmatched messages per
-recipient carry over to the next loop iteration. Workflows loaded before
-the upgrade still need a matching wait in place when a signal arrives.
+For newly loaded workflows, a signal can satisfy a later wait, even across
+a loop restart. Each recipient consumes messages in order by signal name.
+A retry is a new message, and up to 100 unmatched messages per recipient
+carry over to the next iteration. Workflows loaded before the upgrade still
+need a matching wait in place when a signal arrives.
+
+`df.signal()` checks the recorded workflow and sends a copy to each active
+recipient that can wait on the name. For example, if `approval` occurs only
+in two of three parallel branches, each of those branches gets one copy.
+Neither the third branch nor the parent gets it. If the workflow has not
+loaded yet, the send still goes through. A child that does not yet exist
+misses the signal. All copies are enqueued in one transaction. `OK` is
+also possible when no recipient matches.
 
 **Parameters:**
 - `instance_id` - The durable function instance ID (required)

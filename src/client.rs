@@ -19,9 +19,12 @@ use pgrx::prelude::*;
 use sqlx::Connection;
 use tokio::runtime::Runtime;
 
+use crate::activities::load_function_graph::{self, TransactionGraphProbe};
+use crate::orchestrations::execute_function_graph;
 use crate::types::{
     backend_control_connection_options, connect_as_user_for_new_transaction, new_backend_provider,
-    postgres_connection_string, read_backend_control_state, BackendControlState,
+    postgres_connection_string, read_backend_control_state, BackendControlState, FunctionGraph,
+    SignalDelivery,
 };
 
 /// Cached tokio runtime for client operations.
@@ -288,27 +291,144 @@ pub(crate) fn is_connection_error_for_test(err: &str) -> bool {
     is_connection_error(err)
 }
 
-async fn signal_recipients(client: &Client, root_instance_id: &str) -> Result<Vec<String>, String> {
-    let tree = client
+struct SignalRecipient {
+    instance: String,
+    delivery: Option<SignalDelivery>,
+}
+
+// Subtrees and restarted loops carry the graph inline. The initial root
+// instead records it as the result of one of the graph-loading activities.
+#[derive(serde::Deserialize)]
+struct SignalInput {
+    node_id: Option<String>,
+    graph: Option<String>,
+}
+
+async fn loaded_signal_graph(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    instance: &str,
+    execution: i64,
+) -> Result<Option<String>, String> {
+    // Correlate the completion with its schedule: another activity's result
+    // must never be mistaken for a graph. A probe can have earlier retries.
+    let load: Option<(String, Option<String>)> = sqlx::query_as(&format!(
+        "WITH history AS NOT MATERIALIZED (
+             SELECT event_id, event_data::pg_catalog.json AS event
+             FROM {schema}.history
+             WHERE instance_id OPERATOR(pg_catalog.=) $1
+               AND execution_id OPERATOR(pg_catalog.=) $2
+         )
+         SELECT s.event OPERATOR(pg_catalog.->>) 'name',
+                c.event OPERATOR(pg_catalog.->>) 'result'
+         FROM history c JOIN history s
+           ON s.event_id OPERATOR(pg_catalog.=)
+              (c.event OPERATOR(pg_catalog.->>) 'source_event_id')::pg_catalog.int8
+         WHERE (c.event OPERATOR(pg_catalog.->>) 'type') OPERATOR(pg_catalog.=) 'ActivityCompleted'
+           AND (s.event OPERATOR(pg_catalog.->>) 'type') OPERATOR(pg_catalog.=) 'ActivityScheduled'
+           AND (s.event OPERATOR(pg_catalog.->>) 'name')
+               OPERATOR(pg_catalog.=) ANY (ARRAY[$3, $4]::pg_catalog.text[])
+         ORDER BY c.event_id DESC LIMIT 1"
+    ))
+    .bind(instance)
+    .bind(execution)
+    .bind(load_function_graph::NAME)
+    .bind(load_function_graph::TRANSACTION_AWARE_NAME)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Failed to inspect recorded graph: {e}"))?;
+
+    Ok(match load {
+        Some((name, result)) if name == load_function_graph::NAME => result,
+        Some((_, Some(result))) => match serde_json::from_str(&result) {
+            Ok(TransactionGraphProbe::Ready { graph }) => Some(graph),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn signal_input(event: &str, root: bool) -> Option<SignalInput> {
+    let duroxide::EventKind::OrchestrationStarted { name, input, .. } =
+        serde_json::from_str(event).ok()?
+    else {
+        return None;
+    };
+    let expected = if root {
+        execute_function_graph::NAME
+    } else {
+        execute_function_graph::SUBTREE_NAME
+    };
+    if name != expected {
+        return None;
+    }
+    serde_json::from_str(&input).ok()
+}
+
+async fn signal_recipients(
+    backend: &BackendClient,
+    root_instance_id: &str,
+    signal_name: &str,
+) -> Result<Vec<SignalRecipient>, String> {
+    let tree = backend
+        .client
         .get_instance_tree(root_instance_id)
         .await
         .map_err(|e| format!("Failed to inspect signal recipients: {e}"))?;
-    let mut recipients = vec![root_instance_id.to_owned()];
-    for child_instance_id in tree.all_ids {
-        if child_instance_id == root_instance_id {
+    let schema = backend.control.schema;
+    let pool = backend.provider.pool();
+    // Event 1 is OrchestrationStarted in each duroxide execution. Do not
+    // consult mutable df.nodes or read an entire history for every child.
+    // A child between loop generations still owns its mailbox.
+    let lookup = format!(
+        "SELECT i.current_execution_id, h.event_data
+         FROM {schema}.instances i
+         LEFT JOIN {schema}.executions e
+           ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
+          AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+         LEFT JOIN {schema}.history h
+           ON h.instance_id OPERATOR(pg_catalog.=) i.instance_id
+          AND h.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+          AND h.event_id OPERATOR(pg_catalog.=) 1
+         WHERE i.instance_id OPERATOR(pg_catalog.=) $1
+           AND ($2 OR e.status IS NULL OR pg_catalog.lower(e.status)
+                OPERATOR(pg_catalog.=) ANY (ARRAY['running', 'continuedasnew']::pg_catalog.text[]))"
+    );
+    let mut recipients = Vec::new();
+    for instance in tree.all_ids {
+        let root = instance == root_instance_id;
+        let current: Option<(i64, Option<String>)> = sqlx::query_as(&lookup)
+            .bind(&instance)
+            .bind(root)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| format!("Failed to inspect signal recipient {instance}: {e}"))?;
+        if !root && current.is_none() {
             continue;
         }
-
-        let info = client
-            .get_instance_info(&child_instance_id)
-            .await
-            .map_err(|e| format!("Failed to inspect signal recipient {child_instance_id}: {e}"))?;
-        // A loop between generations still owns its mailbox.
-        if info.status.eq_ignore_ascii_case("Running")
-            || info.status.eq_ignore_ascii_case("ContinuedAsNew")
-        {
-            recipients.push(child_instance_id);
+        let (execution, start) = current.unwrap_or_default();
+        let mut delivery = None;
+        if let Some(input) = start.as_deref().and_then(|event| signal_input(event, root)) {
+            let snapshot = match input.graph {
+                None if root => loaded_signal_graph(pool, schema, &instance, execution).await?,
+                graph => graph,
+            };
+            if let Some(graph) = snapshot
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<FunctionGraph>(s).ok())
+            {
+                let scope = if root {
+                    Some(graph.root_node_id.as_str())
+                } else {
+                    input.node_id.as_deref()
+                };
+                if scope.and_then(|id| graph.can_wait_for_signal(id, signal_name)) == Some(false) {
+                    continue;
+                }
+                delivery = Some(graph.signal_delivery);
+            }
         }
+        recipients.push(SignalRecipient { instance, delivery });
     }
 
     Ok(recipients)
@@ -665,11 +785,14 @@ async fn enqueue_signal_batch(
 async fn enqueue_signal(
     pool: &sqlx::PgPool,
     schema: &str,
-    recipients: &[String],
+    recipients: &[SignalRecipient],
     name: &str,
     data: &str,
     batch_bytes: usize,
 ) -> Result<(), String> {
+    if recipients.is_empty() {
+        return Ok(());
+    }
     // Keep each statement bounded, but give the entire broadcast one
     // visibility timestamp and one commit.
     let statement = format!(
@@ -687,21 +810,24 @@ async fn enqueue_signal(
         let mut ids = Vec::new();
         let mut items = Vec::new();
         let mut remaining = batch_bytes;
-        for instance in recipients {
-            // The backend cannot see the graph's delivery mode. Send both
-            // kinds until positional histories have drained.
-            for item in [
-                WorkItem::ExternalRaised {
-                    instance: instance.clone(),
-                    name: name.to_owned(),
-                    data: data.to_owned(),
-                },
-                WorkItem::QueueMessage {
-                    instance: instance.clone(),
-                    name: name.to_owned(),
-                    data: data.to_owned(),
-                },
-            ] {
+        for SignalRecipient { instance, delivery } in recipients {
+            // Before admission there is no recorded delivery mode yet.
+            for kind in [SignalDelivery::Positional, SignalDelivery::Queued] {
+                if delivery.is_some_and(|mode| mode != kind) {
+                    continue;
+                }
+                let item = match kind {
+                    SignalDelivery::Positional => WorkItem::ExternalRaised {
+                        instance: instance.clone(),
+                        name: name.to_owned(),
+                        data: data.to_owned(),
+                    },
+                    SignalDelivery::Queued => WorkItem::QueueMessage {
+                        instance: instance.clone(),
+                        name: name.to_owned(),
+                        data: data.to_owned(),
+                    },
+                };
                 let item =
                     serde_json::to_string(&item).map_err(|e| format!("Invalid signal: {e}"))?;
                 // Each bound array element has a four-byte length prefix.
@@ -737,7 +863,7 @@ pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> 
 
     with_backend_client(|backend, rt| {
         rt.block_on(async {
-            let recipients = signal_recipients(&backend.client, &inst_id).await?;
+            let recipients = signal_recipients(backend, &inst_id, event_name).await?;
             enqueue_signal(
                 backend.provider.pool(),
                 backend.control.schema,
@@ -800,7 +926,11 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-            let recipients = ["root".to_owned(), "child".to_owned()];
+            let recipients = [
+                SignalRecipient { instance: "root".into(), delivery: None },
+                SignalRecipient { instance: "legacy".into(), delivery: Some(SignalDelivery::Positional) },
+                SignalRecipient { instance: "child".into(), delivery: Some(SignalDelivery::Queued) },
+            ];
             let error = enqueue_signal(pool, SCHEMA, &recipients, "go", "failed", 100)
                 .await
                 .unwrap_err();
@@ -813,8 +943,6 @@ mod tests {
             .unwrap();
             assert_eq!(remaining, 1);
 
-            // Put both events at the exact fetch cutoff for the start tick,
-            // without relying on the client finishing in that millisecond.
             let cutoff: i64 = sqlx::query_scalar(
                 "SELECT floor(extract(epoch FROM visible_at) * 1000)::bigint
                  FROM signal_batch_test.orchestrator_queue",
@@ -822,12 +950,29 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap();
-            enqueue_signal(pool, SCHEMA, &recipients[..1], "go", "sent", SIGNAL_BATCH_BYTES)
+            sqlx::query("ALTER TABLE signal_batch_test.orchestrator_queue DROP CONSTRAINT reject_child_queue")
+                .execute(pool)
                 .await
                 .unwrap();
+            enqueue_signal(pool, SCHEMA, &recipients, "go", "sent", SIGNAL_BATCH_BYTES)
+                .await
+                .unwrap();
+            let kinds: Vec<(String, String)> = sqlx::query_as(
+                "SELECT instance_id, jsonb_object_keys(work_item::jsonb)
+                 FROM signal_batch_test.orchestrator_queue WHERE instance_id <> 'root' ORDER BY instance_id",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            assert_eq!(kinds, [
+                ("child".into(), "QueueMessage".into()),
+                ("legacy".into(), "ExternalRaised".into()),
+            ]);
+            // Put the unadmitted root's two events at the exact start cutoff
+            // without relying on the client finishing in that millisecond.
             sqlx::query(
                 "UPDATE signal_batch_test.orchestrator_queue SET visible_at = to_timestamp($1::bigint / 1000.0)
-                 WHERE NOT (work_item::jsonb ? 'StartOrchestration')",
+                 WHERE instance_id = 'root' AND NOT (work_item::jsonb ? 'StartOrchestration')",
             )
             .bind(cutoff)
             .execute(pool)

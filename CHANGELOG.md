@@ -32,13 +32,14 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   `UPDATE` on at least one column of `df.instances` (included in standard
   grants). The lock lasts until the transaction ends, but a workflow can
   still finish between the check and delivery.
-- **Early signals (#456):** Newly loaded graphs queue signals by name for
-  the root and each active child, including children between loop iterations.
-  The send enqueues all copies atomically. Each recipient consumes its own
-  copy in order, including signals sent before its wait or after an earlier
-  timeout. Children that do not yet exist still miss the signal. Up to 100
-  unmatched signals carry over to the next loop execution. Already loaded
-  graphs retain their original delivery behavior.
+- **Early signals (#456):** Newly loaded graphs queue signals by name.
+  The root and active children, including children between loop iterations,
+  receive a copy only if they can wait on that name or their graph is not
+  yet known. All copies are enqueued atomically. Each recipient consumes
+  its own copy in order, including signals sent before its wait or after an
+  earlier timeout. Children that do not yet exist still miss the signal.
+  Up to 100 unmatched signals carry over to the next loop execution.
+  Already loaded graphs retain their original delivery behavior.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

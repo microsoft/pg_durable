@@ -3,8 +3,10 @@
 
 SET SESSION AUTHORIZATION df_e2e_user;
 
--- Hold the SQL prefix so neither wait can subscribe before both sends.
+-- The first send precedes admission. Hold the SQL prefix so the second
+-- sees a recorded graph but still precedes both waits.
 SELECT pg_advisory_lock(456, 7);
+BEGIN;
 CREATE TEMP TABLE _early AS SELECT df.start(
     'SELECT pg_advisory_xact_lock(456, 7)'
     ~> (df.wait_for_signal('next', 5) |=> 'first')
@@ -12,6 +14,19 @@ CREATE TEMP TABLE _early AS SELECT df.start(
     ~> 'SELECT ($first::jsonb->>''data'')::int AS a, ($second::jsonb->>''data'')::int AS b'
 ) AS id;
 SELECT df.signal(id, 'next', '1') FROM _early;
+COMMIT;
+DO $$
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        IF EXISTS (SELECT FROM df.nodes WHERE instance_id = (SELECT id FROM _early)
+                   AND node_type = 'SQL' AND status = 'running') THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: SQL prefix did not start';
+END $$;
+SELECT df.signal(id, 'unused', '0') FROM _early;
 SELECT df.signal(id, 'next', '2') FROM _early;
 SELECT pg_advisory_unlock(456, 7);
 
@@ -51,9 +66,10 @@ BEGIN
     END IF;
 END $$;
 
--- Each existing branch gets its own copy of a matching signal.
+-- Each matching branch receives its own copy, not the parent or its sibling.
 CREATE TEMP TABLE _parallel AS SELECT df.start(
-    df.wait_for_signal('both', 15) & df.wait_for_signal('both', 15)
+    df.join3(df.wait_for_signal('both', 15), df.wait_for_signal('both', 15),
+             df.wait_for_signal('other', 15))
 ) AS id;
 DO $$
 DECLARE
@@ -63,17 +79,43 @@ DECLARE
 BEGIN
     FOR attempt IN 1..100 LOOP
         EXIT WHEN (SELECT count(*) FROM df.nodes WHERE instance_id = instance
-            AND node_type = 'SIGNAL' AND status = 'running') = 2;
+            AND node_type = 'SIGNAL' AND status = 'running') = 3;
         PERFORM pg_sleep(0.1);
     END LOOP;
     PERFORM df.signal(instance, 'both', '5');
+    PERFORM df.signal(instance, 'other', '6');
     state := df.await_instance(instance, 30);
     result := df.result(instance)::jsonb;
     IF state IS DISTINCT FROM 'completed' OR result #>> '{0,data}' IS DISTINCT FROM '5'
-        OR result #>> '{1,data}' IS DISTINCT FROM '5' THEN
+        OR result #>> '{1,data}' IS DISTINCT FROM '5' OR result #>> '{2,data}' IS DISTINCT FROM '6' THEN
         RAISE EXCEPTION 'TEST FAILED [broadcast]: status %, result %', state, result;
     END IF;
 END $$;
+
+RESET SESSION AUTHORIZATION;
+SELECT df.duroxide_schema() AS engine_schema \gset
+CREATE TEMP VIEW _signal_events AS
+SELECT instance_id, event_data::json->>'type' AS kind, event_data::json->>'data' AS data
+FROM :"engine_schema".history
+WHERE event_data::json->>'type' IN ('ExternalEvent', 'ExternalEventPersistent');
+DO $$
+DECLARE
+    parent text := (SELECT id FROM _parallel);
+    copies text[];
+BEGIN
+    SELECT array_agg(kind || ':' || data ORDER BY data, kind) INTO copies
+    FROM _signal_events WHERE instance_id = (SELECT id FROM _early);
+    IF copies IS DISTINCT FROM ARRAY['ExternalEvent:1', 'ExternalEventPersistent:1', 'ExternalEventPersistent:2'] THEN
+        RAISE EXCEPTION 'TEST FAILED [unknown then queued]: %', copies;
+    END IF;
+    SELECT array_agg(kind || ':' || data ORDER BY data, kind) INTO copies
+    FROM _signal_events WHERE instance_id = parent OR instance_id LIKE parent || '::%';
+    IF copies IS DISTINCT FROM ARRAY['ExternalEventPersistent:5', 'ExternalEventPersistent:5', 'ExternalEventPersistent:6'] THEN
+        RAISE EXCEPTION 'TEST FAILED [recipient filtering]: %', copies;
+    END IF;
+END $$;
+DROP VIEW _signal_events;
+SET SESSION AUTHORIZATION df_e2e_user;
 
 -- A non-root loop restarts in a child orchestration. Hold the continuation
 -- and any signals for that child until the single send has committed.
@@ -89,7 +131,7 @@ CREATE TEMP TABLE _child AS SELECT df.start(
     )
 ) AS id;
 RESET SESSION AUTHORIZATION;
-SELECT df.duroxide_schema() AS engine_schema, id AS parent FROM _child \gset
+SELECT id AS parent FROM _child \gset
 CREATE FUNCTION public.hold_child_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     NEW.visible_at := 'infinity';
