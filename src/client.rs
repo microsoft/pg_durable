@@ -482,8 +482,9 @@ async fn signal_recipients(
     // The handlers registered at duroxide's default version (1.0.0) pass
     // the immutable graph through build_subtree_input and every restart.
     // Walk through terminal ancestors, but prune cancelling subtrees: a RACE
-    // loser can still look Running after its parent resumes. Check the queue
-    // by child ID, including cancellations fetched but not acknowledged yet.
+    // loser can still look Running after its parent resumes. A cancellation
+    // can itself be delayed, so visible_at cannot distinguish it from timers.
+    // CASE gates JSON parsing on a literal tag or a possible Unicode escape.
     let children: Vec<(String, String, bool)> = sqlx::query_as(&format!(
         "WITH RECURSIVE tree(id, parent, inherited, status) AS (
              SELECT $1::pg_catalog.text, NULL::pg_catalog.text, EXISTS (
@@ -504,7 +505,10 @@ async fn signal_recipients(
               AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
              WHERE (SELECT true FROM {schema}.orchestrator_queue q
                     WHERE q.instance_id OPERATOR(pg_catalog.=) i.instance_id
-                      AND q.work_item::pg_catalog.jsonb OPERATOR(pg_catalog.?) 'CancelInstance'
+                      AND CASE WHEN pg_catalog.strpos(q.work_item, '\"CancelInstance\"') OPERATOR(pg_catalog.>) 0
+                                 OR pg_catalog.strpos(q.work_item, E'\\\\u') OPERATOR(pg_catalog.>) 0
+                               THEN q.work_item::pg_catalog.jsonb OPERATOR(pg_catalog.?) 'CancelInstance'
+                               ELSE false END
                     LIMIT 1) IS NULL
          )
          SELECT id, parent, inherited FROM tree
@@ -1153,16 +1157,33 @@ mod tests {
             let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
             assert!(routes.iter().any(|r| r.instance == ids[64] && r.delivery.is_none()));
 
-            // Cancelling a JOIN excludes its entire half of the tree, even
-            // the descendant with an unknown graph.
+            // Neither a backlog of future timers nor a signal named
+            // CancelInstance should hide this child or its descendants.
             sqlx::query(
                 "INSERT INTO signal_tree_test.orchestrator_queue(instance_id, work_item, visible_at, created_at)
-                 VALUES ($1, $2, now(), now())",
+                 SELECT $1, jsonb_build_object('TimerFired', jsonb_build_object(
+                     'instance', $1::text, 'execution_id', n, 'id', 2, 'fire_at_ms', 4102444800000
+                 ))::text, to_timestamp(4102444800), now() FROM generate_series(1, 4096) n
+                 UNION ALL SELECT $1, $2, now(), now()",
+            )
+            .bind(&ids[1])
+            .bind(serde_json::to_string(&WorkItem::QueueMessage {
+                instance: ids[1].clone(), name: "CancelInstance".into(), data: "{}".into(),
+            }).unwrap())
+            .execute(pool).await.unwrap();
+            let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            assert!(routes.iter().any(|r| r.instance == ids[63]));
+
+            // A delayed cancellation still excludes the entire subtree,
+            // including unknown descendants, even when the tag is escaped.
+            sqlx::query(
+                "INSERT INTO signal_tree_test.orchestrator_queue(instance_id, work_item, visible_at, created_at)
+                 VALUES ($1, $2, now() + interval '1 hour', now())",
             )
             .bind(&ids[1])
             .bind(serde_json::to_string(&WorkItem::CancelInstance {
                 instance: ids[1].clone(), reason: "lost race".into(),
-            }).unwrap())
+            }).unwrap().replace("CancelInstance", r"Cancel\u0049nstance"))
             .execute(pool).await.unwrap();
             let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
             assert_eq!(routes.len(), 16);
