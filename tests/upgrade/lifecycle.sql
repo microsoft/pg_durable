@@ -162,6 +162,34 @@ BEGIN
                        public.upgrade_lifecycle_mark_sql(label, 'r.1')),
                 public.upgrade_lifecycle_mark_sql(label, 'r.b'));
 
+        WHEN 'join-rebind' THEN
+            -- The legacy JOIN restores the right branch's inherited 1. The
+            -- SQL input using that value is already recorded at suspension.
+            graph := df.seq(df.as('SELECT 1', 'cursor'),
+                df.join(df.as('SELECT 2', 'cursor'), 'SELECT 0'));
+            graph := df.seq(graph, public.upgrade_lifecycle_mark_sql(label, 'r.before', '$cursor'));
+            graph := df.seq(df.seq(graph, gate),
+                public.upgrade_lifecycle_mark_sql(label, 'r.after', '$cursor'));
+
+        WHEN 'join-break-rebind' THEN
+            -- The old break-first JOIN never merged the suspended sibling.
+            graph := df.seq(df.as('SELECT 1', 'cursor'),
+                df.loop(df.join(df.break(), df.seq(
+                    df.as(public.upgrade_lifecycle_mark_sql(label, 'r.sibling', '2'), 'cursor'),
+                    gate))));
+            graph := df.seq(graph, public.upgrade_lifecycle_mark_sql(label, 'r.after', '$cursor'));
+
+        WHEN 'root-restart' THEN
+            -- Suspend in the second execution, then continue once more under
+            -- the new binary. An unbound name stays literal in the SQL string.
+            graph := df.loop(
+                df.seq(
+                    df.as(public.upgrade_lifecycle_mark_sql(label, 'r.iter',
+                        $expr$CASE WHEN '$previous' = '7' THEN 99 ELSE 7 END$expr$), 'previous'),
+                    df.if(public.upgrade_lifecycle_count_sql(label, 'r.iter', '= 2'),
+                          gate, 'SELECT 1')),
+                public.upgrade_lifecycle_count_sql(label, 'r.iter', '< 3'));
+
         WHEN 'race' THEN
             -- The winner suspends on the signal while the loser holds a long
             -- timer. Resuming the winner cancels the loser, which never marks.

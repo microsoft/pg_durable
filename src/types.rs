@@ -1546,6 +1546,20 @@ pub(crate) fn flatten_graph(
     Ok((root_id, nodes))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NamedResultsVersion {
+    #[default]
+    Legacy,
+    V1,
+}
+
+impl NamedResultsVersion {
+    pub(crate) fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+}
+
 /// Represents the entire function graph for an instance
 /// Note: Uses BTreeMap for deterministic serialization order (required for Duroxide replay)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1553,6 +1567,8 @@ pub struct FunctionGraph {
     pub instance_id: String,
     pub root_node_id: String,
     pub nodes: std::collections::BTreeMap<String, FunctionNode>,
+    #[serde(default, skip_serializing_if = "NamedResultsVersion::is_legacy")]
+    pub named_results_version: NamedResultsVersion,
     #[serde(default, skip_serializing_if = "SqlQuotingVersion::is_legacy")]
     pub sql_quoting_version: SqlQuotingVersion,
 }
@@ -1602,6 +1618,13 @@ pub struct FunctionInput {
     /// bounded separately (see `MAX_GRAPH_RETRY_ATTEMPTS`).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub graph_retry_attempt: u32,
+    /// Carried only across root-loop generations of versioned graphs.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::HashMap::is_empty",
+        serialize_with = "serialize_string_map"
+    )]
+    pub results: std::collections::HashMap<String, String>,
 }
 
 pub(crate) fn serialize_string_map<S>(
@@ -2978,6 +3001,7 @@ mod tests {
         let forward_input = FunctionInput {
             instance_id: "instance".to_string(),
             label: None,
+            results: forward.clone(),
             vars: forward,
             loop_iteration: 0,
             graph: None,
@@ -2988,6 +3012,7 @@ mod tests {
         let reverse_input = FunctionInput {
             instance_id: "instance".to_string(),
             label: None,
+            results: reverse.clone(),
             vars: reverse,
             loop_iteration: 0,
             graph: None,
@@ -3014,6 +3039,7 @@ mod tests {
             instance_id: "abc12345".to_string(),
             label: None,
             vars: std::collections::HashMap::new(),
+            results: std::collections::HashMap::new(),
             loop_iteration: 0,
             graph: None,
             origin_xid: Some("123456".to_string()),
@@ -3298,6 +3324,7 @@ mod tests {
         let legacy = r#"{"instance_id":"instance","root_node_id":"root","nodes":{}}"#;
         let mut graph: FunctionGraph = serde_json::from_str(legacy).unwrap();
         assert_eq!(graph.sql_quoting_version, SqlQuotingVersion::Legacy);
+        assert_eq!(graph.named_results_version, NamedResultsVersion::Legacy);
         assert_eq!(serde_json::to_string(&graph).unwrap(), legacy);
 
         graph.sql_quoting_version = SqlQuotingVersion::V1;

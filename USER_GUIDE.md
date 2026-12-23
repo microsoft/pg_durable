@@ -353,6 +353,13 @@ SELECT df.start(
 );
 ```
 
+Each JOIN branch starts with the same named results. Only branches that
+assign a name can update it. If several do, the last assignment in branch
+order wins, regardless of completion order. Explicitly assigning the original
+value counts as an assignment; merely inheriting it does not. If a branch
+calls `df.break()`, results from other successful branches are still
+available after the loop.
+
 #### Dot-Notation (`$name.column`)
 
 Access specific columns by name instead of just the first column:
@@ -1657,7 +1664,7 @@ SELECT df.start(
 
 ### Eternal Loops
 
-Use `@>` operator or `df.loop()` to create functions that run forever. Each iteration creates a new execution with fresh state (via continue-as-new).
+Use the `@>` operator or `df.loop()` to create functions that run forever. Each iteration starts a new execution and retains named results from previous iterations.
 
 ```sql
 -- Simple heartbeat every 30 seconds (using @> operator)
@@ -1847,7 +1854,9 @@ SELECT df.start(
 
 ### How Loops Execute
 
-Each loop iteration advances via *continue-as-new*, which restarts the loop with fresh state while preserving durability. Where that restart happens depends on whether the loop is the **root** of the function:
+Each loop iteration advances via *continue-as-new*. Named results carry over
+to the next iteration, whether the loop is the **root** of the function or
+not. Where the restart happens depends on the loop's position:
 
 - A fail-fast **root loop** (the function graph's outermost node, e.g. `df.start(df.loop(...))` or `df.start(@> 'SELECT work()')`) runs inline on the function's own orchestration. There is no surrounding work to preserve, so each iteration simply restarts the function. The `@>` operator does not make a loop root by itself: `df.seq('SELECT setup()', @> 'SELECT work()')` is non-root because the sequence is the graph root.
 - A fail-fast **non-root loop** (a loop with prefix/suffix nodes, or one nested inside a `df.if()`, JOIN (`&`), or RACE (`|`) branch) runs as its own **child sub-orchestration**. Only the loop body restarts on each iteration — any work *before* the loop runs exactly once and is never re-executed, and a loop nested in a parallel branch gets its own durable instance.
@@ -1860,6 +1869,10 @@ appear in `df.list_instances()`, which lists only instances started with
 running and may show a failed iteration on its body-root or descendant nodes.
 Those node statuses are not permanent per-iteration history: a later iteration
 can supersede them with newer execution status.
+
+A root loop records all its named results in history on every restart, even
+when the values haven't changed. Large values can make the history of a
+long-running loop grow quickly. Capture just the columns you need.
 
 All loops have a finite backstop of 8,388,608 (`2^23`) iterations: about 80
 years at five-minute intervals, or a little over 97 days at the enforced

@@ -21,6 +21,12 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **Named results (#456):** JOIN keeps the last assignment in branch order,
+  even when it resets a name to the original value. An inherited copy cannot
+  overwrite an assignment. JOIN also keeps sibling results when a branch
+  calls `df.break()`. Root loops retain named results across iterations like
+  nested loops. Workflows whose graphs were loaded before the upgrade keep
+  their original behavior.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

@@ -708,14 +708,25 @@ containing its result, named-result updates, and optional `df.break()` control
 flow.
 
 JOIN schedules its two branches, plus any ordered `join3` extras, then waits
-with `ctx.join()`. Successful envelopes are processed in branch order and
-their named results are merged into the parent. Historically, JOIN returned
-the first branch error in that same order. That behavior remains unchanged
-outside failure-isolated loop bodies for replay compatibility. Inside a
+with `ctx.join()`. Each branch inherits the same named results but starts
+with an empty set of assigned names. A v1 subtree returns that set in
+sorted order, including assignments merged from nested JOINs, winning RACE
+branches and loop children. A subtree loop carries its set through restarts.
+JOIN merges only the assigned names, in branch order. An explicit reset
+to the inherited value therefore counts, while an untouched copy does not.
+Outside failure-isolated loop bodies, JOIN propagates
+the first error in branch order after merging all successful envelopes, even
+when that error represents `df.break()`. Inside a
 failure-isolated body, every settled outcome is inspected so a fatal sibling
 cannot be hidden by a recoverable activity failure or `df.break()`. The
 deterministic priority is fatal failure, then break, then recoverable activity
 failure; equal-priority outcomes keep the first branch.
+
+The graph loader records `named_results_version: "v1"` to select these merge
+rules and carry named results across root-loop generations. For replay, a
+missing version omits the assignment set and retains whole-map merges, the
+early return on the first error outside failure-isolated bodies, and an
+empty map on each root-loop restart.
 
 RACE uses `ctx.select2()` and returns the first completed branch. The losing
 branch is cancelled, and a losing loop branch receives a terminal fallback

@@ -21,12 +21,14 @@ import tomllib
 PROJECT = Path(__file__).resolve().parents[1]
 ROLE = "upgrade_lifecycle_user"
 WORKER_ROLE = "pgd_nonsuper_worker"
+FIRST_NAMED_RESULTS_V1 = (0, 2, 10)
 
 # Behavior families, each exercised by an N-1 instance suspended inside that
 # structure and resumed under both the B1 (new binary / old schema) and B2
 # (new binary / new schema) boundaries. Every #410 combinator plus the explicit
 # else and break seeds is represented; df.sql is exercised by every shape.
-FAMILIES = ["seq", "if-then", "if-else", "loop", "break", "join", "race", "quoting"]
+FAMILIES = ["seq", "if-then", "if-else", "loop", "break", "join", "race", "quoting",
+            "join-rebind", "join-break-rebind", "root-restart"]
 
 # Exact marker counts per structural path while the instance is still suspended
 # ("before") and after it resumes and completes ("after"). Paths absent from a
@@ -44,6 +46,15 @@ SHAPES = {
     "break": {"before": {"r.0": 1}, "after": {"r.0": 3},
               "before_values": {"r.0": [1]}, "after_values": {"r.0": [1, 2, 3]}},
     "join": {"before": {"r.0": 1, "r.b": 1}, "after": {"r.0": 1, "r.b": 1, "r.1": 1}},
+    "join-rebind": {"before": {"r.before": 1}, "after": {"r.before": 1, "r.after": 1},
+                    "before_values": {"r.before": [1]}, "after_values": {"r.before": [1], "r.after": [1]},
+                    "v1_values": {"r.before": [2], "r.after": [2]}},
+    "join-break-rebind": {"before": {"r.sibling": 1}, "after": {"r.sibling": 1, "r.after": 1},
+                          "before_values": {"r.sibling": [2]}, "after_values": {"r.sibling": [2], "r.after": [1]},
+                          "v1_values": {"r.sibling": [2], "r.after": [2]}},
+    "root-restart": {"before": {"r.iter": 2}, "after": {"r.iter": 3},
+                     "before_values": {"r.iter": [7, 7]}, "after_values": {"r.iter": [7, 7, 7]},
+                     "v1_values": {"r.iter": [7, 99, 7]}},
     "race": {"before": {"r.w": 1}, "after": {"r.w": 1, "r.w2": 1}},
     "quoting": {"before": {"r.0": 1}, "after": {"r.0": 2, "r.1": 2},
                 "before_values": {"r.0": [1]}, "after_values": {"r.0": [1, 1], "r.1": [1, 1]},
@@ -238,6 +249,11 @@ class Cluster:
                             WHERE l.instance_id=c.instance_id) AS listed,
                     lower(e.status) AS engine_status,
                     e.output AS engine_output,
+                    CASE WHEN c.shape='root-restart' THEN (
+                        SELECT jsonb_agg((h.event_data::jsonb->>'input')::jsonb ORDER BY h.execution_id)
+                        FROM {self.schema}.history h WHERE h.instance_id=c.instance_id
+                          AND h.event_data::jsonb->>'type'='OrchestrationContinuedAsNew'
+                    ) END AS continuations,
                     loser.instance_id AS race_loser_id,
                     lower(loser_e.status) AS race_loser_status,
                     EXISTS (SELECT FROM {self.schema}.history h
@@ -281,13 +297,15 @@ class Cluster:
             ) c;
         """, role=ROLE))
 
-    def validate(self, expected_names, completed):
+    def validate(self, expected_names, completed, previous_version):
+        # All named-result fixtures were loaded before the binary swap.
+        named_results_v1 = tuple(map(int, previous_version.split("."))) >= FIRST_NAMED_RESULTS_V1
         deadline = time.monotonic() + self.timeout
         while True:
             state = self.state()
             require_equal({case["name"] for case in state}, set(expected_names))
             problems = [f"{case['name']}: {problem}" for case in state
-                        for problem in case_problems(case, completed)]
+                        for problem in case_problems(case, completed, named_results_v1=named_results_v1)]
             if not problems:
                 for case in state:
                     if not case["waiting"]:
@@ -300,7 +318,15 @@ class Cluster:
             time.sleep(0.1)
 
 
-def case_problems(case, completed):
+def decoded_object(text):
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def case_problems(case, completed, *, named_results_v1=False):
     problems = []
     shape = SHAPES[case["shape"]]
     waiting = case["waiting"]
@@ -315,10 +341,27 @@ def case_problems(case, completed):
         problems.append(f"incorrect marker counts: {actual_counts} != {expected_counts}")
     if any(mark["executed_by"] != ROLE for mark in case["marks"]):
         problems.append("marker executed by unexpected role")
-    for path, expected in shape.get("before_values" if waiting else "after_values", {}).items():
+    expected_values = shape.get("before_values" if waiting else "after_values", {})
+    if named_results_v1 and "v1_values" in shape:
+        expected_values = {path: shape["v1_values"][path][:count] for path, count in expected_counts.items()}
+    for path, expected in expected_values.items():
         values = [mark["value"] for mark in case["marks"] if mark["path"] == path]
         if values != expected:
             problems.append(f"incorrect marker values at {path}: {values} != {expected}")
+    if case["shape"] == "root-restart":
+        continuations = case["continuations"] or []
+        if [item.get("loop_iteration") for item in continuations] != ([1] if waiting else [1, 2]):
+            problems.append("incorrect root-loop continuation sequence")
+        for item, carried in zip(continuations, shape["v1_values"]["r.iter"]):
+            graph = decoded_object(item.get("graph"))
+            if named_results_v1:
+                results = item.get("results")
+                if (graph is None or graph.get("named_results_version") != "v1"
+                        or not isinstance(results, dict)
+                        or decoded_object(results.get("previous")) != {"rows": [{"value": carried}], "row_count": 1}):
+                    problems.append("v1 root continuation must carry the versioned graph and previous binding")
+            elif graph is None or "named_results_version" in graph or "results" in item:
+                problems.append("legacy root continuation must carry an unversioned graph without results")
     if case["shape"] == "race":
         if not case["race_loser_id"]:
             problems.append("race loser child is missing")
@@ -355,7 +398,7 @@ def exercise(cluster, previous, current, old_package, new_package, output,
     def check(phase, binary, schema):
         cluster.versions(binary, schema)
         require_equal(cluster.sql("SELECT df.getvar('lifecycle_increment');", role=ROLE), "999")
-        state = cluster.validate(names, completed)
+        state = cluster.validate(names, completed, previous)
         (output / f"{phase}.json").write_text(json.dumps(state, indent=2) + "\n")
         print(f"{phase}: {len(state)} instances validated (binary {binary}, schema {schema})",
               flush=True)
