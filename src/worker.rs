@@ -38,7 +38,7 @@ use crate::types::{
 // instances therefore never exceeds TERMINAL_INSTANCE_MAX_KEEP.
 const TERMINAL_INSTANCE_MAX_KEEP: i64 = 10_000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ExpiredDeletion {
     pub instances_deleted: i64,
     pub nodes_deleted: i64,
@@ -1090,9 +1090,8 @@ async fn check_epoch_sentinel(pool: &sqlx::PgPool, epoch_id: &str) -> bool {
     }
 }
 
-/// Expired terminal instances: those beyond the newest `max_keep` (a hard cap
-/// enforced regardless of age) OR older than `retention_days`. Read-only — the
-/// caller retires the engine records before deleting the df rows.
+/// Lock expired terminal instances before retiring any engine records. Rank
+/// before skipping locked rows so a lock cannot change which rows expire.
 async fn select_expired_instance_ids_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     retention_days: i32,
@@ -1130,13 +1129,16 @@ async fn select_expired_instance_ids_tx(
         -- the retention window, so the retained terminal count never exceeds $1.
         SELECT pg_catalog.array_agg(id ORDER BY id)
           FROM (
-                SELECT id FROM terminal_instances
+                SELECT i.id FROM terminal_instances t
+                JOIN df.instances i ON i.id OPERATOR(pg_catalog.=) t.id
                 WHERE (terminal_rank OPERATOR(pg_catalog.>) $1
                     OR terminal_at OPERATOR(pg_catalog.<)
                         (pg_catalog.now() OPERATOR(pg_catalog.-) pg_catalog.make_interval(days => $2::pg_catalog.int4)))
-                  AND ($3::pg_catalog.text IS NULL OR id OPERATOR(pg_catalog.>) $3)
-                ORDER BY id
+                  AND i.status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled'])
+                  AND ($3::pg_catalog.text IS NULL OR i.id OPERATOR(pg_catalog.>) $3)
+                ORDER BY i.id
                 LIMIT $4
+                FOR UPDATE OF i SKIP LOCKED
           ) expired
         "#,
     )
@@ -1156,11 +1158,7 @@ async fn delete_expired_instances_tx(
     ids: &[String],
 ) -> Result<ExpiredDeletion, sqlx::Error> {
     if ids.is_empty() {
-        return Ok(ExpiredDeletion {
-            instances_deleted: 0,
-            nodes_deleted: 0,
-            deleted_ids: Vec::new(),
-        });
+        return Ok(ExpiredDeletion::default());
     }
     sqlx::query("SET CONSTRAINTS ALL DEFERRED")
         .execute(&mut **tx)
@@ -1197,49 +1195,71 @@ async fn delete_expired_instances_tx(
     })
 }
 
-/// Read the expired terminal instances.
-async fn select_expired_instance_ids(
+const RETENTION_LOCK_BUDGET: i64 = 64;
+
+struct ControlRetentionPage {
+    after_id: Option<String>,
+    limit: i64,
+}
+
+async fn retire_control_instances(
     pool: &sqlx::PgPool,
+    schema: &str,
     retention_days: i32,
-    max_keep: i64,
-    after_id: &mut Option<String>,
-) -> Result<Vec<String>, sqlx::Error> {
+    next: &mut Option<ControlRetentionPage>,
+) -> Result<ExpiredDeletion, sqlx::Error> {
+    let page = next.take().unwrap_or(ControlRetentionPage {
+        after_id: None,
+        limit: RETENTION_LOCK_BUDGET,
+    });
     let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
     crate::origin::configure_metadata_transaction(&mut tx).await?;
     let ids = select_expired_instance_ids_tx(
         &mut tx,
         retention_days,
-        max_keep,
-        after_id.as_deref(),
-        Some(i64::from(RECLAIM_BATCH)),
+        TERMINAL_INSTANCE_MAX_KEEP,
+        page.after_id.as_deref(),
+        Some(page.limit),
     )
     .await?;
-    tx.commit().await?;
-    // Progress depends on scanned rows, including roots the engine cannot retire.
-    *after_id = if ids.len() == RECLAIM_BATCH as usize {
-        ids.last().cloned()
-    } else {
-        None
-    };
-    Ok(ids)
+    let mut scanned = ids.len();
+    let result = async {
+        let retired = retire_engine_records(&mut tx, schema, &ids).await?;
+        scanned = retired.scanned;
+        if retired.is_empty() {
+            tx.rollback().await?;
+            return Ok(ExpiredDeletion::default());
+        }
+        let stats = delete_expired_instances_tx(&mut tx, &retired.roots).await?;
+        if stats.deleted_ids.len() != retired.roots.len() {
+            return Err(sqlx::Error::Protocol(
+                "incomplete control instance deletion".into(),
+            ));
+        }
+        tx.commit().await?;
+        Ok(stats)
+    }
+    .await;
+    // Retry from the same boundary in a fresh transaction on the next slice.
+    // A single failing tree must not prevent progress through the rest.
+    if result.is_err() && scanned > 1 {
+        *next = Some(ControlRetentionPage {
+            after_id: page.after_id,
+            limit: scanned as i64 / 2,
+        });
+    } else if scanned < ids.len() || ids.len() == page.limit as usize {
+        *next = Some(ControlRetentionPage {
+            after_id: ids[..scanned].last().cloned(),
+            limit: (page.limit * 2).min(RETENTION_LOCK_BUDGET),
+        });
+    }
+    result
 }
 
-/// Delete the df rows for the given expired-instance ids.
-async fn delete_expired_instances(
-    pool: &sqlx::PgPool,
-    ids: &[String],
-    origin: Option<&Origin>,
-) -> Result<ExpiredDeletion, sqlx::Error> {
-    let mut tx = crate::origin::begin_metadata(pool, origin).await?;
-    let stats = delete_expired_instances_tx(&mut tx, ids).await?;
-    tx.commit().await?;
-    Ok(stats)
-}
-
-/// Select and delete the eligible terminal instances in a single transaction.
-/// Used by tests; the background worker instead runs the two halves separately so
-/// it can retire the engine records between them (see
-/// `run_until_extension_dropped_or_shutdown`).
+/// Exercise df retention policy without requiring engine fixtures.
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) async fn delete_expired_instances_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1317,43 +1337,25 @@ async fn run_until_extension_dropped_or_shutdown(
                 };
                 let schema = format!("\"{}\"", schema.replace('"', "\"\""));
 
-                // Engine-first: retire the engine record before the df row, so a
-                // failed pass only leaves the harmless direction — an engine record
-                // with no df row (invisible to df.list_instances, reclaimed below),
-                // never the reverse. The stores are thus eventually consistent.
-                if pending.control { match select_expired_instance_ids(
+                if pending.control { match retire_control_instances(
                     maintenance_pool,
+                    &schema,
                     retention_days,
-                    TERMINAL_INSTANCE_MAX_KEEP,
                     &mut control_cursor,
                 )
                 .await
                 {
-                    Ok(candidates) if !candidates.is_empty() => {
-                        pending.control = control_cursor.is_some();
-                        // Only delete the df rows once the engine records are gone;
-                        // if that fails, leave both in place and retry next pass.
-                        let retired = retire_engine_records(&client, &candidates).await;
-                        if !retired.is_empty() {
-                            match delete_expired_instances(maintenance_pool, &retired, None).await {
-                                Ok(stats) => {
-                                    if stats.instances_deleted > 0 || stats.nodes_deleted > 0 {
-                                        log!(
-                                            "pg_durable: removed {} expired instance(s) and {} node row(s)",
-                                            stats.instances_deleted,
-                                            stats.nodes_deleted
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    log!("pg_durable: removing expired instances failed: {e}");
-                                }
-                            }
-                        }
+                    Ok(stats) if stats.instances_deleted > 0 || stats.nodes_deleted > 0 => {
+                        log!(
+                            "pg_durable: removed {} expired instance(s) and {} node row(s)",
+                            stats.instances_deleted,
+                            stats.nodes_deleted
+                        );
                     }
-                    Ok(_) => pending.control = false,
-                    Err(e) => { pending.control = false; control_cursor = None; log!("pg_durable: selecting expired instances failed: {e}"); },
-                } }
+                    Ok(_) => {}
+                    Err(e) => log!("pg_durable: removing expired instances failed: {e}"),
+                }
+                pending.control = control_cursor.is_some(); }
 
                 let retention = Duration::from_secs(retention_days as u64 * 86_400);
                 if pending.legacy { match reclaim_orphaned_instances(maintenance_pool, &client, &schema, retention, &mut legacy_cursor).await {
@@ -1640,9 +1642,13 @@ async fn retire_origin_instances(
             }
             match client.delete_instance(&engine_id, false).await {
                 Ok(_) | Err(ClientError::InstanceNotFound { .. }) => {
-                    delete_expired_instances(pool, &[local_id], Some(origin))
+                    let mut tx = crate::origin::begin_metadata(pool, Some(origin))
                         .await
                         .map_err(|error| error.to_string())?;
+                    delete_expired_instances_tx(&mut tx, &[local_id])
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    tx.commit().await.map_err(|error| error.to_string())?;
                 }
                 Err(ClientError::InstanceStillRunning { .. }) => {}
                 Err(error) => return Err(format!("retire origin engine record: {error}")),
@@ -2393,26 +2399,181 @@ async fn submissions_without_metadata(
         .collect())
 }
 
-/// Return only roots whose engine state was deleted or is already absent.
-/// Bulk deletion cannot establish this: it silently skips running instances.
-async fn retire_engine_records(client: &Client, ids: &[String]) -> Vec<String> {
-    let mut retired = Vec::new();
-    for instance_id in ids.iter().filter(|id| !is_sub_orchestration(id)) {
-        match client.delete_instance(instance_id, false).await {
-            Ok(_) | Err(ClientError::InstanceNotFound { .. }) => {
-                retired.push(instance_id.clone());
-            }
-            Err(ClientError::InstanceStillRunning { .. }) => {}
-            Err(error) => {
-                log!(
-                    "pg_durable: failed to retire engine record {}; deferring df removal: {}",
-                    instance_id,
-                    error
-                );
-            }
+#[derive(Default)]
+struct EngineRetirement {
+    scanned: usize,
+    roots: Vec<String>,
+}
+
+impl EngineRetirement {
+    fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+}
+
+/// The client commits on its own connection. Use the provider's same non-forced
+/// tree deletion here so a failed df delete rolls back the engine delete too.
+async fn retire_engine_records(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+    ids: &[String],
+) -> Result<EngineRetirement, sqlx::Error> {
+    retire_engine_records_with_budget(tx, schema, ids, RETENTION_LOCK_BUDGET).await
+}
+
+async fn retire_engine_records_with_budget(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+    ids: &[String],
+    budget: i64,
+) -> Result<EngineRetirement, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(EngineRetirement::default());
+    }
+    // Fetch picks the oldest visible item before taking either lock. Leave
+    // two minutes beyond the single-tree delete deadline for both paths.
+    let timer = r#"pg_catalog.starts_with(q.work_item, '{"TimerFired":')"#;
+    let distant = "COALESCE(q.visible_at OPERATOR(pg_catalog.>) (pg_catalog.clock_timestamp()
+                   OPERATOR(pg_catalog.+) pg_catalog.make_interval(mins => 3)), false)";
+    let trees = format!(
+        "WITH RECURSIVE trees(root, id, ord) AS (
+             SELECT d.id, d.id, d.ord FROM pg_catalog.unnest($1::pg_catalog.text[]) WITH ORDINALITY AS d(id, ord)
+             UNION
+             SELECT t.root, i.instance_id, t.ord
+             FROM trees t JOIN {schema}.instances i ON i.parent_instance_id OPERATOR(pg_catalog.=) t.id
+         )"
+    );
+    // A loop can have many more descendants than roots. Materialize a prefix
+    // of whole trees before attempting any provider dispatch locks. Do not
+    // hold a near timer's advisory lock through a different tree's delete.
+    let (fitting, locked): (i64, Vec<String>) = sqlx::query_as(&format!(
+        "{trees}, costs AS (
+             SELECT ord, pg_catalog.sum(pg_catalog.count(*)) OVER (ORDER BY ord) AS locks
+             FROM trees GROUP BY ord
+         ), fitting AS MATERIALIZED (
+             SELECT ord FROM costs WHERE locks OPERATOR(pg_catalog.<=) LEAST(
+                 $2::pg_catalog.int8, pg_catalog.current_setting('max_locks_per_transaction')::pg_catalog.int8)
+         ), members AS MATERIALIZED (
+             SELECT t.id FROM trees t JOIN fitting f ON t.ord OPERATOR(pg_catalog.=) f.ord
+             WHERE NOT EXISTS (SELECT FROM {schema}.orchestrator_queue q
+                               WHERE q.instance_id OPERATOR(pg_catalog.=) t.id
+                                 AND {timer} AND NOT {distant})
+         )
+         SELECT (SELECT pg_catalog.count(*) FROM fitting),
+                ARRAY(SELECT id FROM members WHERE pg_catalog.pg_try_advisory_xact_lock(
+                    pg_catalog.hashtext(id)::pg_catalog.int8))"
+    ))
+    .bind(ids)
+    .bind(budget)
+    .fetch_one(&mut **tx)
+    .await?;
+    // A single oversized tree cannot be split. Keep the fresh snapshot,
+    // terminal, queue and token checks but omit its per-member locks.
+    let scanned = fitting.max(1) as usize;
+    // A queued child may not yet have an instances row. If a near timer
+    // appeared on a locked key since the first snapshot, release the batch
+    // rather than hold up its dispatcher through a peer's deletion.
+    let (roots, tree): (Vec<String>, Vec<String>) = sqlx::query_as(&format!(
+        "{trees}, busy AS (
+             SELECT pg_catalog.split_part(q.instance_id, '::', 1) AS id,
+                    {timer} AND q.instance_id OPERATOR(pg_catalog.=) ANY($2::pg_catalog.text[]) AS held_timer
+             FROM {schema}.orchestrator_queue q
+             WHERE NOT {timer} OR NOT {distant}
+             UNION ALL
+             SELECT pg_catalog.split_part(instance_id, '::', 1), false FROM {schema}.worker_queue
+             UNION ALL
+             SELECT pg_catalog.split_part(instance_id, '::', 1), false FROM {schema}.instance_locks
+         ), checked AS (
+             SELECT t.root, t.id, i.instance_id,
+                    pg_catalog.bool_and(
+                        ($3::pg_catalog.bool OR t.id OPERATOR(pg_catalog.=) ANY($2::pg_catalog.text[]))
+                        AND NOT EXISTS (SELECT 1 FROM busy b WHERE b.id OPERATOR(pg_catalog.=) t.id)
+                        AND (t.id OPERATOR(pg_catalog.<>) t.root OR i.parent_instance_id IS NULL)
+                        AND (i.instance_id IS NULL OR COALESCE(
+                             e.status OPERATOR(pg_catalog.=) ANY(ARRAY['Completed', 'Failed']), false))
+                    ) OVER (PARTITION BY t.root) AS ready
+             FROM trees t
+             LEFT JOIN {schema}.instances i ON i.instance_id OPERATOR(pg_catalog.=) t.id
+             LEFT JOIN {schema}.executions e ON e.instance_id OPERATOR(pg_catalog.=) t.id
+                  AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+             WHERE NOT EXISTS (SELECT FROM busy WHERE held_timer)
+         )
+         SELECT ARRAY(SELECT root FROM checked WHERE ready AND id OPERATOR(pg_catalog.=) root),
+                ARRAY(SELECT instance_id FROM checked WHERE ready AND instance_id IS NOT NULL)"
+    ))
+    .bind(&ids[..scanned])
+    .bind(&locked)
+    .bind(fitting == 0)
+    .fetch_one(&mut **tx)
+    .await?;
+    if fitting == 0 && !tree.is_empty() {
+        // Without advisory locks, a dispatcher can hold a timer row before
+        // its dispatch token is visible. Ignore only timers we can lock.
+        let all_locked: bool = sqlx::query_scalar(&format!(
+            "WITH timers AS MATERIALIZED (
+                 SELECT q.id FROM {schema}.orchestrator_queue q
+                 JOIN pg_catalog.unnest($1::pg_catalog.text[]) AS t(id)
+                   ON t.id OPERATOR(pg_catalog.=) pg_catalog.split_part(q.instance_id, '::', 1)
+                 WHERE {timer}
+             ), locked AS (
+                 SELECT q.id FROM {schema}.orchestrator_queue q
+                 JOIN timers t ON t.id OPERATOR(pg_catalog.=) q.id
+                 WHERE q.lock_token IS NULL AND {distant}
+                 FOR UPDATE OF q SKIP LOCKED
+             )
+             SELECT (SELECT pg_catalog.count(*) FROM timers)
+                    OPERATOR(pg_catalog.=) (SELECT pg_catalog.count(*) FROM locked)"
+        ))
+        .bind(&tree)
+        .fetch_one(&mut **tx)
+        .await?;
+        // A claim could have committed during the locking statement.
+        // Check its token in a fresh READ COMMITTED snapshot.
+        if !all_locked
+            || sqlx::query_scalar::<_, bool>(&format!(
+                "SELECT EXISTS (
+                     SELECT FROM {schema}.instance_locks l
+                     JOIN pg_catalog.unnest($1::pg_catalog.text[]) AS t(id)
+                       ON t.id OPERATOR(pg_catalog.=) pg_catalog.split_part(l.instance_id, '::', 1))"
+            ))
+            .bind(&tree)
+            .fetch_one(&mut **tx)
+            .await?
+        {
+            return Ok(EngineRetirement {
+                scanned,
+                ..Default::default()
+            });
         }
     }
-    retired
+    if !tree.is_empty() {
+        // The provider's PL/pgSQL body has unqualified types and operators.
+        sqlx::query("SET LOCAL search_path = pg_catalog, pg_temp")
+            .execute(&mut **tx)
+            .await?;
+        // A long history cannot be split once the batch is down to one
+        // tree. Allow more time for the delete, not for acquiring locks.
+        if roots.len() == 1 {
+            sqlx::query("SET LOCAL statement_timeout = '60s'")
+                .execute(&mut **tx)
+                .await?;
+        }
+        let deleted: i64 = sqlx::query_scalar(&format!(
+            "SELECT instances_deleted FROM {schema}.delete_instances_atomic($1, false)"
+        ))
+        .bind(&tree)
+        .fetch_one(&mut **tx)
+        .await?;
+        if deleted != tree.len() as i64 {
+            return Err(sqlx::Error::Protocol(
+                "incomplete control engine deletion".into(),
+            ));
+        }
+        if roots.len() == 1 {
+            crate::origin::configure_metadata_transaction(tx).await?;
+        }
+    }
+    Ok(EngineRetirement { scanned, roots })
 }
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -2758,7 +2919,6 @@ mod tests {
                 let mut config = crate::types::backend_provider_config(url.as_str(), "retention_engine");
                 config.migration_policy = duroxide_pg::MigrationPolicy::ApplyAll;
                 let store = Arc::new(PostgresProvider::new_with_config(config).await.unwrap());
-                let client = Client::new(store.clone());
                 let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2)
                     .connect_with(options.options([("search_path", "retention_path,pg_catalog,pg_temp")]))
                     .await.unwrap();
@@ -2797,10 +2957,17 @@ mod tests {
                 tx.commit().await.unwrap();
                 sqlx::raw_sql(
                     "INSERT INTO retention_engine.instances(instance_id,orchestration_name,created_at,updated_at)
-                     SELECT id,'retention-test',created_at,created_at FROM df.instances;
+                     SELECT id,'retention-test',created_at,created_at FROM df.instances WHERE id <> '000003ea';
                      INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at,completed_at)
                      SELECT id,1,CASE WHEN status='completed' THEN 'Completed' ELSE 'Running' END,
-                         created_at,completed_at FROM df.instances;",
+                         created_at,completed_at FROM df.instances WHERE id <> '000003ea';
+                     INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
+                     VALUES ('000003ea','{}',now(),now());
+                     INSERT INTO retention_engine.instances(instance_id,orchestration_name,parent_instance_id,created_at,updated_at)
+                     VALUES ('child','retention-test','000003eb',now(),now()),
+                            ('grandchild','retention-test','child',now(),now());
+                     INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at)
+                     VALUES ('child',1,'Completed',now()),('grandchild',1,'Running',now());",
                 ).execute(&pool).await.unwrap();
 
                 let mut tx = pool.begin().await.unwrap();
@@ -2812,27 +2979,164 @@ mod tests {
                 tx.commit().await.unwrap();
 
                 let mut cursor = None;
-                let first = select_expired_instance_ids(&pool,30,10000,&mut cursor).await.unwrap();
-                assert_eq!(first.len(),1000);
-                assert_eq!(first.first().unwrap(),"00000001");
-                assert_eq!(cursor.as_deref(),Some("000003e8"));
-                assert!(retire_engine_records(&client,&first).await.is_empty());
-                assert!(cursor.is_some(),"a full blocked page must still schedule a continuation");
+                let first = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
+                assert!(first.deleted_ids.is_empty());
+                assert!(cursor.is_some(), "the blocked prefix must take several transactions");
 
-                let second = select_expired_instance_ids(&pool,30,10000,&mut cursor).await.unwrap();
-                assert_eq!(second,vec!["000003e9","000003ea","000003eb"]);
-                assert!(cursor.is_none(),"a partial page must finish this round");
-                let retired = retire_engine_records(&client,&second).await;
-                assert_eq!(retired,second);
-                assert_eq!(retire_engine_records(&client,&second).await,second,
-                    "already absent engine records must still permit df cleanup");
-                let stats = delete_expired_instances(&pool,&retired,None).await.unwrap();
-                assert_eq!(stats.instances_deleted,3);
-                assert_eq!(stats.nodes_deleted,3);
+                let mut lock = pool.begin().await.unwrap();
+                sqlx::query("SELECT id FROM df.instances WHERE id='000003e9' FOR UPDATE")
+                    .fetch_one(&mut *lock).await.unwrap();
+                while let Some(page) = &cursor {
+                    let previous = page.after_id.clone();
+                    let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
+                    assert!(stats.deleted_ids.is_empty(),"locked, queued and running trees must all survive");
+                    assert!(cursor.as_ref().is_none_or(|next|next.after_id>previous));
+                }
+
+                let mut checks = pool.begin().await.unwrap();
+                let root = ["000003eb".to_string()];
+                for status in ["ContinuedAsNew", "Unknown"] {
+                    sqlx::query("UPDATE retention_engine.executions SET status=$1 WHERE instance_id='grandchild'")
+                        .bind(status).execute(&mut *checks).await.unwrap();
+                    assert!(retire_engine_records(&mut checks,"retention_engine",&root).await.unwrap().is_empty());
+                }
+                sqlx::raw_sql(
+                    "UPDATE retention_engine.executions SET status='Completed' WHERE instance_id='grandchild';
+                     INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
+                     VALUES ('000003eb::1::deadbeef','{}',now(),now());"
+                ).execute(&mut *checks).await.unwrap();
+                assert!(retire_engine_records(&mut checks,"retention_engine",&root).await.unwrap().is_empty());
+                sqlx::raw_sql(
+                    "DELETE FROM retention_engine.orchestrator_queue;
+                     INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
+                     VALUES ('grandchild','{\"TimerFired\": {\"instance\": \"grandchild\"}}',now()+interval '1 day',now());
+                     INSERT INTO retention_engine.instance_locks(instance_id,lock_token,locked_at,locked_until)
+                     VALUES ('grandchild','held',1,2);"
+                ).execute(&mut *checks).await.unwrap();
+                assert!(retire_engine_records(&mut checks,"retention_engine",&root).await.unwrap().is_empty());
+                sqlx::query("DELETE FROM retention_engine.instance_locks").execute(&mut *checks).await.unwrap();
+                checks.commit().await.unwrap();
+
+                sqlx::raw_sql("SAVEPOINT fetching; SELECT pg_advisory_xact_lock(hashtext('grandchild'))")
+                    .execute(&mut *lock).await.unwrap();
+                let mut checks = pool.begin().await.unwrap();
+                assert!(retire_engine_records(&mut checks,"retention_engine",&root).await.unwrap().is_empty());
+                checks.rollback().await.unwrap();
+                sqlx::query("ROLLBACK TO fetching").execute(&mut *lock).await.unwrap();
+
+                // The dispatcher has claimed the timer but its token has
+                // not committed. The oversized tree gets no advisory locks.
+                sqlx::raw_sql(
+                    "SAVEPOINT timer_claim;
+                     SELECT id FROM retention_engine.orchestrator_queue
+                     WHERE instance_id='grandchild' FOR UPDATE SKIP LOCKED;
+                     INSERT INTO retention_engine.instance_locks(instance_id,lock_token,locked_at,locked_until)
+                     VALUES ('grandchild','claiming',1,2);"
+                ).execute(&mut *lock).await.unwrap();
+                let mut checks = pool.begin().await.unwrap();
+                sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *checks).await.unwrap();
+                let deferred = retire_engine_records_with_budget(&mut checks,"retention_engine",&root,2).await.unwrap();
+                assert_eq!(deferred.scanned,1);
+                assert!(deferred.is_empty(),"a claimed timer must defer the tree without waiting");
+                checks.rollback().await.unwrap();
+                sqlx::query("ROLLBACK TO timer_claim").execute(&mut *lock).await.unwrap();
+
+                // Include a peer that can be deleted even when the timer's
+                // tree cannot. Its delete must not hold up timer dispatch.
+                let pair = [root[0].clone(), "00000000".to_string()];
+                for seconds in [0, 120] {
+                    sqlx::query("UPDATE retention_engine.orchestrator_queue
+                                 SET visible_at=clock_timestamp()+make_interval(secs=>$1)")
+                        .bind(f64::from(seconds)).execute(&pool).await.unwrap();
+                    for budget in [2, 4] {
+                        let mut checks = pool.begin().await.unwrap();
+                        let due = retire_engine_records_with_budget(&mut checks,"retention_engine",&pair,budget).await.unwrap();
+                        if budget == 2 {
+                            assert!(due.is_empty(),"defer a timer due in {seconds}s");
+                        } else {
+                            assert_eq!(due.roots, ["00000000"],"only the peer can retire");
+                        }
+                        let available: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext('grandchild'))")
+                            .fetch_one(&mut *lock).await.unwrap();
+                        assert!(available, "the dispatcher must not wait on the timer's advisory lock");
+                        sqlx::query("SELECT id FROM retention_engine.orchestrator_queue
+                                     WHERE instance_id='grandchild' FOR UPDATE NOWAIT")
+                            .fetch_one(&mut *lock).await.unwrap();
+                        sqlx::query("ROLLBACK TO timer_claim").execute(&mut *lock).await.unwrap();
+                        checks.rollback().await.unwrap();
+                    }
+                }
+                sqlx::query("UPDATE retention_engine.orchestrator_queue SET visible_at=now()+interval '1 day'")
+                    .execute(&pool).await.unwrap();
+
+                let count_locks = "SELECT count(*) FROM pg_catalog.pg_locks
+                    WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted";
+                let mut checks = pool.begin().await.unwrap();
+                let page = ["00000001".to_string(),"000003ea".to_string(),root[0].clone()];
+                let split = retire_engine_records_with_budget(&mut checks,"retention_engine",&page,2).await.unwrap();
+                assert_eq!(split.scanned,2);
+                assert_eq!(split.roots,vec!["000003ea"]);
+                let held: i64 = sqlx::query_scalar(count_locks).fetch_one(&mut *checks).await.unwrap();
+                assert_eq!(held,2,"lock only whole trees within budget");
+                checks.rollback().await.unwrap();
+
+                let mut checks = pool.begin().await.unwrap();
+                sqlx::query("UPDATE retention_engine.executions SET status='Running' WHERE instance_id='grandchild'")
+                    .execute(&mut *checks).await.unwrap();
+                assert!(retire_engine_records_with_budget(&mut checks,"retention_engine",&root,2).await.unwrap().is_empty());
+                sqlx::query("UPDATE retention_engine.executions SET status='Completed' WHERE instance_id='grandchild'")
+                    .execute(&mut *checks).await.unwrap();
+                // Model a long history with a slow engine delete and a short
+                // transaction-local deadline instead of millions of events.
+                sqlx::raw_sql(
+                    "CREATE FUNCTION retention_engine.slow_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN PERFORM pg_sleep(0.75); RETURN NULL; END $$;
+                     CREATE TRIGGER slow_delete BEFORE DELETE ON retention_engine.instances
+                     FOR EACH STATEMENT EXECUTE FUNCTION retention_engine.slow_delete();
+                     SET LOCAL statement_timeout = '500ms';"
+                ).execute(&mut *checks).await.unwrap();
+                let oversized = retire_engine_records_with_budget(&mut checks,"retention_engine",&root,2).await.unwrap();
+                assert_eq!(oversized.roots,root);
+                let held: i64 = sqlx::query_scalar(count_locks).fetch_one(&mut *checks).await.unwrap();
+                assert_eq!(held,0,"do not partially lock an oversized tree");
                 let remaining: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM retention_engine.instances WHERE instance_id=ANY($1)",
-                ).bind(&second).fetch_one(&pool).await.unwrap();
-                assert_eq!(remaining,0,"later completed engine instances must be removed");
+                    "SELECT count(*) FROM retention_engine.instances WHERE instance_id IN ('000003eb','child','grandchild')"
+                ).fetch_one(&mut *checks).await.unwrap();
+                assert_eq!(remaining,0,"an oversized terminal tree must still retire");
+                let timers: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM retention_engine.orchestrator_queue WHERE instance_id='grandchild'"
+                ).fetch_one(&mut *checks).await.unwrap();
+                assert_eq!(timers,0,"retiring the terminal tree must remove its losing timer");
+                checks.rollback().await.unwrap();
+
+                sqlx::raw_sql(
+                    "CREATE FUNCTION retention_engine.reject_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN
+                         IF (SELECT count(*) FROM removed) > 1 THEN RAISE EXCEPTION 'batch too large'; END IF;
+                         RETURN NULL;
+                     END $$;
+                     CREATE TRIGGER reject_batch AFTER DELETE ON df.instances
+                     REFERENCING OLD TABLE AS removed FOR EACH STATEMENT
+                     EXECUTE FUNCTION retention_engine.reject_batch();"
+                ).execute(&pool).await.unwrap();
+                cursor = Some(ControlRetentionPage { after_id: Some("000003e8".into()), limit: 1000 });
+                let error = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap_err();
+                assert!(error.to_string().contains("batch too large"),"{error}");
+                for expected in ["000003ea", "000003eb"] {
+                    let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
+                    assert_eq!(stats.deleted_ids, vec![expected]);
+                    assert_eq!(stats.nodes_deleted,1);
+                }
+                let retained: Vec<String> = sqlx::query_scalar(
+                    "SELECT instance_id FROM retention_engine.instances
+                     WHERE instance_id IN ('000003e9','000003eb','child','grandchild')",
+                ).fetch_all(&pool).await.unwrap();
+                assert_eq!(retained,vec!["000003e9"],"only the locked tree must remain");
+                lock.rollback().await.unwrap();
+                let remaining: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM df.instances WHERE id IN ('000003ea','000003eb')",
+                ).fetch_one(&pool).await.unwrap();
+                assert_eq!(remaining,0,"unlocked peers must be removed");
                 let running: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM df.instances d
                      JOIN df.nodes n ON n.instance_id=d.id
@@ -2847,15 +3151,15 @@ mod tests {
                     "UPDATE retention_engine.executions SET status='Completed',completed_at=now()
                      WHERE instance_id='00000001'",
                 ).execute(&pool).await.unwrap();
-                let revisited = select_expired_instance_ids(&pool,30,10000,&mut cursor).await.unwrap();
-                assert_eq!(revisited,first,"the next round must revisit skipped roots");
-                let retired = retire_engine_records(&client,&revisited).await;
-                assert_eq!(retired,vec!["00000001"]);
-                let stats = delete_expired_instances(&pool,&retired,None).await.unwrap();
-                assert_eq!(stats.instances_deleted,1);
-                assert_eq!(stats.nodes_deleted,1);
-                assert!(select_expired_instance_ids(&pool,30,10000,&mut cursor).await.unwrap().is_empty());
-                assert!(cursor.is_none(),"an empty page must reset the cursor");
+                let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
+                assert_eq!(stats.deleted_ids,vec!["00000001"]);
+                let mut deleted = Vec::new();
+                while cursor.is_some() {
+                    let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
+                    assert_eq!(stats.instances_deleted, stats.nodes_deleted);
+                    deleted.extend(stats.deleted_ids);
+                }
+                assert_eq!(deleted,vec!["000003e9"],"the next round must revisit skipped roots");
                 let protected: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM df.instances WHERE id IN ('00000000','ffffffff')",
                 ).fetch_one(&pool).await.unwrap();

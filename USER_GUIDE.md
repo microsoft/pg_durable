@@ -2654,14 +2654,24 @@ Notes:
   `completed`), otherwise from `created_at`. `updated_at` is intentionally **not**
   used, because it is user-writable and would let a low-privilege user influence
   what is removed.
-- A pass retires an instance's engine record **before** deleting its `df` rows, so
-  an interrupted pass can only leave the harmless direction — an engine record with
-  no `df` row (which the next pass reclaims) — never a `df` row without its engine
-  record. Because `df` and the engine are separate stores written by separate
-  transactions, they are therefore **eventually consistent**: read-only views like
-  `df.list_instances()` can briefly show a just-terminal row with empty
-  engine-derived columns until a later pass reconciles it. The artifact is
-  transient, self-healing, and never affects workflow execution or results.
+- In the control database, retention skips locked instances until a later pass.
+  It waits for every known execution in the tree to finish and for queued
+  work and dispatch locks to clear. An unused timer, such as a timeout
+  after a signal arrived, postpones removal if it is already due or will
+  be due within three minutes. This keeps dispatch available during cleanup.
+  Each transaction takes at most 64 dispatch advisory locks, or
+  `max_locks_per_transaction` if lower. A tree larger than that budget is
+  checked on its own without those advisory locks. The worker locks unused
+  timers without waiting and rechecks dispatch tokens. A claimed timer
+  defers the whole tree until a later pass. These checks do not rule out
+  all concurrent dispatches. The worker deletes engine records and `df`
+  rows in one transaction.
+  A failed batch rolls back and is retried in smaller pages. The worker
+  allows up to a minute to delete a single tree's engine history without
+  extending lock waits. An individual failure is deferred until the next scan.
+  For satellites, the two stores are in different databases. The worker
+  deletes engine records first; if the satellite delete fails, `df` rows
+  can remain without their engine records until a later pass succeeds.
 - Reconciliation is best-effort: if a pass fails it is logged and retried on the
   next interval; it never stops workflow execution.
 - If you need to retain terminal history beyond these limits (e.g. for auditing),

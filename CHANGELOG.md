@@ -21,6 +21,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **Control database retention:** Reconciliation skips locked instances and
+  deletes engine history and `df` rows in the same transaction. A failed
+  metadata delete no longer leaves an instance without its engine history.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
