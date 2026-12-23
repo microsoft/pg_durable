@@ -31,8 +31,14 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 - **Variable grants:** `df.grant_usage()` no longer grants table-wide
   `UPDATE` or `DELETE` on `df.vars`. These privileges also allowed
   exclusive table locks that blocked workflow starts. Variable helpers
-  keep their existing behavior. [Replace earlier grants](USER_GUIDE.md#privilege-grants)
-  after `ALTER EXTENSION pg_durable UPDATE` to narrow existing access.
+  keep their existing behavior. `ALTER EXTENSION pg_durable UPDATE` leaves
+  existing grants unchanged. Record delegated grants before revoking:
+  revocation cascades. Regrant each delegated administrator with
+  `SELECT df.grant_usage('admin_role', with_grant => true);` before they
+  call `df.grant_usage()` again. To [narrow an earlier grant](USER_GUIDE.md#privilege-grants),
+  have the original grantor run `SELECT df.revoke_usage('app_role');`
+  followed by `SELECT df.grant_usage('app_role');`. Add `include_http => true`
+  to grants that should retain HTTP access.
 - A [dedicated non-superuser worker](USER_GUIDE.md#dedicated-worker-role) can
   run with `LOGIN BYPASSRLS`, explicit metadata privileges, and ownership of the
   control provider objects. The default `postgres` worker is unchanged.

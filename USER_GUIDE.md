@@ -2924,16 +2924,36 @@ SELECT df.grant_usage('admin_role', include_http => true, with_grant => true);
 
 This function is purely additive — it never issues REVOKE. To downgrade a role's privileges (e.g., remove HTTP access), call `df.revoke_usage()` first, then `df.grant_usage()` with the desired options.
 
-**Upgrading variable grants:** Starting in 0.2.10, new grants let roles
-set, unset and clear their variables without table-wide `UPDATE` or `DELETE`
-on `df.vars`. Use `df.unsetvar()` and `df.clearvars()` instead of direct
-deletes. `ALTER EXTENSION pg_durable UPDATE` changes the grant helpers, not
-existing privileges. Before a delegated administrator can grant the new
-privileges, refresh that administrator's access with `with_grant => true`.
-To narrow a previous grant, have the original grantor revoke and regrant it.
-Record any delegated grants first: revocation cascades, so restore
-administrators before the roles they manage. Check direct grants and
-inherited roles separately.
+**Upgrading variable grants (0.2.10):** `ALTER EXTENSION pg_durable UPDATE`
+updates the grant helpers but leaves existing privileges unchanged. New
+grants no longer include table-wide `UPDATE` or `DELETE` on `df.vars`.
+Before narrowing access, replace direct deletes with `df.unsetvar()` or
+`df.clearvars()` and record any delegated grants: `df.revoke_usage()`
+cascades to dependent grants.
+
+In each upgraded database, have the original grantors follow these steps:
+
+1. **Regrant delegated administrators first**, starting at the top of the
+   delegation chain. Each administrator needs the new privileges with
+   `with_grant => true` before calling `df.grant_usage()` again. To narrow
+   the administrator's own grant too, run `SELECT df.revoke_usage('admin_role');`
+   immediately before this grant:
+
+   ```sql
+   SELECT df.grant_usage('admin_role', with_grant => true);
+   ```
+
+2. **Narrow each affected application role's access** by revoking and
+   regranting it. If a cascading revoke already removed the grant, just
+   restore it.
+
+   ```sql
+   SELECT df.revoke_usage('app_role');
+   SELECT df.grant_usage('app_role');
+   ```
+
+Add `include_http => true` to each grant that should retain HTTP access.
+Check direct grants and inherited role privileges separately.
 
 > **Granting to `PUBLIC`:** `df.grant_usage('public')` grants every role access to
 > this database's `df` installation, not other installations. This defeats the
