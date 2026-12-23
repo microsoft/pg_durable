@@ -1956,15 +1956,21 @@ If the signal times out:
 
 ### Example: Order Approval Workflow
 
+An expired wait is not a rejection. Check `timed_out` before reading the
+approver's decision.
+
 ```sql
 SELECT df.start(
-    'SELECT id, total FROM orders WHERE id = 1' |=> 'order'
-    ~> df.wait_for_signal('approval', 86400) |=> 'sig'  -- 24h timeout
+    'SELECT id FROM orders WHERE id = 1' |=> 'order'
+    ~> (df.wait_for_signal('approval', 86400) |=> 'sig')  -- 24h timeout
     ~> df.if(
-        'SELECT NOT ($sig::jsonb->>''timed_out'')::boolean 
-            AND ($sig::jsonb->''data''->>''approved'')::boolean',
-        'UPDATE orders SET status = ''approved'' WHERE id = $order.id',
-        'UPDATE orders SET status = ''rejected'' WHERE id = $order.id'
+        'SELECT ($sig::jsonb->>''timed_out'')::boolean',
+        'UPDATE orders SET status = ''expired'' WHERE id = $order.id',
+        df.if(
+            'SELECT ($sig::jsonb->''data''->>''approved'')::boolean',
+            'UPDATE orders SET status = ''approved'' WHERE id = $order.id',
+            'UPDATE orders SET status = ''rejected'' WHERE id = $order.id'
+        )
     ),
     'order-approval'
 );
