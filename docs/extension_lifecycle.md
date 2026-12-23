@@ -1,7 +1,7 @@
 # pg_durable Extension Lifecycle and Background Worker
 
 **Status:** Implemented  
-**Last Updated:** 2026-12-22\
+**Last Updated:** 2026-12-23\
 **Dependencies:** duroxide-pg (crates.io)
 
 > **Note:** This document describes the extension lifecycle management, background worker behavior, and duroxide-pg schema integration in pg_durable.
@@ -176,13 +176,13 @@ They do not apply provider migrations.
 │                                                  ▼                      │
 │                                            [RUNNING]                    │
 │                                                  │                      │
-│                                    Check sentinel on each heartbeat     │
-│                                    If the sentinel write failed, check  │
-│                                    only whether the extension exists    │
+│                                    Check worker role and installation   │
+│                                    Update sentinel, or compare the OID  │
+│                                    if the initial sentinel write failed │
 │                                                  │                      │
-│                          Check succeeds ─────────┤                      │
+│                 Valid or transient error ────────┤                      │
 │                                                  │                      │
-│                          Check fails ────────────┴────> [SHUTTING_DOWN] │
+│                 Lost access or changed epoch ────┴────> [SHUTTING_DOWN] │
 │                                                              │          │
 │                                              Shutdown duroxide runtime │
 │                                              Close connections         │
@@ -210,16 +210,24 @@ See `src/worker.rs` for the full implementation. The main loop in `run_duroxide_
 
 #### Epoch sentinel: detecting drop+recreate
 
-When the sentinel write succeeds, each heartbeat updates `last_seen_at` for
-the worker's UUID. Dropping and recreating the control extension removes the
-old row, so the next heartbeat finds no match even if both operations took
-place between polls. A missing row or a failed check stops the runtime and
-returns the worker to its initialization loop.
+The worker tries to replace the previous `df._worker_epoch` row with a fresh
+UUID in one statement. Each heartbeat verifies the worker's identity and
+checks the control installation in the same transaction, with a 1.5-second
+lock timeout and a 5-second statement timeout.
 
-**If the sentinel write fails**, the worker logs the failure and falls back
-to checking only whether `pg_extension` contains `pg_durable`. A drop and
-recreation between polls can then go undetected: the extension appears to
-be present at both polls, but the runtime still refers to the old installation.
+- **Sentinel written:** The worker updates `last_seen_at` for its UUID.
+  The runtime stops if that update finds no matching row, table or schema,
+  or if PostgreSQL denies permission for the update. Initialization checks
+  the required grants again.
+- **Sentinel write failed:** The worker compares the current extension OID
+  with the OID captured before initialization on every heartbeat. A missing
+  or different OID stops the runtime. This detects a drop and recreation
+  between polls even though the heartbeat timestamp can be missing or stale.
+
+A rejected worker identity also stops the runtime. A connection failure,
+timeout or other transient query error does not: the worker logs the error
+and tries again on the next heartbeat. A missing table or schema during
+login or identity lookup is not evidence that the sentinel disappeared.
 
 #### Epoch identity: the sentinel alone is not enough
 
@@ -230,12 +238,12 @@ The sentinel is written *after* initialization, so it identifies whichever epoch
 - The OID is captured before schema resolution and runtime construction.
 - The worker checks the OID in the transaction that publishes readiness and again before and after writing the sentinel. The final check catches a replacement whose sentinel would otherwise look valid.
 - A mismatch tears the just-built runtime down and retries against the current epoch, paced so a persistent mismatch cannot spin on initialization.
-- If an OID recheck before or after the sentinel write fails, the worker assumes the installation is unchanged. These startup checks do not compare OIDs during normal polling.
+- If an OID recheck before or after the sentinel write fails, the worker assumes the installation is unchanged. Subsequent heartbeats check the sentinel UUID or, if the write failed, the captured OID.
 
 Regression coverage: `scripts/test-epoch-race.sh`.
 
 Key design choices vs. the original sketch:
-- **Epoch sentinel**: A successful write lets the worker detect replacement between polls. The existence-only fallback cannot distinguish two installations.
+- **Installation identity**: Both the sentinel UUID and the fallback extension OID distinguish successive installations.
 - **Reusable polling pool**: A single `PgPool(max_connections=1)` is created once and shared across all polling calls, avoiding the overhead of opening/closing a TCP connection on every poll.
 - **Direct shutdown check**: `is_shutdown_requested()` reads a volatile atomic and does not need `spawn_blocking`; the check runs every 1 second rather than every 100ms.
 - **Config helpers**: `worker_provider_config()`, `backend_provider_config()`, and `new_backend_provider()` in `src/types.rs` centralize provider construction and lifecycle policy choices.
@@ -292,7 +300,7 @@ The worker uses `sqlx` to poll for installation and then perform the
 - Avoids introducing hooks in the MVP
 
 **Disadvantages:**
-- Detection depends on the polling interval and whether a sentinel was written
+- Detection can take more than one polling interval if a heartbeat encounters a transient error
 - Requires periodic wake-ups even when idle
 - Not the PostgreSQL "best practice" approach
 
