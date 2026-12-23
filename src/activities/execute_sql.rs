@@ -34,7 +34,7 @@
 //! | bool                 | JSON boolean                         |
 //! | int2/int4/int8       | JSON integer                         |
 //! | float4/float8        | JSON number (NaN/Inf → null)         |
-//! | text/varchar/bpchar  | JSON string                          |
+//! | text/varchar/bpchar/name | JSON string                      |
 //! | numeric/decimal      | JSON string (including NaN, ±Infinity) |
 //! | uuid                 | JSON string (canonical)              |
 //! | timestamptz          | JSON string (RFC3339 or ±infinity)   |
@@ -97,6 +97,7 @@ pub(crate) async fn prepare_sql_quoting(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ResultType {
     Bool,
     Int2,
@@ -372,17 +373,17 @@ async fn execute_query(
         ctx.trace_info(&message);
         message
     })?;
-    // Existing workflows can rely on the last value for a repeated label.
+    // Name-based decoding accepted repeated labels across compatible types,
+    // such as text and varchar. The last value still wins for those labels.
     let mut labels = HashMap::with_capacity(statement.columns().len());
     for column in statement.columns() {
-        result_type(column)?;
-        let oid = column.type_info().oid();
+        let kind = result_type(column)?;
         if labels
-            .insert(column.name(), oid)
-            .is_some_and(|previous| previous != oid)
+            .insert(column.name(), kind)
+            .is_some_and(|previous| previous != kind)
         {
             return Err(format!(
-                "Duplicate result column label '{}' has different types. Use distinct aliases in SELECT or RETURNING.",
+                "Duplicate result column label '{}' has incompatible types. Use distinct aliases in SELECT or RETURNING.",
                 column.name()
             ));
         }

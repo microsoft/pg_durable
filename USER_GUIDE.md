@@ -437,11 +437,12 @@ SELECT df.result('a1b2c3d4')::jsonb->'rows'->0->>'answer';
 - `df.break('value')` stores the literal value as the loop result (not wrapped in `rows`)
 
 SQL steps check result column types and labels before executing the statement,
-even if it would return no rows. If columns share a label, they must have the
-same type and only the last value appears in the result. Give each column a
-distinct alias in the `SELECT` or `RETURNING` list to keep all values. Cast
-unsupported types to a supported type such as `text`. An error reading a
-particular value can still occur after the statement has committed.
+even if it would return no rows. If columns share a label, only the last
+value appears in the result. Their types must match, except that `text`,
+`varchar`, `char(n)` and `name` can be mixed, as can `json` and `jsonb`.
+Give each column a distinct alias in `SELECT` or `RETURNING` to keep all
+values. Cast unsupported types to a supported type such as `text`. An error
+reading a particular value can still occur after the statement has committed.
 
 ### Cron Expression Format
 

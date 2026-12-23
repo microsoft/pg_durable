@@ -450,7 +450,7 @@ END $$;
 
 DROP TABLE _t10;
 
--- A differently typed column must not silently replace a condition.
+-- A column with an incompatible type must not silently replace a condition.
 CREATE TEMP TABLE _duplicates AS
 SELECT df.start(statement) AS id FROM (VALUES
     ('DELETE FROM test_typed_queue RETURNING false AS decision, 1 AS decision'),
@@ -477,10 +477,14 @@ END $$;
 DROP TABLE _duplicates;
 DROP TABLE test_typed_queue;
 
-CREATE TEMP TABLE _same_type AS
+CREATE TEMP TABLE _compatible_labels AS
 SELECT df.start(statement) AS id, expected FROM (VALUES
     ('SELECT 1, 2, ''x''::char(3) AS padded',
      '{"rows":[{"?column?":2,"padded":"x  "}],"row_count":1}'::jsonb),
+    ($sql$SELECT 'old'::text AS title, 'new'::varchar(50) AS title,
+                 'old'::text AS owner, 'bob'::name AS owner,
+                 '{}'::json AS meta, '{"version":2}'::jsonb AS meta$sql$,
+     '{"rows":[{"title":"new","owner":"bob","meta":{"version":2}}],"row_count":1}'::jsonb),
     ('SELECT 1 AS decision, 2 AS decision WHERE false',
      '{"rows":[],"row_count":0}'::jsonb)
 ) AS cases(statement, expected);
@@ -489,15 +493,15 @@ DECLARE
     c record;
     state text;
 BEGIN
-    FOR c IN SELECT * FROM _same_type LOOP
+    FOR c IN SELECT * FROM _compatible_labels LOOP
         state := df.await_instance(c.id);
         IF state IS DISTINCT FROM 'completed'
             OR df.result(c.id)::jsonb IS DISTINCT FROM c.expected THEN
-            RAISE EXCEPTION 'TEST FAILED [same-type labels]: expected %, got %', c.expected, df.result(c.id);
+            RAISE EXCEPTION 'TEST FAILED [compatible labels]: expected %, got %', c.expected, df.result(c.id);
         END IF;
     END LOOP;
 END $$;
-DROP TABLE _same_type;
+DROP TABLE _compatible_labels;
 
 -- ===========================================================================
 -- Test 11: NaN / Infinity float → JSON null (column present, value null)
