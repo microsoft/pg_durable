@@ -1776,17 +1776,13 @@ async fn origin_reclaim_candidates(
     };
     // The first submission can precede the installation commit. Isolate
     // each check so unreadable recorded history only defers its own root.
-    let visible = format!(
-        "SELECT COALESCE(pg_catalog.pg_visible_in_snapshot(
-             pg_catalog.json_extract_path_text(
-                 pg_catalog.json_extract_path_text(first_event.event_data::pg_catalog.json, 'input')::pg_catalog.json,
-                 'origin_xid')::pg_catalog.xid8,
-             pg_catalog.pg_current_snapshot()), false)
-         FROM (
-             SELECT h.event_data FROM {schema}.history h
-             WHERE h.instance_id OPERATOR(pg_catalog.=) $1
-             ORDER BY h.execution_id, h.event_id LIMIT 1
-         ) first_event"
+    let recorded_xid = format!(
+        "SELECT pg_catalog.json_extract_path_text(
+             pg_catalog.json_extract_path_text(h.event_data::pg_catalog.json, 'input')::pg_catalog.json,
+             'origin_xid')::pg_catalog.xid8::pg_catalog.text
+         FROM {schema}.history h
+         WHERE h.instance_id OPERATOR(pg_catalog.=) $1
+         ORDER BY h.execution_id, h.event_id LIMIT 1"
     );
     let mut eligible = Vec::with_capacity(candidates.len());
     for (id, status, removed) in candidates {
@@ -1794,21 +1790,38 @@ async fn origin_reclaim_candidates(
             let mut probe = sqlx::Acquire::begin(&mut tx)
                 .await
                 .map_err(|error| error.to_string())?;
-            match sqlx::query_scalar::<_, bool>(&visible)
+            let Ok(Some(Some(xid))) = sqlx::query_scalar::<_, Option<String>>(&recorded_xid)
                 .bind(&id)
                 .fetch_optional(&mut *probe)
                 .await
+            else {
+                probe.rollback().await.map_err(|error| error.to_string())?;
+                log!("pg_durable: deferring root {id} with unreadable recorded history");
+                continue;
+            };
+            // Only interpret 22023 from pg_xact_status on a validated xid.
+            // A restored database can refer to IDs this cluster hasn't assigned.
+            match sqlx::query_scalar::<_, Option<String>>(
+                "SELECT pg_catalog.pg_xact_status($1::pg_catalog.text::pg_catalog.xid8)",
+            )
+            .bind(&xid)
+            .fetch_one(&mut *probe)
+            .await
             {
-                Ok(ready) => {
+                Ok(state) => {
                     probe.commit().await.map_err(|error| error.to_string())?;
-                    if ready != Some(true) {
+                    if state.as_deref() == Some("in progress") {
+                        log!("pg_durable: deferring root {id} while origin transaction {xid} is in progress");
                         continue;
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     probe.rollback().await.map_err(|error| error.to_string())?;
-                    log!("pg_durable: deferring root {id} with unreadable recorded history");
-                    continue;
+                    if error.as_database_error().and_then(|e| e.code()).as_deref() != Some("22023")
+                    {
+                        log!("pg_durable: deferring root {id} after origin transaction check failed: {error}");
+                        continue;
+                    }
                 }
             }
         }
@@ -2835,11 +2848,15 @@ mod tests {
             assert!(all.iter().any(|(_, status)| status == "Completed"));
             assert!(!cursor.is_empty());
             let boundary = std::mem::take(&mut cursor);
+            sqlx::query("UPDATE maintenance_candidate_test.history SET
+                         event_data=json_build_object('input',json_build_object('origin_xid','18446744073709551615')::text)::text
+                         WHERE instance_id=$1")
+                .bind(&all[1].0).execute(&pool).await.unwrap();
             sqlx::query("UPDATE maintenance_candidate_test.history SET event_data=json_build_object('input','')::text
                          WHERE instance_id IN ($1, $2)")
                 .bind(first).bind(&boundary).execute(&pool).await.unwrap();
             let readable = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
-            assert_eq!(readable, all[1..all.len()-1], "defer only the roots with unreadable history");
+            assert_eq!(readable, all[1..all.len()-1], "a future transaction ID is not open; defer only unreadable roots");
             assert_eq!(cursor,boundary,"the last unreadable root must not reset the scan");
             let next = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
             assert!(next[0].0 > boundary, "later roots must remain reachable");
