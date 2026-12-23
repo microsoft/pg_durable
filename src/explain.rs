@@ -125,11 +125,12 @@ fn explain_instance(instance_id: &str) -> String {
     }
 
     // Status with icon
-    let status = if pg_status == "cancelled" || duroxide_status.is_empty() {
-        &pg_status
-    } else {
-        &duroxide_status
-    };
+    let status =
+        if matches!(pg_status.as_str(), "cancelled" | "failed") || duroxide_status.is_empty() {
+            &pg_status
+        } else {
+            &duroxide_status
+        };
     let status_icon = match status.to_lowercase().as_str() {
         "completed" | "continuedasnew" => "✓",
         "failed" | "canceled" | "cancelled" => "✗",

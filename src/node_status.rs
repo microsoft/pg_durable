@@ -341,9 +341,9 @@ pub fn infer_statuses<N: NodeFacts>(
         );
     }
 
-    // Cancellation ends the whole workflow, including any work that the loop
-    // walk would otherwise report as pending for the next generation.
-    if instance_status == Some("cancelled") {
+    // The instance can end without a final node write. Apply this after
+    // inferring loop re-entry so a superseded outcome cannot stay pending.
+    if matches!(instance_status, Some("cancelled" | "failed")) {
         for inferred in out.values_mut() {
             if matches!(inferred.status.as_str(), "pending" | "running") {
                 inferred.status = "skipped".into();
@@ -574,7 +574,7 @@ mod tests {
             ),
             (
                 "sleep5",
-                TestNode::new("SLEEP").status("completed").gen("i::1"),
+                TestNode::new("SLEEP").status("failed").gen("i::1"),
             ),
             (
                 "insert",
@@ -595,10 +595,12 @@ mod tests {
                 "superseded body node {id} should read pending"
             );
         }
-        let cancelled = infer_statuses(Some("loop"), Some("cancelled"), &g);
-        assert!(cancelled
-            .values()
-            .all(|node| node.status == "skipped" && node.from_ancestor_id.is_none()));
+        for status in ["cancelled", "failed"] {
+            let finished = infer_statuses(Some("loop"), Some(status), &g);
+            assert!(finished
+                .values()
+                .all(|node| node.status == "skipped" && node.from_ancestor_id.is_none()));
+        }
     }
 
     #[test]

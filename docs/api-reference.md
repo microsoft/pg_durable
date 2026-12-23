@@ -749,10 +749,12 @@ member of the `nodes_status_chk` constraint) — it exists only in `inferred_sta
   current generation. An untaken branch may never have started, while a
   cancelled step or a race loser may have been interrupted after committing
   SQL. Current-generation `completed` and `failed` outcomes are preserved.
-  For a skip inferred from instance cancellation alone, the ancestor ID is `NULL`.
-- `pending` (derived) — a node from an older loop generation that a newer ancestor
-  generation has superseded; it will re-run, so it reads back as `pending` rather
-  than showing the previous iteration's terminal status.
+  If the instance was cancelled or failed without a final node update, the
+  unfinished node reads `skipped` even without an ancestor decision. For
+  a skip inferred from the instance alone, the ancestor ID is `NULL`.
+- `pending` (derived) — a newer loop generation superseded the stored
+  outcome. If the instance is cancelled or fails before the new iteration
+  reaches this node, it reads `skipped` instead.
 
 `df.explain()` renders the same derived status for each node, so the two views
 always agree.
