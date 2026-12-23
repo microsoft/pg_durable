@@ -91,7 +91,6 @@ END $$;
 COMMIT;
 SELECT * FROM dblink_get_result('cold_cancel') AS result(message text);
 SELECT * FROM dblink_get_result('cold_cancel') AS result(message text);
-SELECT dblink_disconnect('cold_cancel');
 DO $$ BEGIN
     IF df.status((SELECT id FROM _ff_cancel)) IS DISTINCT FROM 'cancelled' THEN
         RAISE EXCEPTION 'TEST FAILED: cancellation did not resume after readiness';
@@ -127,7 +126,36 @@ SELECT dblink_connect('cancel_before_dispatch', format(
 SELECT dblink_exec('cancel_before_dispatch', format(
     'BEGIN; LOCK TABLE %I.instances IN SHARE MODE', df.duroxide_schema()));
 CREATE TEMP TABLE _queued_cancel AS SELECT df.start(df.wait_for_signal('queued-cancel')) AS id;
-SELECT df.cancel(id) FROM _queued_cancel;
+BEGIN;
+LOCK TABLE df.instances IN SHARE MODE;
+DO $$
+DECLARE
+    target text := (SELECT id FROM _queued_cancel);
+    waiter int := (SELECT pid FROM dblink('cold_cancel', 'SELECT pg_backend_pid()') AS session(pid int));
+    queued bigint;
+BEGIN
+    PERFORM dblink_send_query('cold_cancel', format('SELECT df.cancel(%L)', target));
+    FOR attempt IN 1..300 LOOP
+        IF EXISTS (SELECT FROM pg_locks WHERE pid=waiter AND relation='df.instances'::regclass
+                   AND mode='RowExclusiveLock' AND NOT granted) THEN
+            PERFORM id FROM df.instances WHERE id=target FOR UPDATE NOWAIT;
+            IF NOT FOUND THEN RAISE EXCEPTION 'TEST FAILED: missing queued target'; END IF;
+            -- With acknowledgement fenced, only the original start should be queued.
+            EXECUTE format('SELECT count(*) FROM %I.orchestrator_queue WHERE instance_id=$1',
+                           df.duroxide_schema()) INTO queued USING target;
+            IF queued <> 1 THEN
+                RAISE EXCEPTION 'TEST FAILED: cancellation sent before the table write lock';
+            END IF;
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: cancellation never waited for the table write lock';
+END $$;
+COMMIT;
+SELECT * FROM dblink_get_result('cold_cancel') AS result(message text);
+SELECT * FROM dblink_get_result('cold_cancel') AS result(message text);
+SELECT dblink_disconnect('cold_cancel');
 SELECT dblink_exec('cancel_before_dispatch', 'ROLLBACK');
 SELECT dblink_disconnect('cancel_before_dispatch');
 DO $$

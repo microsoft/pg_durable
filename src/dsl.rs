@@ -1720,20 +1720,36 @@ pub fn cancel(instance_id: &str, reason: default!(&str, "'Cancelled by user'")) 
         .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {instance_id}"))
     };
 
-    if active("")
-        && cancel_durable_function(instance_id, reason, || active("FOR UPDATE"))
-            .unwrap_or_else(|e| pgrx::error!("Failed to cancel: {e}"))
-    {
-        let updated = Spi::get_one_with_args::<bool>(
-            "UPDATE df.instances SET status = 'cancelled', updated_at = pg_catalog.now()
-             WHERE id OPERATOR(pg_catalog.=) $1
-             RETURNING status OPERATOR(pg_catalog.=) 'cancelled'",
-            &[instance_id.into()],
-        )
-        .unwrap_or_else(|e| pgrx::error!("Failed to update instance status: {e}"));
-        if updated != Some(true) {
-            pgrx::error!("Failed to mark instance {instance_id} cancelled");
-        }
+    if active("") {
+        Spi::connect_mut(|client| {
+            let mut update = None;
+            let sent = cancel_durable_function(instance_id, reason, || {
+                // FOR UPDATE only takes ROW SHARE. Preparing the write first
+                // acquires ROW EXCLUSIVE before the row lock and engine request,
+                // without requiring table-level privileges.
+                update = Some(
+                    client.prepare_mut(
+                        c"UPDATE df.instances SET status = 'cancelled', updated_at = pg_catalog.now()
+                          WHERE id OPERATOR(pg_catalog.=) $1
+                          RETURNING status OPERATOR(pg_catalog.=) 'cancelled'",
+                        &[pg_sys::TEXTOID.into()],
+                    )
+                    .unwrap_or_else(|e| pgrx::error!("Failed to prepare instance status update: {e}")),
+                );
+                active("FOR UPDATE")
+            })
+            .unwrap_or_else(|e| pgrx::error!("Failed to cancel: {e}"));
+            if sent {
+                let plan = update.expect("cancellation requires a prepared status update");
+                let updated = client
+                    .update(plan, Some(1), &[instance_id.into()])
+                    .and_then(|rows| rows.first().get_one::<bool>())
+                    .unwrap_or_else(|e| pgrx::error!("Failed to update instance status: {e}"));
+                if updated != Some(true) {
+                    pgrx::error!("Failed to mark instance {instance_id} cancelled");
+                }
+            }
+        });
     }
 
     format!("Instance {instance_id} cancelled: {reason}")

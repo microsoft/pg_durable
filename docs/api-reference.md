@@ -596,10 +596,12 @@ df.signal('a1b2c3d4', 'approval', '{"approved": true}')
 ### df.cancel(instance_id [, reason])
 
 Requests cancellation of a pending or running instance. `df.cancel()` prepares
-the engine client, then locks the active instance row until the calling
-transaction ends and rechecks its status. If the instance is
-already terminal locally or in the engine, the call returns the usual
-confirmation without sending another request or changing the outcome.
+the engine client, then takes the table lock needed to update `df.instances`
+before locking the row or sending a request. It rechecks the status under
+the row lock. Both locks last until the calling transaction ends.
+
+If the instance is already terminal locally or in the engine, the call returns
+the usual confirmation without sending another request or changing the outcome.
 Queued starts can be cancelled before first dispatch. Engine lookup and
 enqueue have server-side deadlines; a timeout or failed hand-off raises
 an SQL error.
