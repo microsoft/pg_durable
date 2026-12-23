@@ -1940,8 +1940,8 @@ Their parent does not also get a copy for a later `approval` wait. All
 copies are enqueued in one transaction.
 
 Stop resending once the workflow passes a wait. A retry or a reply that
-arrives after a timeout can satisfy the next wait on that name. If a loop
-reuses a name, verify the decision ID in the payload.
+arrives after a timeout can satisfy the next wait on that name.
+Use a unique name per decision. If a loop reuses a name, verify the decision ID in the payload.
 
 **Wait for the branch to start.** `df.join()` and `df.join3()` branches,
 `df.race()` branches, non-root loops and the bodies of `continue_on_failure`
