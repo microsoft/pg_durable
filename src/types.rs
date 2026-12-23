@@ -386,8 +386,9 @@ async fn connect_as_user_with_application_name(
     let worker = get_worker_role();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(CONNECT_TIMEOUT_SECS);
     for cap_at_startup in [false, true] {
-        // PostgreSQL arms a positive interval when the first command starts.
-        // SET can enable a disabled timer but cannot shorten an armed one.
+        // SET cannot shorten a timer already armed by the first command.
+        // Avoid a second login for intervals up to 30s: the first check
+        // normally precedes a failed renewal (25s) plus its 10s grace period.
         if cap_at_startup {
             options = options.options([("client_connection_check_interval", "1s")]);
         }
@@ -428,10 +429,12 @@ async fn connect_as_user_with_application_name(
 
         // Old histories may already carry the worker's name. Check the actual
         // session, including a replacement, before handing it to user SQL.
-        let needs_cap = sqlx::query_scalar::<_, bool>(
-            "SELECT $2 AND COALESCE(check_interval OPERATOR(pg_catalog.>) '1s'::pg_catalog.interval, false),
+        let needs_reconnect = sqlx::query_scalar::<_, bool>(
+            "SELECT $2 AND COALESCE(check_interval OPERATOR(pg_catalog.>) '30s'::pg_catalog.interval, false),
                     pg_catalog.set_config('df.in_workflow', 'true', false),
-                    CASE WHEN $2 AND check_interval OPERATOR(pg_catalog.=) '0'::pg_catalog.interval
+                    CASE WHEN $2 AND (check_interval OPERATOR(pg_catalog.=) '0'::pg_catalog.interval
+                              OR (check_interval OPERATOR(pg_catalog.>) '1s'::pg_catalog.interval
+                                  AND check_interval OPERATOR(pg_catalog.<=) '30s'::pg_catalog.interval))
                          THEN pg_catalog.set_config('client_connection_check_interval', '1s', false)
                     END
              FROM (SELECT pg_catalog.current_setting('client_connection_check_interval', true)
@@ -450,7 +453,7 @@ async fn connect_as_user_with_application_name(
         .ok_or_else(|| {
             format!("pg_durable worker role {worker:?} cannot submit or execute workflows")
         })?;
-        if !needs_cap {
+        if !needs_reconnect {
             return Ok(conn);
         }
         conn.close()

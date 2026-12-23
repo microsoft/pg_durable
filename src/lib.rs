@@ -1892,7 +1892,7 @@ mod tests {
 
             sqlx::raw_sql(
                 "CREATE ROLE test_slow_disconnect LOGIN;
-                 ALTER ROLE test_slow_disconnect SET client_connection_check_interval = '10s'",
+                 ALTER ROLE test_slow_disconnect SET client_connection_check_interval = '31s'",
             )
             .execute(&mut observer)
             .await
@@ -1907,7 +1907,7 @@ mod tests {
                 .execute(&mut observer)
                 .await
                 .unwrap();
-            exited.expect("first disconnect check still used the inherited 10s deadline");
+            exited.expect("first disconnect check still used the inherited 31s deadline");
         });
     }
 

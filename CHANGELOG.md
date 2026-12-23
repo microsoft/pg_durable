@@ -23,7 +23,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 - **Abandoned SQL steps (#456):** On PostgreSQL 14 and later, workflow
   connections enable `client_connection_check_interval` at one second unless
-  a faster check is already configured. PostgreSQL can then interrupt a
+  a faster check is already configured. The first check can still use an
+  inherited interval of up to 30 seconds. PostgreSQL can then interrupt a
   statement after the worker drops the connection.
   This does not undo committed work or make cancellation immediate.
 - **Periodic metrics queries:** The background worker no longer has duroxide
