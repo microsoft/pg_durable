@@ -1908,6 +1908,24 @@ Use `df.signal()` to send a signal to a running instance:
 SELECT df.signal('instance_id', 'signal_name', '{"data": "value"}');
 ```
 
+Call `df.signal()` in a read-write transaction. It locks the instance row
+`FOR KEY SHARE` until the transaction ends so retention cannot remove the
+target during the send. This requires `UPDATE` on at least one column of
+`df.instances`. `df.grant_usage()` includes it; a role with only `SELECT`
+on the table gets SQLSTATE `42501`.
+
+If the instance is already completed, failed or cancelled at lookup,
+`df.signal()` raises SQLSTATE `55000`. The lock allows status updates, so the
+workflow can still finish before delivery. `OK` does not confirm consumption.
+The signal is enqueued separately: rolling back the caller's transaction
+does not retract it.
+
+If one statement signals several instances, the first `55000` stops the
+statement. Earlier sends stay enqueued and later instances get nothing.
+Retrying the whole statement can send duplicates. Send each signal in its
+own transaction, or catch `object_not_in_prerequisite_state` per instance
+in PL/pgSQL.
+
 **Parameters:**
 - `instance_id` - The durable function instance ID (required)
 - `signal_name` - Name of the signal (must match what the instance is waiting for)

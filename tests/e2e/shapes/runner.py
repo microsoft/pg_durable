@@ -424,7 +424,14 @@ BEGIN
         IF clock_timestamp() >= release_deadline THEN
             RAISE EXCEPTION 'TEST FAILED [{case.id}]: release signal timed out';
         END IF;
-        PERFORM df.signal(inst_id, {literal(case.release_signal)}, '{{}}');
+        BEGIN
+            PERFORM df.signal(inst_id, {literal(case.release_signal)}, '{{}}');
+        EXCEPTION WHEN object_not_in_prerequisite_state THEN
+            IF (df.status(inst_id) IN ('completed', 'failed', 'cancelled')) IS NOT TRUE THEN
+                RAISE;
+            END IF;
+            EXIT;
+        END;
         PERFORM pg_sleep(LEAST(0.1, GREATEST(0,
             EXTRACT(EPOCH FROM release_deadline - clock_timestamp()))));
     END LOOP;

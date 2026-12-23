@@ -581,6 +581,12 @@ An unrecognised value raises an error rather than falling back to the default.
 
 Sends a signal to a running instance.
 
+Requires a read-write transaction and `UPDATE` on at least one column of
+`df.instances` for the `FOR KEY SHARE` lock. Standard grants include this;
+`SELECT` alone yields SQLSTATE `42501`. A terminal instance at lookup raises
+`55000`. Completion can still race delivery, and a caller rollback does not
+retract an enqueued signal. See [Sending a Signal](../USER_GUIDE.md#sending-a-signal).
+
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
 | `instance_id` | TEXT | ❌ Literal | Target instance ID |
