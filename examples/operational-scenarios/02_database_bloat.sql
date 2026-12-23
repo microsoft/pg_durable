@@ -11,7 +11,8 @@
 -- This version chains bloat estimation, blocker detection, remediation, and
 -- targeted vacuum into a durable function graph. Uses ~> (sequence) and ?>
 -- (conditional) to only vacuum tables that actually exceed the bloat threshold.
--- If the workflow fails mid-way, duroxide resumes from the last completed step.
+-- After a restart, pg_durable reuses recorded results. A failed step stops
+-- this workflow without an automatic retry.
 -- =============================================================================
 
 -- Track bloated tables and remediation actions

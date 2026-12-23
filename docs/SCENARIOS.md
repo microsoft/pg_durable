@@ -50,7 +50,7 @@ SELECT df.start('SELECT 1');
 **Business examples:**
 - Long-running reports that shouldn't restart on connection drop
 - Critical data updates that need audit trails
-- Any SQL you want to monitor and retry automatically
+- Background SQL you want to monitor after disconnecting
 
 ### Code Sample
 
@@ -62,10 +62,12 @@ SELECT df.start('SELECT ''Hello, durable world!'' as message');
 
 ### How It Works
 
-1. `df.start()` registers your SQL as a durable function
+1. `df.start()` queues your SQL and returns an instance ID
 2. A background worker picks it up and executes it
-3. The function survives PostgreSQL restarts, connection drops, and crashes
-4. Results are persisted and queryable at any time
+3. After a restart, the worker reuses recorded results. A step can run again
+   if its result wasn't recorded.
+4. If the SQL step reports an error, this workflow fails. There is no
+   automatic retry. See [Durability](../USER_GUIDE.md#durability).
 
 ### Verify It Worked
 
@@ -398,7 +400,7 @@ SELECT df.cancel(
 ### Related Patterns
 
 - Add **conditional exit** → Use `df.break()` to exit loop on condition
-- Add **error handling** → Wrap with `df.if()` to handle API failures
+- Add **error handling** → Use `df.if()` to branch on a 4xx response
 
 ---
 
@@ -508,7 +510,7 @@ An always-on loop (`@>`) that classifies each invoice via an Azure Function, bra
 
 ## Advanced Topics
 
-- **Error Handling** — Retry policies and failure callbacks
+- **Error Handling** — [Make repeated attempts safe](../USER_GUIDE.md#make-side-effects-idempotent)
 - **Compensation** — Rollback patterns for distributed transactions
 - **Performance** — Tuning worker processes and batch sizes
 - **Security** — Role-based access control for durable functions
