@@ -21,6 +21,19 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **SQL result decoding (#456):** SQL steps reject unsupported result column
+  types before executing the statement, including when it would return no
+  rows. Repeated labels with incompatible types also fail before execution.
+  For compatible types such as `text` and `varchar` or `json` and `jsonb`,
+  the last value still wins. `char(n)` results now work. Non-finite `numeric`
+  values and infinite dates and timestamps produce strings instead of
+  failing the step after the statement committed.
+  **Upgrade:** A query with incompatible types under one label could
+  previously succeed if it returned no rows, the last column with that
+  label was `NULL` in every row, or a `void` column came first. Even a
+  binary-only upgrade causes the step to fail the next time it runs, for
+  example in an existing loop. Restart affected workflows with distinct
+  aliases in `SELECT` or `RETURNING`.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

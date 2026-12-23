@@ -428,11 +428,22 @@ SELECT df.result('a1b2c3d4')::jsonb->'rows'->0->>'answer';
 
 **Special cases:**
 - A SQL query returning no rows produces: `{"rows": [], "row_count": 0}`
+- `numeric` results are strings, including `NaN`, `Infinity` and `-Infinity`.
+  Infinite `date`, `timestamp` and `timestamptz` values are the strings
+  `infinity` and `-infinity`. Non-finite floating-point values remain JSON `null`.
 - `df.sleep()` returns a top-level JSON object like `{"slept": true, "seconds": 60}`
 - `df.wait_for_schedule()` returns a top-level JSON object: `{"scheduled": true}`
 - `df.http()` and `df.http_multipart()` return a top-level JSON object with `status`, `body`, `encoding`, `headers`, `ok`, and `duration_ms` fields
 - `df.break('value')` stores the literal value as the loop result (not wrapped in `rows`)
 
+SQL steps check result column types and labels before executing the statement,
+even if it would return no rows. If columns share a label, pg_durable decodes
+only the last value. The label keeps its first position, so a bare `$name`
+still reads the first label. The types must match, except that `text`,
+`varchar`, `char(n)` and `name` can be mixed, as can `json` and `jsonb`.
+Give each column a distinct alias in `SELECT` or `RETURNING` to keep all
+values. Cast unsupported types to a supported type such as `text`. An error
+reading a particular value can still occur after the statement has committed.
 
 ### Cron Expression Format
 

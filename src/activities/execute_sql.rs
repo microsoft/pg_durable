@@ -34,20 +34,22 @@
 //! | bool                 | JSON boolean                         |
 //! | int2/int4/int8       | JSON integer                         |
 //! | float4/float8        | JSON number (NaN/Inf → null)         |
-//! | text/varchar/bpchar  | JSON string                          |
-//! | numeric/decimal      | JSON string (exact, preserves scale) |
+//! | text/varchar/bpchar/name | JSON string                      |
+//! | numeric/decimal      | JSON string (including NaN, ±Infinity) |
 //! | uuid                 | JSON string (canonical)              |
-//! | timestamptz          | JSON string (RFC3339)                |
-//! | timestamp            | JSON string (RFC3339, no timezone)   |
-//! | date                 | JSON string (YYYY-MM-DD)             |
+//! | timestamptz          | JSON string (RFC3339 or ±infinity)   |
+//! | timestamp            | JSON string (no zone or ±infinity)   |
+//! | date                 | JSON string (YYYY-MM-DD or ±infinity) |
 //! | jsonb/json           | Native JSON value                    |
 //! | void                 | JSON null (e.g. pg_sleep)            |
 //! | SQL NULL             | JSON null (for any type above)       |
 //! | other/unsupported    | Error (fail loudly)                  |
 
 use duroxide::ActivityContext;
+use pgrx::pg_sys;
 use serde::{Deserialize, Serialize};
-use sqlx::{Column, Row, TypeInfo};
+use sqlx::{Column, Executor, Row, Statement, TypeInfo, ValueRef};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -95,40 +97,96 @@ pub(crate) async fn prepare_sql_quoting(
     Ok(())
 }
 
-/// Decode a single column value from a PostgreSQL row into a `serde_json::Value`.
-///
-/// Dispatches based on the column's declared PostgreSQL type name. Returns an
-/// error for unsupported types. Non-finite float values (NaN / ±Infinity) are
-/// represented as JSON `null` since JSON has no representation for them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultType {
+    Bool,
+    Int2,
+    Int4,
+    Int8,
+    Float4,
+    Float8,
+    Text,
+    Numeric,
+    Uuid,
+    TimestampTz,
+    Timestamp,
+    Date,
+    Json,
+    Void,
+}
+
+// Use the same dispatch before execution and during decoding. A user-defined
+// type can share a built-in type's name but not its wire representation.
+fn result_type(col: &sqlx::postgres::PgColumn) -> Result<ResultType, String> {
+    match col.type_info().oid().map(|oid| pg_sys::Oid::from(oid.0)) {
+        Some(pg_sys::BOOLOID) => Ok(ResultType::Bool),
+        Some(pg_sys::INT2OID) => Ok(ResultType::Int2),
+        Some(pg_sys::INT4OID) => Ok(ResultType::Int4),
+        Some(pg_sys::INT8OID) => Ok(ResultType::Int8),
+        Some(pg_sys::FLOAT4OID) => Ok(ResultType::Float4),
+        Some(pg_sys::FLOAT8OID) => Ok(ResultType::Float8),
+        Some(pg_sys::TEXTOID | pg_sys::VARCHAROID | pg_sys::BPCHAROID | pg_sys::NAMEOID) => {
+            Ok(ResultType::Text)
+        }
+        Some(pg_sys::NUMERICOID) => Ok(ResultType::Numeric),
+        Some(pg_sys::UUIDOID) => Ok(ResultType::Uuid),
+        Some(pg_sys::TIMESTAMPTZOID) => Ok(ResultType::TimestampTz),
+        Some(pg_sys::TIMESTAMPOID) => Ok(ResultType::Timestamp),
+        Some(pg_sys::DATEOID) => Ok(ResultType::Date),
+        Some(pg_sys::JSONBOID | pg_sys::JSONOID) => Ok(ResultType::Json),
+        Some(pg_sys::VOIDOID) => Ok(ResultType::Void),
+        _ => Err(format!(
+            "Unsupported column type '{}' for column '{}'. \
+             Supported types: bool, int2, int4, int8, float4, float8, \
+             text, varchar, bpchar, name, numeric, uuid, timestamptz, timestamp, date, jsonb, json, void.",
+            col.type_info().name(), col.name()
+        )),
+    }
+}
+
+/// The third 16-bit word of a binary numeric is its sign or special-value tag.
+/// BigDecimal only represents finite values.
+fn special_numeric(bytes: &[u8]) -> Option<&'static str> {
+    match bytes.get(4..6)? {
+        [0xc0, 0] => Some("NaN"),
+        [0xd0, 0] => Some("Infinity"),
+        [0xf0, 0] => Some("-Infinity"),
+        _ => None,
+    }
+}
+
 fn decode_column(
     row: &sqlx::postgres::PgRow,
     col: &sqlx::postgres::PgColumn,
 ) -> Result<serde_json::Value, String> {
     let col_name = col.name();
+    let index = col.ordinal();
     let type_name = col.type_info().name();
+    let decode_error =
+        |e: sqlx::Error| format!("Failed to decode {type_name} column '{col_name}': {e}");
 
-    match type_name {
-        "BOOL" => match row.try_get::<Option<bool>, _>(col_name) {
+    match result_type(col)? {
+        ResultType::Bool => match row.try_get::<Option<bool>, _>(index) {
             Ok(Some(v)) => Ok(serde_json::Value::Bool(v)),
             Ok(None) => Ok(serde_json::Value::Null),
             Err(e) => Err(format!("Failed to decode BOOL column '{col_name}': {e}")),
         },
-        "INT2" => match row.try_get::<Option<i16>, _>(col_name) {
+        ResultType::Int2 => match row.try_get::<Option<i16>, _>(index) {
             Ok(Some(v)) => Ok(serde_json::Value::Number(v.into())),
             Ok(None) => Ok(serde_json::Value::Null),
             Err(e) => Err(format!("Failed to decode INT2 column '{col_name}': {e}")),
         },
-        "INT4" => match row.try_get::<Option<i32>, _>(col_name) {
+        ResultType::Int4 => match row.try_get::<Option<i32>, _>(index) {
             Ok(Some(v)) => Ok(serde_json::Value::Number(v.into())),
             Ok(None) => Ok(serde_json::Value::Null),
             Err(e) => Err(format!("Failed to decode INT4 column '{col_name}': {e}")),
         },
-        "INT8" => match row.try_get::<Option<i64>, _>(col_name) {
+        ResultType::Int8 => match row.try_get::<Option<i64>, _>(index) {
             Ok(Some(v)) => Ok(serde_json::Value::Number(v.into())),
             Ok(None) => Ok(serde_json::Value::Null),
             Err(e) => Err(format!("Failed to decode INT8 column '{col_name}': {e}")),
         },
-        "FLOAT4" => match row.try_get::<Option<f32>, _>(col_name) {
+        ResultType::Float4 => match row.try_get::<Option<f32>, _>(index) {
             Ok(Some(v)) => {
                 if v.is_nan() || v.is_infinite() {
                     Ok(serde_json::Value::Null)
@@ -143,7 +201,7 @@ fn decode_column(
             Ok(None) => Ok(serde_json::Value::Null),
             Err(e) => Err(format!("Failed to decode FLOAT4 column '{col_name}': {e}")),
         },
-        "FLOAT8" => match row.try_get::<Option<f64>, _>(col_name) {
+        ResultType::Float8 => match row.try_get::<Option<f64>, _>(index) {
             Ok(Some(v)) => {
                 if v.is_nan() || v.is_infinite() {
                     Ok(serde_json::Value::Null)
@@ -158,57 +216,82 @@ fn decode_column(
             Ok(None) => Ok(serde_json::Value::Null),
             Err(e) => Err(format!("Failed to decode FLOAT8 column '{col_name}': {e}")),
         },
-        "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" => {
-            match row.try_get::<Option<String>, _>(col_name) {
-                Ok(Some(v)) => Ok(serde_json::Value::String(v)),
-                Ok(None) => Ok(serde_json::Value::Null),
-                Err(e) => Err(format!("Failed to decode text column '{col_name}': {e}")),
-            }
-        }
-        "NUMERIC" => match row.try_get::<Option<bigdecimal::BigDecimal>, _>(col_name) {
-            Ok(Some(v)) => Ok(serde_json::Value::String(v.to_string())),
+        ResultType::Text => match row.try_get::<Option<String>, _>(index) {
+            Ok(Some(v)) => Ok(serde_json::Value::String(v)),
             Ok(None) => Ok(serde_json::Value::Null),
-            Err(e) => Err(format!("Failed to decode NUMERIC column '{col_name}': {e}")),
+            Err(e) => Err(format!("Failed to decode text column '{col_name}': {e}")),
         },
-        "UUID" => match row.try_get::<Option<uuid::Uuid>, _>(col_name) {
+        ResultType::Numeric => {
+            let raw = row.try_get_raw(index).map_err(decode_error)?;
+            if raw.is_null() {
+                return Ok(serde_json::Value::Null);
+            }
+            if raw.format() == sqlx::postgres::PgValueFormat::Binary {
+                let bytes = raw.as_bytes().map_err(|e| e.to_string())?;
+                if let Some(special) = special_numeric(bytes) {
+                    return Ok(special.into());
+                }
+            }
+            let value = row
+                .try_get::<bigdecimal::BigDecimal, _>(index)
+                .map_err(decode_error)?;
+            Ok(serde_json::Value::String(value.to_string()))
+        }
+        ResultType::Uuid => match row.try_get::<Option<uuid::Uuid>, _>(index) {
             Ok(Some(v)) => Ok(serde_json::Value::String(v.to_string())),
             Ok(None) => Ok(serde_json::Value::Null),
             Err(e) => Err(format!("Failed to decode UUID column '{col_name}': {e}")),
         },
-        "TIMESTAMPTZ" => match row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(col_name) {
-            Ok(Some(v)) => Ok(serde_json::Value::String(v.to_rfc3339())),
-            Ok(None) => Ok(serde_json::Value::Null),
-            Err(e) => Err(format!(
-                "Failed to decode TIMESTAMPTZ column '{col_name}': {e}"
-            )),
-        },
-        "TIMESTAMP" => match row.try_get::<Option<chrono::NaiveDateTime>, _>(col_name) {
-            Ok(Some(v)) => Ok(serde_json::Value::String(
-                v.format("%Y-%m-%dT%H:%M:%S%.f").to_string(),
-            )),
-            Ok(None) => Ok(serde_json::Value::Null),
-            Err(e) => Err(format!(
-                "Failed to decode TIMESTAMP column '{col_name}': {e}"
-            )),
-        },
-        "DATE" => match row.try_get::<Option<chrono::NaiveDate>, _>(col_name) {
-            Ok(Some(v)) => Ok(serde_json::Value::String(v.to_string())),
-            Ok(None) => Ok(serde_json::Value::Null),
-            Err(e) => Err(format!("Failed to decode DATE column '{col_name}': {e}")),
-        },
-        "JSONB" | "JSON" => match row.try_get::<Option<serde_json::Value>, _>(col_name) {
+        // Prepared statements return binary offsets from 2000-01-01. SQLx's
+        // chrono decoders add these to the epoch even for the infinity sentinels.
+        kind @ (ResultType::TimestampTz | ResultType::Timestamp) => {
+            let micros = match row
+                .try_get_unchecked::<Option<i64>, _>(index)
+                .map_err(decode_error)?
+            {
+                None => return Ok(serde_json::Value::Null),
+                Some(i64::MIN) => return Ok("-infinity".into()),
+                Some(i64::MAX) => return Ok("infinity".into()),
+                Some(value) => value,
+            };
+            let date_time = chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .checked_add_signed(chrono::TimeDelta::microseconds(micros))
+                .ok_or_else(|| format!("{type_name} column '{col_name}' is out of range"))?;
+            Ok(serde_json::Value::String(
+                if matches!(kind, ResultType::TimestampTz) {
+                    date_time.and_utc().to_rfc3339()
+                } else {
+                    date_time.format("%Y-%m-%dT%H:%M:%S%.f").to_string()
+                },
+            ))
+        }
+        ResultType::Date => {
+            let days = match row
+                .try_get_unchecked::<Option<i32>, _>(index)
+                .map_err(decode_error)?
+            {
+                None => return Ok(serde_json::Value::Null),
+                Some(i32::MIN) => return Ok("-infinity".into()),
+                Some(i32::MAX) => return Ok("infinity".into()),
+                Some(value) => value,
+            };
+            let date = chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
+                .unwrap()
+                .checked_add_signed(chrono::TimeDelta::days(i64::from(days)))
+                .ok_or_else(|| format!("DATE column '{col_name}' is out of range"))?;
+            Ok(serde_json::Value::String(date.to_string()))
+        }
+        ResultType::Json => match row.try_get::<Option<serde_json::Value>, _>(index) {
             Ok(Some(v)) => Ok(v),
             Ok(None) => Ok(serde_json::Value::Null),
             Err(e) => Err(format!("Failed to decode JSON column '{col_name}': {e}")),
         },
         // VOID-returning functions (e.g. pg_sleep, perform_*) have no meaningful
         // value; represent them as JSON null.
-        "VOID" => Ok(serde_json::Value::Null),
-        other => Err(format!(
-            "Unsupported column type '{other}' for column '{col_name}'. \
-             Supported types: bool, int2, int4, int8, float4, float8, \
-             text, varchar, numeric, uuid, timestamptz, timestamp, date, jsonb, json, void."
-        )),
+        ResultType::Void => Ok(serde_json::Value::Null),
     }
 }
 
@@ -283,6 +366,34 @@ async fn execute_query(
     // user via df.sql() and executes under their own role via connect_as_user().
     // This is equivalent to the user running SQL directly.
     // See docs/spec-security-model.md §4 for the full threat model.
+    // Inspect the prepared statement before Bind/Execute. An unsupported
+    // RETURNING column discovered while reading rows is too late to stop DML.
+    let statement = conn.prepare(query).await.map_err(|e| {
+        let message = format!("SQL execution failed: {e}");
+        ctx.trace_info(&message);
+        message
+    })?;
+    // Bare $name reads the first key. Keep each label's original position,
+    // but decode only its last value, as name-based lookup did.
+    let mut labels = HashMap::with_capacity(statement.columns().len());
+    let mut ordinals = Vec::with_capacity(statement.columns().len());
+    for column in statement.columns() {
+        let kind = result_type(column)?;
+        let (previous, slot) = *labels
+            .entry(column.name())
+            .or_insert((kind, ordinals.len()));
+        if previous != kind {
+            return Err(format!(
+                "Duplicate result column label '{}' has incompatible types. Use distinct aliases in SELECT or RETURNING.",
+                column.name()
+            ));
+        }
+        if slot == ordinals.len() {
+            ordinals.push(column.ordinal());
+        } else {
+            ordinals[slot] = column.ordinal();
+        }
+    }
     match sqlx::query(query).fetch_all(conn).await {
         Ok(rows) => {
             let mut result_rows: Vec<serde_json::Value> = Vec::new();
@@ -290,7 +401,8 @@ async fn execute_query(
                 let columns = row.columns();
                 let mut row_obj = serde_json::Map::new();
 
-                for col in columns {
+                for &ordinal in &ordinals {
+                    let col = &columns[ordinal];
                     let col_name = col.name().to_string();
                     let value = decode_column(row, col)?;
                     row_obj.insert(col_name, value);
