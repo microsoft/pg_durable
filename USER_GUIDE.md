@@ -971,10 +971,11 @@ verbatim in a JSON envelope. pg_durable base64-encodes it and sets `"encoding": 
 {"status": 200, "body": "SUQzBAAAAAAA…", "encoding": "base64", "ok": true}
 ```
 
-A body is treated as text when the `Content-Type` is missing, `text/*`, a `+json` / `+xml`
-/ `+yaml` type, or one of the common application types (`application/json`,
-`application/xml`, `application/yaml`, `application/x-www-form-urlencoded`, and friends).
-Everything else is base64.
+For `text/*`, common text types such as `application/json`, and types ending
+in `+json`, `+xml` or `+yaml`, pg_durable decodes the body as text. If the
+decoded text contains U+0000, the response keeps its status and headers but
+returns the original body bytes as base64. For other or missing content
+types, the body is text only if it is valid UTF-8 without U+0000.
 
 To store the raw bytes, decode on the way in:
 

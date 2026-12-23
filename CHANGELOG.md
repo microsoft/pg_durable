@@ -31,6 +31,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 - **JSON results (#456):** SQL steps now fail explicitly if a `json` key
   or string contains U+0000. When a previously recorded result contains
   U+0000, the worker saves the terminal node status without the result.
+- **HTTP responses (#456):** If a response declared as text decodes to a
+  string containing U+0000, the inline response now preserves the original
+  bytes as base64 along with the status and headers.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
