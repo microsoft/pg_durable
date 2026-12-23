@@ -1432,7 +1432,7 @@ async fn reconcile_terminal_instances(
     // created_at is transaction start, not proof of identity. Require the
     // recorded graph root or, before a graph load, the submitting transaction
     // on the untouched row. An old or ambiguous match must stay untouched.
-    sqlx::query(
+    let repaired: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
         "WITH repairs AS (
              SELECT d.id, s.status, s.completed_at
              FROM ROWS FROM (
@@ -1453,7 +1453,8 @@ async fn reconcile_terminal_instances(
          )
          UPDATE df.instances d
          SET status = r.status, updated_at = pg_catalog.now(), completed_at = r.completed_at
-         FROM repairs r WHERE d.id OPERATOR(pg_catalog.=) r.id",
+         FROM repairs r WHERE d.id OPERATOR(pg_catalog.=) r.id
+         RETURNING d.id, d.status, r.completed_at",
     )
     .bind(&local_ids)
     .bind(&statuses)
@@ -1461,9 +1462,13 @@ async fn reconcile_terminal_instances(
     .bind(&completed)
     .bind(&roots)
     .bind(&xids)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
-    tx.commit().await
+    tx.commit().await?;
+    for (id, status, completed_at) in repaired {
+        log!("pg_durable: repaired instance {prefix}{id}: status={status}, engine_completed_at={completed_at}");
+    }
+    Ok(())
 }
 
 async fn reconcile_control_statuses(
@@ -3115,7 +3120,8 @@ mod tests {
                 let mut cursor = None;
                 reconcile_terminal_instances(&pool,&pool,"repair_engine",None,&mut cursor).await.unwrap();
                 let done: Vec<String> = sqlx::query_scalar(
-                    "SELECT id FROM df.instances WHERE status='completed' AND completed_at IS NOT NULL",
+                    "SELECT d.id FROM df.instances d JOIN repair_engine.executions e ON e.instance_id=d.id
+                     WHERE d.status='completed' AND d.completed_at=e.completed_at",
                 ).fetch_all(&pool).await.unwrap();
                 assert_eq!(done, vec!["00000004"]);
                 let poisoned: String = sqlx::query_scalar(

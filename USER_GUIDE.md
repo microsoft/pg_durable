@@ -2587,8 +2587,14 @@ worker runs a **best-effort reconciliation pass**:
   older histories without that evidence. A cancellation before graph loading
   can leave a start made inside a savepoint pending if the cancellation
   transaction rolls back. The worker skips locked rows until a later
-  pass and never overwrites a terminal status. It restores the status and
-  `completed_at`, but does not rerun steps or recreate missing results.
+  pass and never overwrites a terminal status. It does not rerun steps or
+  recreate missing results. Each repair logs the instance ID, status and
+  engine completion time at `LOG` level.
+
+  Repair restores the engine's `completed_at`; it does not restart the
+  retention window. If that time is already more than
+  `pg_durable.retention_days` ago, the next retention pass removes the
+  repaired row. A client polling less often may miss the terminal status.
 - **Removes expired terminal instances.** Old **terminal** instances (status
   `completed`, `failed`, or `cancelled`) and their `df.nodes` rows are deleted,
     along with their engine records. Retention does not remove running or pending
