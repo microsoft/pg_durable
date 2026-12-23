@@ -315,8 +315,12 @@ eventual cleanup, not an admission fence.
 ### Transient Graph Admission
 
 The transaction-aware graph activity preserves routing error classification.
-Connection/resource waits, temporary disabled connections and retryable database
-errors feed the existing typed `retry` response and bounded orchestration backoff.
+If no shared origin connection permit is available, the probe immediately
+returns `in_progress`. The orchestration's durable timer handles the wait
+without holding a worker slot or spending a failure retry. Other activities
+and maintenance retain their 30-second admission timeout.
+Once admitted, connection failures, temporarily disabled connections and
+retryable database errors still use `retry` and bounded orchestration backoff.
 Confirmed missing/replaced installations and malformed identities remain permanent
 errors. Other activities retain their existing error handling; no activity name,
 recorded input shape or SQL API changes are required.
