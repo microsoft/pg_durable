@@ -1920,6 +1920,12 @@ workflow can still finish before delivery. `OK` does not confirm consumption.
 The signal is enqueued separately: rolling back the caller's transaction
 does not retract it.
 
+If one statement signals several instances, the first `55000` stops the
+statement. Earlier sends stay enqueued and later instances get nothing.
+Retrying the whole statement can send duplicates. Send each signal in its
+own transaction, or catch `object_not_in_prerequisite_state` per instance
+in PL/pgSQL.
+
 **Parameters:**
 - `instance_id` - The durable function instance ID (required)
 - `signal_name` - Name of the signal (must match what the instance is waiting for)
