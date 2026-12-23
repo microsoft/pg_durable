@@ -3071,7 +3071,7 @@ Upgrades preserve existing `PUBLIC` grants. Check which version of pg_durable
 was first installed in the database:
 
 - Databases upgraded from 0.1.1 retain schema and table privileges and
-  `EXECUTE` on `df.http()`.
+  `EXECUTE` on `df.http()` and `df.metrics()`.
 - Databases created with 0.2.2 or 0.2.3 retain `PUBLIC EXECUTE` on
   `df.metrics()`. Any role with `USAGE` on schema `df` can then read
   engine-wide totals, even after an upgrade.
