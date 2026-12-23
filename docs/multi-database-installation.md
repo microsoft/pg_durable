@@ -298,9 +298,11 @@ in one statement. For a satellite the worker takes a repeatable-read
 snapshot of local metadata before reading engine activity, so a concurrent
 submission cannot displace history even if cancelled immediately.
 
-The ranking statement gets up to 30 seconds in control and 10 seconds
-within a satellite's 15-second operation deadline. Ordinary page queries
-retain their shorter timeout. Each page compares timestamps and IDs with
+The ranking statement gets up to 30 seconds in control. A satellite shares
+the first 10 seconds of its 15-second slice between connection setup,
+activity lookup and ranking. The worker shortens the ranking timeout as
+that budget runs down, leaving time to check age alone. Ordinary page
+queries retain their usual timeout. Each page compares timestamps and IDs with
 the saved cutoffs before limiting the result to 500 satellite candidates.
 The worker reads satellite pages without row locks, then locks and checks
 each row version separately. A concurrent change defers only that row.

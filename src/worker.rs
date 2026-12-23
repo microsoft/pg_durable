@@ -17,6 +17,7 @@ use std::time::Duration;
 use duroxide::runtime;
 use duroxide::{Client, InstanceFilter};
 use duroxide_pg::PostgresProvider;
+use tokio::time::Instant;
 use tracing_subscriber::EnvFilter;
 
 use crate::origin::{Origin, Router};
@@ -1088,14 +1089,14 @@ async fn check_epoch_sentinel(pool: &sqlx::PgPool, epoch_id: &str) -> bool {
 #[derive(Clone, Copy)]
 enum ActiveRoots<'a> {
     Control(&'a str),
-    Satellite(u32, &'a [String]),
+    Satellite(u32, &'a [String], Instant),
 }
 
 impl std::fmt::Display for ActiveRoots<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Control(_) => f.write_str("control"),
-            Self::Satellite(oid, _) => write!(f, "origin database {oid}"),
+            Self::Satellite(oid, ..) => write!(f, "origin database {oid}"),
         }
     }
 }
@@ -1117,14 +1118,31 @@ fn busy_engine_roots(schema: &str) -> String {
     )
 }
 
+async fn set_retention_timeout(
+    connection: &mut sqlx::PgConnection,
+    timeout: Duration,
+) -> Result<(), sqlx::Error> {
+    // PostgreSQL interprets zero as no deadline.
+    sqlx::query("SELECT pg_catalog.set_config('statement_timeout', $1, true)")
+        .bind(format!("{}ms", timeout.as_millis().max(1)))
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
 /// Never use a partial list of active roots to compute the cutoffs.
 async fn satellite_active_roots(
     pool: &sqlx::PgPool,
     schema: &str,
     origin: &Origin,
+    rank_by: Instant,
 ) -> Result<Option<Vec<String>>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     crate::origin::configure_metadata_transaction(&mut tx).await?;
+    let remaining = rank_by.saturating_duration_since(Instant::now());
+    if remaining < Duration::from_secs(5) {
+        set_retention_timeout(&mut tx, remaining).await?;
+    }
     let result = sqlx::query_scalar(&format!(
         "SELECT DISTINCT pg_catalog.right(root, 8) FROM ({}) busy
          WHERE root OPERATOR(pg_catalog.~~) $1 LIMIT $2",
@@ -1170,14 +1188,13 @@ async fn retention_boundary(
 ) -> Result<RetentionBoundary, sqlx::Error> {
     if let Some(active) = active {
         let mut savepoint = sqlx::Acquire::begin(&mut *tx).await?;
-        // Only the once-per-scan statement gets extra time. Leave room for
-        // the age fallback within the satellite's 15-second slice.
-        sqlx::query(match active {
-            ActiveRoots::Control(_) => "SET LOCAL statement_timeout = '30s'",
-            ActiveRoots::Satellite(..) => "SET LOCAL statement_timeout = '10s'",
-        })
-        .execute(&mut *savepoint)
-        .await?;
+        let timeout = match active {
+            ActiveRoots::Control(_) => Duration::from_secs(30),
+            ActiveRoots::Satellite(_, _, rank_by) => {
+                rank_by.saturating_duration_since(Instant::now())
+            }
+        };
+        set_retention_timeout(&mut savepoint, timeout).await?;
         let result = rank_history(
             &mut savepoint,
             retention_days,
@@ -1291,7 +1308,7 @@ async fn rank_history(
         .bind(per_role)
         .bind(per_database)
         .bind(RETENTION_MAX_ROLE_KEYS);
-    if let ActiveRoots::Satellite(_, ids) = active {
+    if let ActiveRoots::Satellite(_, ids, _) = active {
         query = query.bind(ids);
     }
     query.fetch_optional(&mut **tx).await
@@ -1437,7 +1454,11 @@ pub(crate) async fn delete_expired_instances_transaction(
         retention_days,
         max_keep,
         RETENTION_PER_DATABASE,
-        Some(ActiveRoots::Satellite(0, &[])),
+        Some(ActiveRoots::Satellite(
+            0,
+            &[],
+            Instant::now() + Duration::from_secs(10),
+        )),
     )
     .await?;
     let ids: Vec<String> = retention_candidates(tx, &boundary, None, None, true)
@@ -1771,11 +1792,22 @@ async fn sweep_registered_origins(
             installation_id,
         };
         let previous_id = cursor.after_id.clone();
-        let result = tokio::time::timeout(ORIGIN_OPERATION_TIMEOUT, async {
+        // Reserve the last five seconds for age selection and retirement.
+        // Connection setup and activity lookup also consume the ranking budget.
+        let deadline = Instant::now() + ORIGIN_OPERATION_TIMEOUT;
+        let rank_by = deadline - Duration::from_secs(5);
+        let result = tokio::time::timeout_at(deadline, async {
             let route = router.connect(&origin).await?;
-            let result =
-                retire_origin_instances(&route.pool, pool, schema, &origin, retention_days, cursor)
-                    .await;
+            let result = retire_origin_instances(
+                &route.pool,
+                pool,
+                schema,
+                &origin,
+                retention_days,
+                cursor,
+                rank_by,
+            )
+            .await;
             route.close().await;
             result
         })
@@ -1797,11 +1829,19 @@ async fn retire_origin_instances(
     origin: &Origin,
     retention_days: i32,
     cursor: &mut OriginRetentionCursor,
+    rank_by: Instant,
 ) -> Result<(), String> {
-    let candidates =
-        satellite_retention_candidates(pool, control, schema, origin, retention_days, cursor)
-            .await
-            .map_err(|error| error.to_string())?;
+    let candidates = satellite_retention_candidates(
+        pool,
+        control,
+        schema,
+        origin,
+        retention_days,
+        cursor,
+        rank_by,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let full_page = candidates.len() == ORIGIN_RETENTION_PAGE as usize;
     retire_origin_candidates(candidates, &mut cursor.after_id, |candidate| async move {
         let engine_id = origin.engine_id(&candidate.id);
@@ -1867,6 +1907,7 @@ async fn satellite_retention_candidates(
     origin: &Origin,
     retention_days: i32,
     cursor: &mut OriginRetentionCursor,
+    rank_by: Instant,
 ) -> Result<Vec<OriginRetentionCandidate>, sqlx::Error> {
     // Attest before BEGIN so the first snapshot is taken under the metadata locks.
     let mut connection = pool.acquire().await?;
@@ -1888,7 +1929,18 @@ async fn satellite_retention_candidates(
         None => {
             // Starts commit their enqueue before their local row can commit.
             // Pin the satellite row set first so a later start cannot count.
-            let active = satellite_active_roots(control, schema, origin).await?;
+            let active = match tokio::time::timeout_at(
+                rank_by,
+                satellite_active_roots(control, schema, origin, rank_by),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    log!("pg_durable: retention activity deadline for {origin:?} reached; checking age only");
+                    None
+                }
+            };
             let boundary = retention_boundary(
                 &mut tx,
                 retention_days,
@@ -1896,7 +1948,7 @@ async fn satellite_retention_candidates(
                 RETENTION_PER_DATABASE,
                 active
                     .as_deref()
-                    .map(|ids| ActiveRoots::Satellite(origin.database_oid, ids)),
+                    .map(|ids| ActiveRoots::Satellite(origin.database_oid, ids, rank_by)),
             )
             .await?;
             cursor.boundary.insert(boundary)
@@ -3120,7 +3172,7 @@ mod tests {
                  FROM generate_series(1,11000) n",
             ).execute(&mut *tx).await.unwrap();
             // Retained rows must not consume the candidate budget.
-            let satellite = Some(ActiveRoots::Satellite(42, &[]));
+            let satellite = Some(ActiveRoots::Satellite(42, &[],Instant::now()+Duration::from_secs(10)));
             let boundary = retention_boundary(&mut tx,30,10000,100000,satellite).await.unwrap();
             let page = retention_candidates(&mut tx,&boundary,None,Some(1000),false).await.unwrap();
             assert_eq!(page.len(),1000);
@@ -3247,7 +3299,8 @@ mod tests {
                 let mut snapshot = pool.begin().await.unwrap();
                 sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                     .execute(&mut *snapshot).await.unwrap();
-                let boundary = retention_boundary(&mut snapshot,30,10000,100000,Some(ActiveRoots::Satellite(42,&[]))).await.unwrap();
+                let satellite = ActiveRoots::Satellite(42,&[],Instant::now()+Duration::from_secs(10));
+                let boundary = retention_boundary(&mut snapshot,30,10000,100000,Some(satellite)).await.unwrap();
                 sqlx::query("UPDATE df.instances SET updated_at=now() WHERE id='000003e9'")
                     .execute(&pool).await.unwrap();
                 let page = retention_candidates(&mut snapshot,&boundary,Some("000003e8"),Some(2),false).await.unwrap();
@@ -3296,6 +3349,21 @@ mod tests {
                 };
                 tokio::join!(fallback, release);
                 blocked.rollback().await.unwrap();
+
+                // Model a satellite whose setup and activity check consumed
+                // most of the ranking budget. A fresh ten-second timeout
+                // would hit the lock timeout instead of falling back to age.
+                let mut late = pool.begin().await.unwrap();
+                crate::origin::configure_metadata_transaction(&mut late).await.unwrap();
+                let mut gate = pool.begin().await.unwrap();
+                sqlx::query("LOCK TABLE df.instances IN ACCESS EXCLUSIVE MODE")
+                    .execute(&mut *gate).await.unwrap();
+                let satellite = ActiveRoots::Satellite(42,&[],Instant::now()+Duration::from_millis(200));
+                let fallback = retention_boundary(&mut late,30,1,1,Some(satellite)).await.unwrap();
+                gate.rollback().await.unwrap();
+                let aged = retention_candidates(&mut late,&fallback,None,Some(1),false).await.unwrap();
+                assert_eq!(aged[0].id,"00000001","the expired row is reachable within this slice");
+                late.rollback().await.unwrap();
 
                 let mut cursor = None;
                 let first = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
@@ -3752,7 +3820,7 @@ mod tests {
                     ('0000000c',current_user::regrole,NULL)
                  ) t(id,owner,age_days)",
             ).execute(&mut *tx).await.unwrap();
-            let satellite = Some(ActiveRoots::Satellite(42, &[]));
+            let satellite = Some(ActiveRoots::Satellite(42, &[],Instant::now()+Duration::from_secs(10)));
             let role_only = retention_boundary(&mut tx,30,2,100,satellite).await.unwrap();
             let page = retention_candidates(&mut tx,&role_only,None,None,false).await.unwrap();
             let ids: Vec<_> = page.iter().map(|row| row.id.as_str()).collect();
