@@ -327,11 +327,15 @@ the worker retries PostgreSQL's refusal when the database has connections
 disabled (`FATAL 55000` from `CheckMyDatabase`). The same SQLSTATE from a
 login trigger or workflow SQL does not trigger this retry.
 Node status writes use the same bound and recheck the installation and
-execution generation on each attempt. Retries stop on activity cancellation.
-The worker checks cancellation again immediately before dispatch, but cannot
-recall a statement or request already sent. The retries never repeat user SQL
+execution generation on each attempt. These retries never repeat user SQL
 or HTTP. Confirmed removal, malformed identities and denied user privileges
 remain permanent errors.
+
+The worker checks a local cancellation token during retries and immediately
+before dispatch, not the engine's current instance status. The runtime signals
+the token on a failed activity lock renewal. With the default renewal interval,
+it can take up to about 25 seconds to notice cancellation. A step can still
+start in that window, and the check cannot recall SQL or HTTP already sent.
 No activity name, recorded input shape or SQL API changes are required.
 
 ### Satellite Drop

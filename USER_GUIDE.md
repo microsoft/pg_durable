@@ -3311,6 +3311,11 @@ These retries do not repeat the workflow's SQL or HTTP request. A persistent
 write failure can still leave `df.result()` unavailable even if the step
 succeeded.
 
+Cancellation is not immediate. The worker checks the activity's cancellation
+token during retries and just before dispatch. The runtime signals the token
+when it cannot renew the activity lock, normally checked every 25 seconds.
+SQL or HTTP can still start in that window after `df.cancel()` returns.
+
 Origin metadata queries have a 1.5-second lock timeout and a 5-second statement
 timeout. These limits bound metadata contention and cancellation cleanup; they
 do not limit user SQL or HTTP duration. Remote control-state probes have 1.5-second
