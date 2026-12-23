@@ -163,7 +163,7 @@ They do not apply provider migrations.
 │                                     schema owned by pg_durable ext?     │
 │                                                  │                      │
 │                  Not owned ──────────────────────┤                      │
-│                  (retry after poll interval)      │                      │
+│                 (retry with backoff, 1 s to 60 s)│                      │
 │                                                  │ Owned                │
 │                                                  ▼                      │
 │                                            [INITIALIZING]               │
@@ -203,6 +203,8 @@ See `src/worker.rs` for the full implementation. The main loop in `run_duroxide_
 1. `wait_for_extension_creation()` polls `pg_extension` via a reusable `sqlx::PgPool` (max 1 connection) every `pg_durable.heartbeat_interval` seconds (default 5).
 2. `capture_extension_epoch()` records `pg_extension.oid` before anything reads the extension's objects. Every step below describes that one epoch (see "Epoch identity" below).
 3. `initialize_duroxide_runtime()` verifies that the control provider schema (`_duroxide` on fresh installs, `duroxide` on legacy installs) belongs to the extension. It releases legacy provider objects from extension ownership and creates a `PostgresProvider` with `ApplyAll` to apply pending migrations. The provider rejects unknown migrations.
+   If initialization fails, the worker waits one second before retrying and
+   doubles the delay after each failure, up to 60 seconds.
 4. Before starting the runtime, the worker writes a **readiness record** in the provider's `_worker_ready` table with the current `WORKER_SCHEMA_VERSION`. This records schema readiness, not worker liveness. After starting the runtime, it tries to write an **epoch sentinel** (`df._worker_epoch`) with a fresh UUID.
 5. `run_until_extension_dropped_or_shutdown()` checks for shutdown every second and checks the installation every `pg_durable.heartbeat_interval` seconds via the shared polling pool.
 
