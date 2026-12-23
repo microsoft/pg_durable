@@ -21,6 +21,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **Signal documentation (#456):** `df.signal()` can return `OK` even
+  when a signal arrives too early and is dropped. The [guide](USER_GUIDE.md#signal-delivery)
+  explains when a single signal can satisfy several parallel waits.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

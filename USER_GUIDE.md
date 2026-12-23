@@ -1902,7 +1902,7 @@ df.wait_for_signal('signal_name', 3600)  -- 1 hour timeout
 
 ### Sending a Signal
 
-Use `df.signal()` to send a signal to a running instance:
+Use `df.signal()` with the ID returned by `df.start()`:
 
 ```sql
 SELECT df.signal('instance_id', 'signal_name', '{"data": "value"}');
@@ -1912,6 +1912,26 @@ SELECT df.signal('instance_id', 'signal_name', '{"data": "value"}');
 - `instance_id` - The durable function instance ID (required)
 - `signal_name` - Name of the signal (must match what the instance is waiting for)
 - `signal_data` - Optional signal payload text (defaults to `'{}'`). Valid JSON is preserved as JSON; other text is delivered as a JSON string.
+
+### Signal Delivery
+
+**`OK` means the engine accepted the signal, not that a wait received it.**
+If the engine processes a signal before the workflow has subscribed to that
+name, it drops the signal. The event can remain in history, but the engine
+does not buffer it for the next wait. Even a
+[signal node marked `running`](#waiting-on-signals) may not be subscribed yet.
+You can also get `OK` for a completed, failed or cancelled instance.
+
+One signal can satisfy **every subscribed parallel branch** waiting for that
+name. Use different names for independent decisions. Delivery to child
+workflows is best effort. After sending to the root, pg_durable forwards
+the signal only to branches it finds running.
+
+If a missed signal matters, use a timeout and check `timed_out`. For a
+decision that must survive an early callback, store it in a table and check
+the table on timeout. If you resend, limit the number of attempts and
+stop when the workflow moves past the wait. Use a unique name for that
+wait: a duplicate can reach a later wait that reuses the name.
 
 ### Signal Result Format
 
@@ -1936,26 +1956,35 @@ If the signal times out:
 
 ### Example: Order Approval Workflow
 
+An expired wait is not a rejection. Check `timed_out` before reading the
+approver's decision.
+
 ```sql
 SELECT df.start(
-    'SELECT id, total FROM orders WHERE id = 1' |=> 'order'
-    ~> df.wait_for_signal('approval', 86400) |=> 'sig'  -- 24h timeout
+    'SELECT id FROM orders WHERE id = 1' |=> 'order'
+    ~> (df.wait_for_signal('approval', 86400) |=> 'sig')  -- 24h timeout
     ~> df.if(
-        'SELECT NOT ($sig::jsonb->>''timed_out'')::boolean 
-            AND ($sig::jsonb->''data''->>''approved'')::boolean',
-        'UPDATE orders SET status = ''approved'' WHERE id = $order.id',
-        'UPDATE orders SET status = ''rejected'' WHERE id = $order.id'
+        'SELECT ($sig::jsonb->>''timed_out'')::boolean',
+        'UPDATE orders SET status = ''expired'' WHERE id = $order.id',
+        df.if(
+            'SELECT ($sig::jsonb->''data''->>''approved'')::boolean',
+            'UPDATE orders SET status = ''approved'' WHERE id = $order.id',
+            'UPDATE orders SET status = ''rejected'' WHERE id = $order.id'
+        )
     ),
     'order-approval'
 );
 
--- Later, approve the order (using the instance ID returned by df.start)
+-- Once the workflow is waiting, use the ID returned by df.start().
 SELECT df.signal('a1b2c3d4', 'approval', '{"approved": true, "approver": "jane@acme.com"}');
 ```
 
 ### Example: Multi-Party Approval
 
-Wait for multiple approvals using `df.join3()`:
+Use distinct signal names so one approval cannot satisfy all three branches.
+This example treats receipt as approval; send a signal only for a positive
+decision. The waits have no timeout, so a missed signal can block the join
+indefinitely.
 
 ```sql
 SELECT df.start(
@@ -1969,15 +1998,18 @@ SELECT df.start(
     'multi-approval'
 );
 
--- Each approver sends their signal independently
-SELECT df.signal('abc123', 'legal_approval', '{"approved": true}');
-SELECT df.signal('abc123', 'tech_approval', '{"approved": true}');
-SELECT df.signal('abc123', 'mgmt_approval', '{"approved": true}');
+-- Send each approval after its branch has subscribed, using the same instance ID.
+SELECT df.signal('a1b2c3d4', 'legal_approval', '{"approved": true}');
+SELECT df.signal('a1b2c3d4', 'tech_approval', '{"approved": true}');
+SELECT df.signal('a1b2c3d4', 'mgmt_approval', '{"approved": true}');
 ```
 
 ### Example: Webhook Callback Pattern
 
-Start a job and wait for external callback:
+A timeout means the wait received no matching signal before its timer fired.
+The callback may have arrived early, with `df.signal()` returning `OK`
+even though the engine dropped the signal before subscription. Record a
+callback timeout rather than marking the external job as failed.
 
 ```sql
 SELECT df.start(
@@ -1986,7 +2018,7 @@ SELECT df.start(
     ~> df.if(
         'SELECT NOT ($result::jsonb->>''timed_out'')::boolean',
         'INSERT INTO completed_jobs VALUES ($job, $result)',
-        'INSERT INTO failed_jobs VALUES ($job, ''timeout'')'
+        'INSERT INTO callback_timeouts VALUES ($job, $result)'
     ),
     'webhook-job'
 );
@@ -2428,7 +2460,7 @@ An instance with status `'running'` may be actively processing or blocked waitin
 
 #### Waiting on Signals
 
-To check if an instance has active signal waits:
+To find signal nodes reported as running:
 
 ```sql
 SELECT n.node_id,
@@ -2439,11 +2471,10 @@ WHERE n.node_type = 'SIGNAL'
   AND n.inferred_status = 'running';
 ```
 
-**Key points:**
-- An instance can wait on **multiple signals simultaneously** (e.g., in parallel branches via `&` or `|`)
-- Each row represents one active signal wait
-- `inferred_status = 'running'` means the node is currently waiting (not completed or failed)
-- No rows means the instance is not currently blocked on any signals (it may still be `running` if other nodes are executing)
+Parallel branches can wait for several signals at once. This query is useful
+for diagnosis, **not as a readiness check**. The worker marks a node `running`
+before the engine registers the wait. Sending a signal as soon as the row
+appears can still miss the wait. See [Signal Delivery](#signal-delivery).
 
 #### Waiting on Schedules and Timers
 
@@ -3646,7 +3677,7 @@ WHERE result_name = 'total';
 
 1. **Status is `Failed`?** → Check `df.result()` for the error, then `df.instance_nodes()` to find which node failed
 2. **Status is `Completed` but wrong results?** → Trace variable flow through `df.instance_nodes()`, check each named result
-3. **Status stuck on `Pending` or `Running`?** → Check that the background worker is alive (see "Extension Exists But Workflows Don't Start")
+3. **Status stuck on `Pending` or `Running`?** → Check [worker liveness](#worker-liveness). For a [signal wait](#waiting-on-signals), check the signal name and timing: an early signal can be dropped even if `df.signal()` returned `OK`.
 4. **Variable has unexpected value?** → Check the producing node's `result` column; remember results are JSON objects, not bare values
 5. **Still stuck?** → Check PostgreSQL server logs for lines starting with `pg_durable:` (see below)
 
