@@ -3627,16 +3627,18 @@ mod tests {
     #[pg_test]
     fn test_cancel_terminal_without_worker() {
         let id = crate::dsl::start("SELECT 1", None, None);
-        Spi::run_with_args(
-            "UPDATE df.instances SET status = 'completed' WHERE id = $1",
-            &[id.as_str().into()],
-        )
-        .unwrap();
-        assert_eq!(
-            crate::dsl::cancel(&id, "done"),
-            format!("Instance {id} cancelled: done")
-        );
-        assert_eq!(crate::dsl::status(&id).as_deref(), Some("completed"));
+        for status in ["completed", "failed", "cancelled"] {
+            Spi::run_with_args(
+                "UPDATE df.instances SET status = $2 WHERE id = $1",
+                &[id.as_str().into(), status.into()],
+            )
+            .unwrap();
+            assert_eq!(
+                crate::dsl::cancel(&id, "done"),
+                format!("Instance {id} is already {status}")
+            );
+            assert_eq!(crate::dsl::status(&id).as_deref(), Some(status));
+        }
     }
 
     // ========================================================================

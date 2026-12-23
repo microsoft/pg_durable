@@ -118,6 +118,38 @@ BEGIN
     RAISE NOTICE 'PASSED [normal_start]: df.start() completes normally when the worker is ready';
 END $$;
 
+-- A final status write can win after the initial check but before the
+-- cancelling session takes its row lock.
+UPDATE df.instances SET status = 'running' WHERE id = (SELECT instance_id FROM _ff_state);
+BEGIN;
+UPDATE df.instances SET status = 'completed' WHERE id = (SELECT instance_id FROM _ff_state);
+DO $$
+DECLARE target text := (SELECT instance_id FROM _ff_state);
+BEGIN
+    PERFORM dblink_send_query('cold_cancel', format('SELECT df.cancel(%L)', target));
+    FOR attempt IN 1..300 LOOP
+        PERFORM pg_stat_clear_snapshot();
+        IF EXISTS (SELECT FROM pg_stat_activity WHERE application_name='cold_cancel'
+                   AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: cancellation never waited for finalization';
+END $$;
+COMMIT;
+DO $$
+DECLARE
+    target text := (SELECT instance_id FROM _ff_state);
+    reply text;
+BEGIN
+    SELECT message INTO reply FROM dblink_get_result('cold_cancel') AS result(message text);
+    IF reply IS DISTINCT FROM format('Instance %s is already completed', target)
+       OR df.status(target) IS DISTINCT FROM 'completed' THEN
+        RAISE EXCEPTION 'TEST FAILED: cancellation missed concurrent completion: %', reply;
+    END IF;
+END $$;
+SELECT * FROM dblink_get_result('cold_cancel') AS result(message text);
 DROP TABLE _ff_state;
 
 -- The start is durable in the queue but its first acknowledgement is fenced.

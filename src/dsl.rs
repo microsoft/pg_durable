@@ -1704,55 +1704,71 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
 /// Cancels a running durable function.
 #[pg_extern(schema = "df")]
 pub fn cancel(instance_id: &str, reason: default!(&str, "'Cancelled by user'")) -> String {
-    use crate::client::cancel_durable_function;
+    use crate::client::{cancel_durable_function, CancelOutcome};
 
     // Preserve RLS and terminal no-ops without requiring a ready engine.
     // Recheck under lock after client setup to serialize with finalization.
-    let active = |lock: &str| {
-        Spi::get_one_with_args::<bool>(
+    let terminal_status = |lock: &str| {
+        let status = Spi::get_one_with_args::<String>(
             &format!(
-                "SELECT (SELECT NOT COALESCE(status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled']), false)
+                "SELECT (SELECT COALESCE(status, '')
                          FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1 {lock})"
             ),
             &[instance_id.into()],
         )
         .unwrap_or_else(|e| pgrx::error!("Failed to check instance for cancellation: {e}"))
-        .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {instance_id}"))
+        .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {instance_id}"));
+        matches!(status.as_str(), "completed" | "failed" | "cancelled").then_some(status)
     };
 
-    if active("") {
-        Spi::connect_mut(|client| {
-            let mut update = None;
-            let mark_cancelled = cancel_durable_function(instance_id, reason, || {
+    Spi::connect_mut(|client| {
+        let mut update = None;
+        let outcome = if let Some(status) = terminal_status("") {
+            CancelOutcome::AlreadyTerminal(status)
+        } else {
+            cancel_durable_function(instance_id, reason, || {
                 // FOR NO KEY UPDATE only takes ROW SHARE. Preparing the write first
                 // acquires ROW EXCLUSIVE before the row lock and engine request,
                 // without requiring table-level privileges.
                 update = Some(
-                    client.prepare_mut(
-                        c"UPDATE df.instances SET status = 'cancelled', updated_at = pg_catalog.now()
+                    client
+                        .prepare_mut(
+                            c"UPDATE df.instances SET status = $2, updated_at = pg_catalog.now()
                           WHERE id OPERATOR(pg_catalog.=) $1
-                          RETURNING status OPERATOR(pg_catalog.=) 'cancelled'",
-                        &[pg_sys::TEXTOID.into()],
-                    )
-                    .unwrap_or_else(|e| pgrx::error!("Failed to prepare instance status update: {e}")),
+                          RETURNING status OPERATOR(pg_catalog.=) $2",
+                            &[pg_sys::TEXTOID.into(), pg_sys::TEXTOID.into()],
+                        )
+                        .unwrap_or_else(|e| {
+                            pgrx::error!("Failed to prepare instance status update: {e}")
+                        }),
                 );
-                active("FOR NO KEY UPDATE")
+                terminal_status("FOR NO KEY UPDATE")
             })
-            .unwrap_or_else(|e| pgrx::error!("Failed to cancel: {e}"));
-            if mark_cancelled {
-                let plan = update.expect("cancellation requires a prepared status update");
-                let updated = client
-                    .update(plan, Some(1), &[instance_id.into()])
-                    .and_then(|rows| rows.first().get_one::<bool>())
-                    .unwrap_or_else(|e| pgrx::error!("Failed to update instance status: {e}"));
-                if updated != Some(true) {
-                    pgrx::error!("Failed to mark instance {instance_id} cancelled");
-                }
+            .unwrap_or_else(|e| pgrx::error!("Failed to cancel: {e}"))
+        };
+        let (status, message) = match outcome {
+            CancelOutcome::AlreadyTerminal(status) => {
+                return format!("Instance {instance_id} is already {status}");
             }
-        });
-    }
-
-    format!("Instance {instance_id} cancelled: {reason}")
+            CancelOutcome::Completed => (
+                "completed",
+                format!("Instance {instance_id} had already completed"),
+            ),
+            CancelOutcome::Cancelled => (
+                "cancelled",
+                format!("Instance {instance_id} cancelled: {reason}"),
+            ),
+        };
+        let plan = update.expect("cancellation requires a prepared status update");
+        let updated = client
+            .update(plan, Some(1), &[instance_id.into(), status.into()])
+            .and_then(|rows| rows.first().get_one::<bool>())
+            .unwrap_or_else(|e| pgrx::error!("Failed to update instance status: {e}"));
+        if updated != Some(true) {
+            pgrx::error!("Failed to mark instance {instance_id} {status}");
+        }
+        message
+    })
 }
 
 /// Gets the status of a durable function instance.

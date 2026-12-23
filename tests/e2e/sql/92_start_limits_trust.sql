@@ -31,6 +31,7 @@ DECLARE
     mode TEXT;
     forged_status TEXT;
     engine_status TEXT;
+    cancel_result TEXT;
     victim_oid OID := 'quota_trust_user'::regrole;
 BEGIN
     PERFORM dblink_connect('quota_trust_user', base_conn || ' user=quota_trust_user');
@@ -198,16 +199,17 @@ BEGIN
         IF engine_status <> 'Completed' THEN
             RAISE EXCEPTION 'TEST FAILED: capacity did not recover after cancellation';
         END IF;
-        PERFORM dblink_exec('quota_trust_user', format(
-            'UPDATE df.instances SET status = ''running'' WHERE id = %L', replacement));
-        PERFORM * FROM dblink('quota_trust_user',
-            format('SELECT df.cancel(%L)', replacement)) AS cancelled(message TEXT);
-        IF (SELECT status FROM dblink('quota_trust_user',
-            format('SELECT df.status(%L)', replacement)) AS local_row(status text)) IS DISTINCT FROM 'running' THEN
-            RAISE EXCEPTION 'TEST FAILED: cancellation relabelled an engine completion';
-        END IF;
-        PERFORM dblink_exec('quota_trust_user', format(
-            'UPDATE df.instances SET status = ''completed'' WHERE id = %L', replacement));
+        FOREACH forged_status IN ARRAY ARRAY['pending', 'running'] LOOP
+            PERFORM dblink_exec('quota_trust_user', format(
+                'UPDATE df.instances SET status = %L WHERE id = %L', forged_status, replacement));
+            SELECT message INTO cancel_result FROM dblink('quota_trust_user',
+                format('SELECT df.cancel(%L)', replacement)) AS cancelled(message TEXT);
+            IF cancel_result IS DISTINCT FROM format('Instance %s had already completed', replacement)
+               OR (SELECT status FROM dblink('quota_trust_user',
+                  format('SELECT df.status(%L)', replacement)) AS local_row(status text)) IS DISTINCT FROM 'completed' THEN
+                RAISE EXCEPTION 'TEST FAILED: cancellation did not restore engine completion: %', cancel_result;
+            END IF;
+        END LOOP;
     END LOOP;
     PERFORM dblink_disconnect('quota_trust_user');
     PERFORM dblink_disconnect('quota_trust_attacker');
