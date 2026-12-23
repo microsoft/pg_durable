@@ -365,72 +365,131 @@ fn signal_input(event: &str, root: bool) -> Option<SignalInput> {
     serde_json::from_str(&input).ok()
 }
 
-async fn signal_recipients(
-    backend: &BackendClient,
-    root_instance_id: &str,
-    signal_name: &str,
-) -> Result<Vec<SignalRecipient>, String> {
-    let tree = backend
-        .client
-        .get_instance_tree(root_instance_id)
-        .await
-        .map_err(|e| format!("Failed to inspect signal recipients: {e}"))?;
-    let schema = backend.control.schema;
-    let pool = backend.provider.pool();
-    // Event 1 is OrchestrationStarted in each duroxide execution. Do not
-    // consult mutable df.nodes or read an entire history for every child.
-    // A child between loop generations still owns its mailbox.
-    let lookup = format!(
+async fn recorded_signal_graph(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    instance: &str,
+    root: bool,
+) -> Result<(Option<FunctionGraph>, Option<String>), String> {
+    // Event 1 is OrchestrationStarted in each duroxide execution.
+    let current: Option<(i64, String)> = sqlx::query_as(&format!(
         "SELECT i.current_execution_id, h.event_data
          FROM {schema}.instances i
-         LEFT JOIN {schema}.executions e
-           ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
-          AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
-         LEFT JOIN {schema}.history h
+         JOIN {schema}.history h
            ON h.instance_id OPERATOR(pg_catalog.=) i.instance_id
           AND h.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
           AND h.event_id OPERATOR(pg_catalog.=) 1
-         WHERE i.instance_id OPERATOR(pg_catalog.=) $1
-           AND ($2 OR e.status IS NULL OR pg_catalog.lower(e.status)
-                OPERATOR(pg_catalog.=) ANY (ARRAY['running', 'continuedasnew']::pg_catalog.text[]))"
-    );
+         WHERE i.instance_id OPERATOR(pg_catalog.=) $1"
+    ))
+    .bind(instance)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Failed to inspect signal recipient {instance}: {e}"))?;
+    let Some((execution, event)) = current else {
+        return Ok((None, None));
+    };
+    let Some(input) = signal_input(&event, root) else {
+        return Ok((None, None));
+    };
+    let snapshot = match input.graph {
+        None if root => loaded_signal_graph(pool, schema, instance, execution).await?,
+        graph => graph,
+    };
+    Ok((
+        snapshot.and_then(|s| serde_json::from_str(&s).ok()),
+        input.node_id,
+    ))
+}
+
+fn inherited_signal_scope<'a>(
+    graph: &FunctionGraph,
+    root: &str,
+    parent: &str,
+    instance: &'a str,
+) -> Option<&'a str> {
+    let lineage = crate::node_status::InstanceLineage::parse(instance)?;
+    if instance.split_once("::")?.0 != root
+        || lineage.parent()?.0 != parent
+        || lineage
+            .generations()
+            .iter()
+            .any(|&generation| generation <= 0)
+    {
+        return None;
+    }
+    let node = *lineage.node_ids().last()?;
+    graph.nodes.contains_key(node).then_some(node)
+}
+
+async fn signal_recipients(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    root_instance_id: &str,
+    signal_name: &str,
+) -> Result<Vec<SignalRecipient>, String> {
+    let (root_graph, _) = recorded_signal_graph(pool, schema, root_instance_id, true).await?;
     let mut recipients = Vec::new();
-    for instance in tree.all_ids {
-        let root = instance == root_instance_id;
-        let current: Option<(i64, Option<String>)> = sqlx::query_as(&lookup)
-            .bind(&instance)
-            .bind(root)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| format!("Failed to inspect signal recipient {instance}: {e}"))?;
-        if !root && current.is_none() {
-            continue;
-        }
-        let (execution, start) = current.unwrap_or_default();
-        let mut delivery = None;
-        if let Some(input) = start.as_deref().and_then(|event| signal_input(event, root)) {
-            let snapshot = match input.graph {
-                None if root => loaded_signal_graph(pool, schema, &instance, execution).await?,
-                graph => graph,
-            };
-            if let Some(graph) = snapshot
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<FunctionGraph>(s).ok())
-            {
-                let scope = if root {
-                    Some(graph.root_node_id.as_str())
-                } else {
-                    input.node_id.as_deref()
-                };
-                if scope.and_then(|id| graph.can_wait_for_signal(id, signal_name)) == Some(false) {
-                    continue;
-                }
-                delivery = Some(graph.signal_delivery);
+    let mut consider = |instance: &str, graph: Option<&FunctionGraph>, scope: Option<&str>| {
+        if let (Some(graph), Some(scope)) = (graph, scope) {
+            if graph.can_wait_for_signal(scope, signal_name) == Some(false) {
+                return;
             }
         }
-        recipients.push(SignalRecipient { instance, delivery });
-    }
+        recipients.push(SignalRecipient {
+            instance: instance.to_owned(),
+            delivery: graph.map(|graph| graph.signal_delivery),
+        });
+    };
+    let root = root_graph.as_ref();
+    consider(
+        root_instance_id,
+        root,
+        root.map(|g| g.root_node_id.as_str()),
+    );
 
+    // The handlers registered at duroxide's default version (1.0.0) pass
+    // the immutable graph through build_subtree_input and every restart.
+    // Walk through terminal ancestors too; a live child still owns its mailbox.
+    let children: Vec<(String, String, bool)> = sqlx::query_as(&format!(
+        "WITH RECURSIVE tree(id, parent, inherited, status) AS (
+             SELECT $1::pg_catalog.text, NULL::pg_catalog.text, EXISTS (
+                 SELECT FROM {schema}.instances
+                 WHERE instance_id OPERATOR(pg_catalog.=) $1
+                   AND orchestration_version OPERATOR(pg_catalog.=) $3
+             ), NULL::pg_catalog.text
+             UNION
+             SELECT i.instance_id, i.parent_instance_id,
+                    t.inherited AND e.status IS NOT NULL
+                      AND i.orchestration_name OPERATOR(pg_catalog.=) $2
+                      AND COALESCE(i.orchestration_version OPERATOR(pg_catalog.=) $3, false),
+                    e.status
+             FROM tree t JOIN {schema}.instances i
+               ON i.parent_instance_id OPERATOR(pg_catalog.=) t.id
+             LEFT JOIN {schema}.executions e
+               ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
+              AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+         )
+         SELECT id, parent, inherited FROM tree
+         WHERE parent IS NOT NULL AND (status IS NULL OR pg_catalog.lower(status)
+             OPERATOR(pg_catalog.=) ANY (ARRAY['running', 'continuedasnew']::pg_catalog.text[]))"
+    ))
+    .bind(root_instance_id)
+    .bind(execute_function_graph::SUBTREE_NAME)
+    .bind("1.0.0")
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Failed to inspect signal recipients: {e}"))?;
+    for (instance, parent, inherited) in children {
+        let scope = root
+            .filter(|_| inherited)
+            .and_then(|graph| inherited_signal_scope(graph, root_instance_id, &parent, &instance));
+        if let Some(scope) = scope {
+            consider(&instance, root, Some(scope));
+        } else {
+            let (graph, scope) = recorded_signal_graph(pool, schema, &instance, false).await?;
+            consider(&instance, graph.as_ref(), scope.as_deref());
+        }
+    }
     Ok(recipients)
 }
 
@@ -863,7 +922,13 @@ pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> 
 
     with_backend_client(|backend, rt| {
         rt.block_on(async {
-            let recipients = signal_recipients(backend, &inst_id, event_name).await?;
+            let recipients = signal_recipients(
+                backend.provider.pool(),
+                backend.control.schema,
+                &inst_id,
+                event_name,
+            )
+            .await?;
             enqueue_signal(
                 backend.provider.pool(),
                 backend.control.schema,
@@ -901,6 +966,99 @@ mod tests {
             .unwrap();
         let caller = rt.block_on(crate::origin::metadata_test_connection(&admin, &database));
         (provider, caller)
+    }
+
+    #[pg_test]
+    fn signal_routing_reads_one_snapshot_for_a_wide_join() {
+        const SCHEMA: &str = "signal_tree_test";
+        let (provider, mut caller) = isolated_provider(SCHEMA);
+        let pool = provider.pool();
+        // A balanced JOIN tree with 64 parked leaves, half waiting for "go".
+        let mut ids = vec!["feedface".to_owned()];
+        let mut nodes = serde_json::Map::new();
+        for n in 1..128 {
+            let node_id = format!("{n:08x}");
+            if n > 1 {
+                ids.push(format!("{}::1::{node_id}", ids[n / 2 - 1]));
+            }
+            let node = if n < 64 {
+                serde_json::json!({
+                    "id": node_id, "node_type": "JOIN", "submitted_by": "reader",
+                    "left_node": format!("{:08x}", 2 * n), "right_node": format!("{:08x}", 2 * n + 1)
+                })
+            } else {
+                let name = if n % 2 == 0 { "go" } else { "other" };
+                serde_json::json!({
+                    "id": node_id, "node_type": "SIGNAL", "submitted_by": "reader",
+                    "query": serde_json::json!({"signal_name": name}).to_string()
+                })
+            };
+            nodes.insert(node_id, node);
+        }
+        let graph = serde_json::json!({
+            "instance_id": ids[0], "root_node_id": "00000001", "nodes": nodes,
+            "signal_delivery": "queued"
+        });
+        get_client_runtime().block_on(async {
+            sqlx::query(
+                "INSERT INTO signal_tree_test.instances(instance_id, parent_instance_id,
+                     orchestration_name, orchestration_version, created_at, updated_at)
+                 SELECT id, ($1::text[])[(n/2)::int], CASE WHEN n = 1 THEN $2 ELSE $3 END,
+                        '1.0.0', now(), now() FROM unnest($1::text[]) WITH ORDINALITY t(id, n)",
+            )
+            .bind(&ids)
+            .bind(execute_function_graph::NAME)
+            .bind(execute_function_graph::SUBTREE_NAME)
+            .execute(pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO signal_tree_test.history(instance_id, execution_id, event_id,
+                     event_type, event_data, created_at)
+                 SELECT instance_id, 1, 1, 'Event', json_build_object(
+                     'type', 'OrchestrationStarted', 'name', orchestration_name, 'version', '1.0.0',
+                     'input', json_build_object('node_id', right(instance_id, 8), 'graph', $1::text)::text
+                 )::text, now() FROM signal_tree_test.instances",
+            )
+            .bind(graph.to_string())
+            .execute(pool).await.unwrap();
+            // Count projections of the actual start events, not wall-clock time.
+            sqlx::raw_sql(
+                "INSERT INTO signal_tree_test.executions(instance_id, execution_id, status, started_at)
+                 SELECT instance_id, 1, 'Running', now() FROM signal_tree_test.instances;
+                 ALTER TABLE signal_tree_test.history RENAME TO events;
+                 CREATE SEQUENCE signal_tree_test.reads;
+                 CREATE VIEW signal_tree_test.history AS
+                 SELECT instance_id, execution_id, event_id,
+                        CASE WHEN nextval('signal_tree_test.reads') > 0 THEN event_data END AS event_data
+                 FROM signal_tree_test.events;",
+            ).execute(pool).await.unwrap();
+            let routes = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            let reads: i64 = sqlx::query_scalar("SELECT last_value FROM signal_tree_test.reads")
+                .fetch_one(pool).await.unwrap();
+            assert_eq!(reads, 1);
+            assert_eq!(routes.len(), 32);
+            for id in ids[63..].iter().step_by(2) {
+                assert!(routes.iter().any(|r| &r.instance == id && r.delivery == Some(SignalDelivery::Queued)));
+            }
+
+            // An unfamiliar child must use its own record, or receive both
+            // kinds when that record is missing, even for an unrelated name.
+            sqlx::query("UPDATE signal_tree_test.instances SET orchestration_version = '2.0.0'
+                         WHERE instance_id = $1")
+                .bind(&ids[64]).execute(pool).await.unwrap();
+            let routes = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            assert_eq!(routes.len(), 32);
+            let reads: i64 = sqlx::query_scalar("SELECT last_value FROM signal_tree_test.reads")
+                .fetch_one(pool).await.unwrap();
+            assert_eq!(reads, 3, "second send should read only the root and the unfamiliar child");
+            sqlx::query("DELETE FROM signal_tree_test.events WHERE instance_id = $1")
+                .bind(&ids[64]).execute(pool).await.unwrap();
+            let routes = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            assert!(routes.iter().any(|r| r.instance == ids[64] && r.delivery.is_none()));
+            sqlx::query("DROP SCHEMA signal_tree_test CASCADE")
+                .execute(&mut caller).await.unwrap();
+            pool.close().await;
+            caller.close().await.unwrap();
+        });
     }
 
     #[pg_test]

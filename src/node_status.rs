@@ -57,7 +57,7 @@ impl<'a> InstanceLineage<'a> {
         !self.node_ids.is_empty()
     }
 
-    fn parent(&self) -> Option<(&'a str, i64)> {
+    pub(crate) fn parent(&self) -> Option<(&'a str, i64)> {
         if !self.is_composed() {
             return None;
         }
