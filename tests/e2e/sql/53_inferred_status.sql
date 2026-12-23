@@ -239,4 +239,43 @@ END $$;
 DROP TABLE _test_state;
 DROP TABLE test_inferred_loop_body;
 
+-- Whole-instance cancellation has no deciding ancestor node.
+CREATE TEMP TABLE _test_state AS SELECT df.start(
+    'SELECT 1' ~> df.wait_for_signal('cancel-inference') ~> 'SELECT 2',
+    'test-inferred-cancel'
+) AS instance_id;
+DO $$
+DECLARE
+    inst_id TEXT := (SELECT instance_id FROM _test_state);
+    tree TEXT;
+    outcome TEXT;
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        EXIT WHEN EXISTS (SELECT FROM df.instance_nodes(inst_id)
+            WHERE node_type = 'SIGNAL' AND inferred_status = 'running');
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    PERFORM df.cancel(inst_id);
+    FOREACH outcome IN ARRAY ARRAY['cancelled', 'failed'] LOOP
+        IF outcome = 'failed' THEN
+            -- Status recovery can record failure without a final node write.
+            UPDATE df.instances SET status = 'failed' WHERE id = inst_id;
+        END IF;
+        IF NOT EXISTS (SELECT FROM df.instance_nodes(inst_id)
+                WHERE node_type = 'SIGNAL' AND status = 'running' AND inferred_status = 'skipped'
+                  AND inferred_status_from_ancestor_id IS NULL)
+            OR NOT EXISTS (SELECT FROM df.instance_nodes(inst_id)
+                WHERE query = 'SELECT 1' AND inferred_status = 'completed')
+            OR EXISTS (SELECT FROM df.instance_nodes(inst_id)
+                WHERE inferred_status IN ('running', 'pending')) THEN
+            RAISE EXCEPTION 'TEST FAILED: incorrect node inference for % instance', outcome;
+        END IF;
+        tree := df.explain(inst_id);
+        IF strpos(tree, outcome) = 0 OR tree NOT LIKE '%⊘%' OR tree LIKE '%⏳%' THEN
+            RAISE EXCEPTION 'TEST FAILED: incorrect display for % instance: %', outcome, tree;
+        END IF;
+    END LOOP;
+END $$;
+DROP TABLE _test_state;
+
 SELECT 'TEST PASSED' AS result;

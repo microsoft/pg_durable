@@ -2374,12 +2374,16 @@ SELECT * FROM df.instance_nodes('a1b2c3d4');
     this directly; it is what `inferred_status` is derived from.
 - **`inferred_status`** — the stored status reinterpreted top-down from the root
   node. It adds one derived value, **`skipped`**, and reconciles loop re-entry:
-  - `skipped` — a node on a branch that was decided against and will not (further)
-    run: the untaken arm of a completed `df.if()`, the right side of a failed
-    `df.then()`, or the abandoned arm of a resolved `df.race()`.
-  - a node from a previous loop iteration reads back as `pending` (it will re-run),
-    rather than showing the old iteration's terminal status.
-  - a node that physically ran keeps its stored `completed`/`failed`/`running`.
+  - `skipped` means the workflow no longer expects work from this node in
+    the current generation. An untaken `df.if()` arm may never have started;
+    a losing `df.race()` arm or a cancelled step may have been interrupted.
+    **This is not proof that nothing ran.** SQL may already have committed.
+  - A node from an earlier loop iteration can read `pending` when a new
+    iteration supersedes its stored outcome.
+  - If `df.cancel()` cancels the instance or the instance fails, nodes that
+    would otherwise read `running` or `pending` read `skipped`. Only
+    `completed` and `failed` outcomes from the current generation keep
+    those inferred statuses.
 - **`inferred_status_from_ancestor_id`** — when `inferred_status` was *derived*
   from an ancestor (a `skipped` branch, or a superseded loop node), this names the
   ancestor node that drove the inference; otherwise `NULL`.
@@ -2398,10 +2402,12 @@ stateDiagram-v2
     running --> completed: success (written)
     running --> failed: error (written)
 
-    pending --> skipped: ancestor failed / not taken / race lost (derived)
-    running --> skipped: ancestor failed / not taken / race lost (derived)
+    pending --> skipped: abandoned branch / df.cancel() / instance failure (derived)
+    running --> skipped: abandoned branch / df.cancel() / instance failure (derived)
     completed --> pending: superseded by newer execution (derived)
     failed --> pending: superseded by newer execution (derived)
+    completed --> skipped: earlier iteration, instance cancelled or failed (derived)
+    failed --> skipped: earlier iteration, instance cancelled or failed (derived)
 
     classDef physical fill:#dfd,stroke:#080;
     classDef derived stroke-dasharray: 5 5,fill:#eee;
@@ -2411,16 +2417,21 @@ stateDiagram-v2
     class pending hybrid
 ```
 
-Solid edges are **physical**: the worker writes them and they persist in
-`df.nodes.status` (the `status` column). Dashed edges are **derived**: nothing
-writes them — they are how `df.instance_nodes()` *reinterprets* a stored status
-(via `inferred_status`) when a node's `execution_id` no longer matches its live
-lineage. `pending` (drawn with a dashed border) is **both**: it is written once by
-`df.start()`, and it is *also* what the read path reports for a node superseded by a
-newer loop iteration. That terminal → `pending` edge is therefore not a write — it
-is what a previous iteration's stored `completed`/`failed` (or an in-flight
-`running`) *looks like* once a newer iteration supersedes it and has not yet
-re-reached the node.
+**Written** transitions change `df.nodes.status`. **Derived** transitions
+change only what `df.instance_nodes()` and `df.explain()` display.
+`df.start()` writes `pending`, but `pending` can also mean that a later loop
+iteration has not yet reached a node whose stored outcome belongs to an
+earlier iteration.
+
+An ancestor failure, an untaken branch or a lost race can leave a node
+`skipped`. After `df.cancel()` or instance failure, even an earlier loop
+outcome reads `skipped` instead of `pending`.
+
+The instance can also end without a final node update.
+In that case, even without a deciding ancestor or a change to `execution_id`,
+an unfinished node reads `skipped`. A stored `running` step may have been
+interrupted after its SQL committed; a stored `pending` step may never have
+started.
 
 ### Detecting What an Instance is Waiting On
 
@@ -3580,9 +3591,9 @@ SELECT df.explain('a1b2c3d4');
 This shows the graph structure with status markers on each node:
 - `✓ Completed` — node finished successfully
 - `✗ Failed` — node encountered an error
-- `⏳ Running` — node was in progress when the instance failed or was inspected
-- `⊘ Skipped` — branch was decided away (untaken `if` arm, right side of a failed `then`, or race loser) so the node will never run
-- `○ Pending` — node never started
+- `⏳ Running` — node is in progress
+- `⊘ Skipped` — no further work is expected in this generation; the node may have been bypassed or interrupted
+- `○ Pending` — the current generation has no recorded outcome yet
 
 The markers reflect the same derived status as the `inferred_status` column of `df.instance_nodes()`, so the tree view and the node table always agree.
 
@@ -3603,10 +3614,10 @@ This shows every node in the graph with its status and result. Key things to loo
 |---------------|---------------|
 | A node with `status = 'failed'` | This is the node that caused the failure |
 | A node with `result = NULL` and `status = 'completed'` | The SQL returned no rows |
-| A node with `inferred_status = 'skipped'` | The node was on a branch that was decided against (untaken `df.if()` arm, right side of a failed `df.then()`, or losing `df.race()` arm) and never (further) ran |
-| `inferred_status = 'pending'` on a node that previously completed | The node belongs to an earlier loop iteration and will re-run |
+| A node with `inferred_status = 'skipped'` | Check the stored `status` and generation. A `pending` node may never have started; a `running` node may have been interrupted after its SQL committed. Check the target data before retrying. |
+| `inferred_status = 'pending'` on a node that previously completed | The stored completion belongs to an earlier loop iteration. |
 | Result contains `{"jsonb": null}` | Possible type extraction issue — see "Known Limitations" below |
-| A `running` node with no result | Execution was interrupted at this node |
+| A stored `running` node with no result | If the instance has ended, the node may have been interrupted. |
 
 #### Step 5: Trace Variable Flow
 
