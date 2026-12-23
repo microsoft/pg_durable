@@ -383,44 +383,84 @@ async fn connect_as_user_with_application_name(
         options = options.disable_statement_logging();
     }
 
-    let connect_future = sqlx::postgres::PgConnection::connect_with(&options);
-    let mut conn = tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), connect_future)
-        .await
-        .map_err(|_| {
-            format!(
-                "Connection to database '{}' as '{}' timed out after {}s",
-                db, user, CONNECT_TIMEOUT_SECS
-            )
-        })?
-        .map_err(|e| {
-            format!(
-                "Failed to connect to database '{}' as '{}'. Error: {}",
-                db, user, e
-            )
-        })?;
-
-    // Old histories may already carry the worker's name. Check the actual
-    // session before handing it to user SQL; don't override user GUCs here.
     let worker = get_worker_role();
-    let marked = sqlx::query(
-        "SELECT pg_catalog.set_config('df.in_workflow', 'true', false)
-         WHERE NOT EXISTS (
-             SELECT FROM pg_catalog.pg_roles
-             WHERE rolname OPERATOR(pg_catalog.=) $1 AND NOT rolsuper
-               AND (rolname OPERATOR(pg_catalog.=) SESSION_USER
-                    OR rolname OPERATOR(pg_catalog.=) CURRENT_USER))",
-    )
-    .bind(&worker)
-    .fetch_optional(&mut conn)
-    .await
-    .map_err(|e| format!("SET df.in_workflow failed: {}", e))?;
-    if marked.is_none() {
-        return Err(format!(
-            "pg_durable worker role {worker:?} cannot submit or execute workflows"
-        ));
-    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(CONNECT_TIMEOUT_SECS);
+    for cap_at_startup in [false, true] {
+        // SET cannot shorten a timer already armed by the first command.
+        // Avoid a second login for intervals up to 30s: the first check
+        // normally precedes a failed renewal (25s) plus its 10s grace period.
+        if cap_at_startup {
+            options = options.options([("client_connection_check_interval", "1s")]);
+        }
+        let connect_future = async {
+            // SQLx closes the socket without waiting for PostgreSQL to release
+            // the old role slot. Only the replacement can race that release.
+            let mut backoff_ms = [15, 30, 60, 120, 240, 480].into_iter();
+            loop {
+                match sqlx::postgres::PgConnection::connect_with(&options).await {
+                    Err(e)
+                        if cap_at_startup
+                            && e.as_database_error().and_then(|e| e.code()).as_deref()
+                                == Some("53300") =>
+                    {
+                        let Some(delay) = backoff_ms.next() else {
+                            return Err(e);
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    result => return result,
+                }
+            }
+        };
+        let mut conn = tokio::time::timeout_at(deadline, connect_future)
+            .await
+            .map_err(|_| {
+                format!(
+                    "Connection to database '{}' as '{}' timed out after {}s",
+                    db, user, CONNECT_TIMEOUT_SECS
+                )
+            })?
+            .map_err(|e| {
+                format!(
+                    "Failed to connect to database '{}' as '{}'. Error: {}",
+                    db, user, e
+                )
+            })?;
 
-    Ok(conn)
+        // Old histories may already carry the worker's name. Check the actual
+        // session, including a replacement, before handing it to user SQL.
+        let needs_reconnect = sqlx::query_scalar::<_, bool>(
+            "SELECT $2 AND COALESCE(check_interval OPERATOR(pg_catalog.>) '30s'::pg_catalog.interval, false),
+                    pg_catalog.set_config('df.in_workflow', 'true', false),
+                    CASE WHEN $2 AND (check_interval OPERATOR(pg_catalog.=) '0'::pg_catalog.interval
+                              OR (check_interval OPERATOR(pg_catalog.>) '1s'::pg_catalog.interval
+                                  AND check_interval OPERATOR(pg_catalog.<=) '30s'::pg_catalog.interval))
+                         THEN pg_catalog.set_config('client_connection_check_interval', '1s', false)
+                    END
+             FROM (SELECT pg_catalog.current_setting('client_connection_check_interval', true)
+                          ::pg_catalog.interval AS check_interval) settings
+             WHERE NOT EXISTS (
+                 SELECT FROM pg_catalog.pg_roles
+                 WHERE rolname OPERATOR(pg_catalog.=) $1 AND NOT rolsuper
+                   AND (rolname OPERATOR(pg_catalog.=) SESSION_USER
+                        OR rolname OPERATOR(pg_catalog.=) CURRENT_USER))",
+        )
+        .bind(&worker)
+        .bind(application_name == WORKER_WORKFLOW_SQL_APPLICATION_NAME)
+        .fetch_optional(&mut conn)
+        .await
+        .map_err(|e| format!("SET df.in_workflow failed: {e}"))?
+        .ok_or_else(|| {
+            format!("pg_durable worker role {worker:?} cannot submit or execute workflows")
+        })?;
+        if !needs_reconnect {
+            return Ok(conn);
+        }
+        conn.close()
+            .await
+            .map_err(|e| format!("Failed to close workflow connection before reconnecting: {e}"))?;
+    }
+    Err("PostgreSQL did not apply client_connection_check_interval at startup".into())
 }
 
 /// Legacy duroxide provider schema name used by installs created before the

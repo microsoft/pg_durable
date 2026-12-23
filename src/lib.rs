@@ -1831,6 +1831,86 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "pg13"))]
+    #[pg_test]
+    fn test_abandoned_workflow_sql_disconnects_before_query_finishes() {
+        use sqlx::Connection;
+        use std::time::Duration;
+
+        async fn wait_for_backend(
+            observer: &mut sqlx::PgConnection,
+            pid: i32,
+            expected: Option<bool>,
+        ) {
+            for _ in 0..250 {
+                let sleeping: Option<bool> = sqlx::query_scalar(
+                    "SELECT COALESCE(wait_event = 'PgSleep', false) FROM pg_stat_activity WHERE pid = $1",
+                )
+                .bind(pid)
+                .fetch_optional(&mut *observer)
+                .await
+                .unwrap();
+                if sleeping == expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("backend {pid} did not reach expected sleep state {expected:?}");
+        }
+
+        async fn abort_step(observer: &mut sqlx::PgConnection, user: &str, db: &str) -> i32 {
+            let mut workflow = crate::types::connect_as_user(user, Some(db)).await.unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut workflow)
+                .await
+                .unwrap();
+            let step = tokio::spawn(async move {
+                sqlx::query("SELECT pg_sleep(30)")
+                    .execute(&mut workflow)
+                    .await
+            });
+            wait_for_backend(observer, pid, Some(true)).await;
+            step.abort();
+            assert!(step.await.unwrap_err().is_cancelled());
+            pid
+        }
+
+        let conn = test_database_connection_string();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut observer = sqlx::PgConnection::connect(&conn).await.unwrap();
+            let (user, db): (String, String) =
+                sqlx::query_as("SELECT current_user::text, current_database()::text")
+                    .fetch_one(&mut observer)
+                    .await
+                    .unwrap();
+            let pid = abort_step(&mut observer, &user, &db).await;
+            wait_for_backend(&mut observer, pid, None).await;
+
+            sqlx::raw_sql(
+                "CREATE ROLE test_slow_disconnect LOGIN;
+                 ALTER ROLE test_slow_disconnect SET client_connection_check_interval = '31s'",
+            )
+            .execute(&mut observer)
+            .await
+            .unwrap();
+            let pid = abort_step(&mut observer, "test_slow_disconnect", &db).await;
+            let exited = tokio::time::timeout(
+                Duration::from_secs(5),
+                wait_for_backend(&mut observer, pid, None),
+            )
+            .await;
+            sqlx::query("DROP ROLE test_slow_disconnect")
+                .execute(&mut observer)
+                .await
+                .unwrap();
+            exited.expect("first disconnect check still used the inherited 31s deadline");
+        });
+    }
+
     #[pg_test]
     fn test_expired_instance_removal_respects_age_and_keep_count() {
         let conn = test_database_connection_string();

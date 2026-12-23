@@ -66,4 +66,45 @@ END $$;
 
 DROP TABLE _test_state;
 DROP TABLE test_connlimit_log;
+
+SELECT current_setting('server_version_num')::int >= 140000 AS has_disconnect_checks \gset
+\if :has_disconnect_checks
+CREATE ROLE test_disconnect_interval LOGIN CONNECTION LIMIT 1;
+SELECT df.grant_usage('test_disconnect_interval');
+DO $$
+DECLARE
+    setting_ms int;
+    expected_ms int;
+    expected_source text;
+    inst_id text;
+    actual jsonb;
+BEGIN
+    -- pg_settings.source distinguishes a session SET from a startup option.
+    FOR setting_ms, expected_ms, expected_source IN VALUES
+        (0,     1000, 'session'),
+        (150,    150, 'database user'),
+        (1000,  1000, 'database user'),
+        (10000, 1000, 'session'),
+        (30000, 1000, 'session'),
+        (30001, 1000, 'client')
+    LOOP
+        EXECUTE format('ALTER ROLE test_disconnect_interval IN DATABASE %I
+                        SET client_connection_check_interval = %s', current_database(), setting_ms);
+        COMMIT;
+        SET LOCAL ROLE test_disconnect_interval;
+        inst_id := df.start($sql$SELECT setting::int AS ms, source FROM pg_catalog.pg_settings
+                                  WHERE name = 'client_connection_check_interval'$sql$);
+        COMMIT;
+        IF df.await_instance(inst_id, 30) IS DISTINCT FROM 'completed' THEN
+            RAISE EXCEPTION 'TEST FAILED: could not check disconnect interval %', setting_ms;
+        END IF;
+        actual := df.result(inst_id)::jsonb #> '{rows,0}';
+        IF actual IS DISTINCT FROM jsonb_build_object('ms', expected_ms, 'source', expected_source) THEN
+            RAISE EXCEPTION 'TEST FAILED: configured % ms, workflow got %', setting_ms, actual;
+        END IF;
+    END LOOP;
+END $$;
+DROP OWNED BY test_disconnect_interval;
+DROP ROLE test_disconnect_interval;
+\endif
 SELECT 'TEST PASSED' AS result;
