@@ -41,7 +41,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   Wait until the branch is running or send again then. If the recorded
   graph contains a matching wait but no active recipient can receive the
   signal, `df.signal()` warns and still returns `OK`.
-  Up to 100 unmatched signals carry over to the next loop execution.
+  At a loop restart, each recipient keeps the oldest 100 unmatched signals
+  across all names and discards the rest, even after `OK`.
   Already loaded graphs retain their original delivery behavior.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and

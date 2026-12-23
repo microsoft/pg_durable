@@ -1928,9 +1928,12 @@ in PL/pgSQL.
 
 For newly loaded workflows, a signal can satisfy a later wait, even across
 a loop restart. Each recipient consumes messages in order by signal name.
-A retry is a new message, and up to 100 unmatched messages per recipient
-carry over to the next iteration. Workflows loaded before the upgrade still
-need a matching wait in place when a signal arrives.
+A retry is a new message. Workflows loaded before the upgrade still need
+a matching wait in place when a signal arrives.
+
+At a loop restart, each recipient keeps its **oldest 100 unmatched messages
+across all signal names combined**. It discards newer unmatched messages
+beyond that limit, even if `df.signal()` returned `OK` for each one.
 
 If two parallel branches can wait on `approval`, each gets one copy.
 Their parent does not also get a copy for a later `approval` wait. All
