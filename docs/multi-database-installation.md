@@ -317,9 +317,12 @@ eventual cleanup, not an admission fence.
 The transaction-aware graph activity preserves routing error classification.
 Connection/resource waits, temporary disabled connections and retryable database
 errors feed the existing typed `retry` response and bounded orchestration backoff.
-Other activities retry transient routing and validation failures locally,
-up to three times with backoff. The execution connection check and HTTP
-privilege checks use fresh transactions. If an origin metadata connection is
+The `running` instance update retries routing locally. Terminal instance
+updates route once per activity attempt: the orchestration already schedules
+retries on durable timers that leave the worker slot free. Other activities
+retry transient routing and validation failures locally, up to three times
+with backoff. The execution connection check and HTTP privilege checks use
+fresh transactions. If an origin metadata connection is
 refused with `55000`, including when replacing an idle connection, the worker
 uses the route's reserved connection slot for a bounded OID lookup in the
 control database. A disabled or renamed database is retryable. The same

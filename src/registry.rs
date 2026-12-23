@@ -112,17 +112,9 @@ pub fn create_activity_registry(
         .register(
             activities::update_instance_status::NAME,
             move |ctx: ActivityContext, input_json: String| {
-                let pool = status_pool.clone();
+                let router = status_pool.clone();
                 async move {
-                    let route = pool.route(&ctx).await?;
-                    let result = activities::update_instance_status::execute(
-                        ctx,
-                        route.pool.clone(),
-                        input_json,
-                    )
-                    .await;
-                    route.close().await;
-                    result
+                    activities::update_instance_status::execute(ctx, &router, input_json).await
                 }
             },
         )

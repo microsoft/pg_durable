@@ -132,6 +132,47 @@ BEGIN
         RAISE EXCEPTION 'TEST FAILED: expected one failing user statement: %, %', status, attempts;
     END IF;
 END $$;
+-- Fail the first route to each instance status. The running update retries
+-- locally; the terminal failure must reach the orchestration's durable timer.
+SELECT dblink_exec('e87source', 'BEGIN');
+UPDATE _e87_state SET id = (SELECT id FROM dblink('e87source',
+    'SELECT df.start(''SELECT 87'')') AS source(id text));
+CREATE SEQUENCE public.e87_status_routes;
+SELECT format($ddl$
+    CREATE FUNCTION public.e87_interrupt_route() RETURNS trigger LANGUAGE plpgsql AS $fn$
+    BEGIN
+        IF NEW.database_oid = %L AND (
+            SELECT event_data::jsonb->>'name' FROM %I.history
+            WHERE instance_id = %L AND event_data::jsonb->>'type' = 'ActivityScheduled'
+            ORDER BY event_id DESC LIMIT 1
+        ) = 'pg_durable::activity::update-instance-status' THEN
+            IF nextval('public.e87_status_routes') IN (1, 3) THEN
+                RAISE EXCEPTION 'temporary status route failure' USING ERRCODE = '55P03';
+            END IF;
+        END IF;
+        RETURN NEW;
+    END $fn$;
+    CREATE TRIGGER e87_interrupt_route BEFORE INSERT ON %I._origins
+        FOR EACH ROW EXECUTE FUNCTION public.e87_interrupt_route();
+$ddl$, split_part(prefix, '-', 2), df.duroxide_schema(), prefix || id, df.duroxide_schema())
+FROM _e87_state \gexec
+SELECT dblink_exec('e87source', 'COMMIT');
+DO $$
+DECLARE status text;
+BEGIN
+    SELECT s INTO status FROM dblink('e87source', format('SELECT df.await_instance(%L, 30)',
+        (SELECT id FROM _e87_state))) AS source(s text);
+    IF status IS DISTINCT FROM 'completed' OR (SELECT last_value FROM public.e87_status_routes) <> 4
+       OR (SELECT count(*) FROM _e87_probe WHERE event->>'type' = 'ActivityFailed'
+           AND event #>> '{details,Application,message}' LIKE '%temporary status route failure%') <> 1
+       OR (SELECT count(*) FROM _e87_probe WHERE event->>'type' = 'ActivityScheduled'
+           AND event->>'name' = 'pg_durable::activity::update-instance-status'
+           AND (event->>'input')::jsonb->>'status' = 'completed') <> 2 THEN
+        RAISE EXCEPTION 'TEST FAILED: expected local running retry and durable terminal retry';
+    END IF;
+END $$;
+DROP FUNCTION public.e87_interrupt_route() CASCADE;
+DROP SEQUENCE public.e87_status_routes;
 -- The same wrapper must not retry a confirmed installation replacement.
 DELETE FROM _e87_state;
 SELECT dblink_exec('e87source', 'BEGIN');

@@ -3304,10 +3304,12 @@ up to 30 seconds for an origin slot. Increasing
 
 After graph admission, the worker retries temporary failures in origin
 routing, SQL connection validation, HTTP privilege checks and node status
-writes up to three times with backoff. A denied privilege or a confirmed
-installation replacement stops the step. These retries do not repeat the
-workflow's SQL or HTTP request. A persistent write failure can still leave
-`df.result()` unavailable even if the step succeeded.
+writes up to three times with backoff. Terminal instance updates use the
+workflow's durable retry schedule instead of retrying routing in the worker.
+A denied privilege or a confirmed installation replacement stops the step.
+These retries do not repeat the workflow's SQL or HTTP request. A persistent
+write failure can still leave `df.result()` unavailable even if the step
+succeeded.
 
 Origin metadata queries have a 1.5-second lock timeout and a 5-second statement
 timeout. These limits bound metadata contention and cancellation cleanup; they
