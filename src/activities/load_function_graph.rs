@@ -155,7 +155,13 @@ pub(crate) fn routing_error_outcome(
     error: RoutingError,
 ) -> Result<String, String> {
     let probe = routing_probe(&error)?;
-    ctx.trace_info(format!("Graph probe will wait: {}", String::from(error)));
+    let reason = match error {
+        RoutingError::AdmissionTimeout => {
+            "no free origin connection slot (pg_durable.max_origin_connections)".to_string()
+        }
+        other => String::from(other),
+    };
+    ctx.trace_info(format!("Graph probe will wait: {reason}"));
     serialize_probe(&probe)
 }
 
