@@ -1940,14 +1940,19 @@ Their parent does not also get a copy for a later `approval` wait. All
 copies are enqueued in one transaction.
 
 Stop resending once the workflow passes a wait. A retry or a reply that
-arrives after a timeout can satisfy the next wait on that name. Use a
-unique name per decision or verify a decision ID in the payload.
+arrives after a timeout can satisfy the next wait on that name. If a loop
+reuses a name, verify the decision ID in the payload.
 
 **Wait for the branch to start.** `df.join()` and `df.join3()` branches,
 `df.race()` branches, non-root loops and the bodies of `continue_on_failure`
 loops run as child workflows. A signal sent before a child exists cannot
-reach it. Wait until the branch is running, or send again then if the
-decision is still pending.
+reach it. Wait until the branch is running before sending.
+
+If a child waits for one decision and its parent later waits for another,
+**each decision must have a unique signal name**. Otherwise an early signal
+can queue for the parent without warning, and a retry to the child can
+approve both. A child still running after its wait can also receive a
+signal it never reads, even though `df.signal()` returns `OK`.
 
 If the recorded workflow contains a wait for the name but no active
 recipient matches, `df.signal()` issues a warning and returns `OK`. There
