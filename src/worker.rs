@@ -1792,18 +1792,22 @@ async fn origin_reclaim_candidates(
     // the page. It bounds all submissions we could have seen, even while
     // older transactions remain open. Restored history can contain later IDs.
     let submission_open = format!(
-        "SELECT CASE WHEN xid IS NULL THEN NULL
-                     WHEN xid OPERATOR(pg_catalog.>=) pg_catalog.pg_current_xact_id() THEN false
-                     ELSE COALESCE(pg_catalog.pg_xact_status(xid) OPERATOR(pg_catalog.=) 'in progress', false)
-                END
-         FROM (
-             SELECT pg_catalog.json_extract_path_text(
-                 pg_catalog.json_extract_path_text(h.event_data::pg_catalog.json, 'input')::pg_catalog.json,
-                 'origin_xid')::pg_catalog.xid8 AS xid
+        "WITH first_event AS (
+             SELECT pg_catalog.json_extract_path_text(h.event_data::pg_catalog.json, 'input') AS input
              FROM {schema}.history h
              WHERE h.instance_id OPERATOR(pg_catalog.=) $1
              ORDER BY h.execution_id, h.event_id LIMIT 1
-         ) submission"
+         ), submission AS MATERIALIZED (
+             SELECT pg_catalog.json_extract_path_text(input::pg_catalog.json, 'origin_xid')::pg_catalog.xid8 AS xid
+             FROM first_event WHERE input OPERATOR(pg_catalog.<>) ''
+         )
+         SELECT false FROM first_event WHERE input OPERATOR(pg_catalog.=) ''
+         UNION ALL
+         SELECT CASE WHEN xid IS NULL THEN NULL
+                     WHEN xid OPERATOR(pg_catalog.>=) pg_catalog.pg_current_xact_id() THEN false
+                     ELSE COALESCE(pg_catalog.pg_xact_status(xid) OPERATOR(pg_catalog.=) 'in progress', false)
+                END
+         FROM submission"
     );
     let mut eligible = Vec::with_capacity(candidates.len());
     for (id, status, removed) in candidates {
@@ -2855,10 +2859,13 @@ mod tests {
                          WHERE instance_id=$1")
                 .bind(&all[1].0).execute(&pool).await.unwrap();
             sqlx::query("UPDATE maintenance_candidate_test.history SET event_data=json_build_object('input','')::text
+                         WHERE instance_id=$1")
+                .bind(&all[2].0).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE maintenance_candidate_test.history SET event_data=json_build_object('input','{')::text
                          WHERE instance_id IN ($1, $2)")
                 .bind(first).bind(&boundary).execute(&pool).await.unwrap();
             let readable = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
-            assert_eq!(readable, all[1..all.len()-1], "a future transaction ID is not open; defer only unreadable roots");
+            assert_eq!(readable, all[1..all.len()-1], "defer only unreadable roots");
             assert_eq!(cursor.after_id,boundary,"the last unreadable root must not reset the scan");
             let next = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&removed,retention).await.unwrap();
             assert!(next[0].0 > boundary, "later roots must remain reachable");
