@@ -3364,10 +3364,12 @@ If you use per-role connection limits, ensure each role's limit accounts for pg_
 On PostgreSQL 14 and later, user-execution connections enable
 `client_connection_check_interval` at one second if it is disabled. Shorter
 intervals are preserved. If the inherited interval is longer than one second,
-the worker reconnects once before running user SQL so the one-second setting
-applies to the first check too. PostgreSQL can then interrupt a long statement
-if the worker disconnects. Cancelling a workflow or losing a race does not
-immediately close the connection, and the check cannot undo a commit.
+the worker reconnects before running user SQL so the one-second setting applies
+to the first check too. It retries the replacement briefly if PostgreSQL still
+counts the closing session against a connection limit. PostgreSQL can then
+interrupt a long statement if the worker disconnects. Cancelling a workflow or
+losing a race does not immediately close the connection, and the check cannot
+undo a commit.
 
 ### Example Configurations
 

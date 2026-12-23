@@ -69,7 +69,7 @@ DROP TABLE test_connlimit_log;
 
 SELECT current_setting('server_version_num')::int >= 140000 AS has_disconnect_checks \gset
 \if :has_disconnect_checks
-CREATE ROLE test_disconnect_interval LOGIN;
+CREATE ROLE test_disconnect_interval LOGIN CONNECTION LIMIT 1;
 SELECT df.grant_usage('test_disconnect_interval');
 DO $$
 DECLARE

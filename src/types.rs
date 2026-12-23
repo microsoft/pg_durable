@@ -391,7 +391,26 @@ async fn connect_as_user_with_application_name(
         if cap_at_startup {
             options = options.options([("client_connection_check_interval", "1s")]);
         }
-        let connect_future = sqlx::postgres::PgConnection::connect_with(&options);
+        let connect_future = async {
+            // SQLx closes the socket without waiting for PostgreSQL to release
+            // the old role slot. Only the replacement can race that release.
+            let mut backoff_ms = [15, 30, 60, 120, 240, 480].into_iter();
+            loop {
+                match sqlx::postgres::PgConnection::connect_with(&options).await {
+                    Err(e)
+                        if cap_at_startup
+                            && e.as_database_error().and_then(|e| e.code()).as_deref()
+                                == Some("53300") =>
+                    {
+                        let Some(delay) = backoff_ms.next() else {
+                            return Err(e);
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    result => return result,
+                }
+            }
+        };
         let mut conn = tokio::time::timeout_at(deadline, connect_future)
             .await
             .map_err(|_| {
