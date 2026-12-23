@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use uuid::Uuid;
 
 use crate::types;
@@ -230,12 +230,21 @@ pub(crate) async fn validate_execution_connection(
         .map_err(|error| format!("Origin execution fence commit failed: {error}"))
 }
 
+pub(crate) enum Admission {
+    GraphProbe,
+    Wait,
+}
+
+fn origin_slots() -> Arc<Semaphore> {
+    ORIGIN_CONNECTION_SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(crate::MAX_ORIGIN_CONNECTIONS.get() as usize)))
+        .clone()
+}
+
 pub(crate) async fn acquire_connections(count: u32) -> Result<OwnedSemaphorePermit, RoutingError> {
-    let slots = ORIGIN_CONNECTION_SLOTS
-        .get_or_init(|| Arc::new(Semaphore::new(crate::MAX_ORIGIN_CONNECTIONS.get() as usize)));
     tokio::time::timeout(
         Duration::from_secs(30),
-        slots.clone().acquire_many_owned(count),
+        origin_slots().acquire_many_owned(count),
     )
     .await
     .map_err(|_| RoutingError::AdmissionTimeout)?
@@ -400,10 +409,16 @@ impl Router {
     }
 
     pub async fn route(&self, engine_id: &str) -> Result<Route, String> {
-        self.route_typed(engine_id).await.map_err(String::from)
+        self.route_typed(engine_id, Admission::Wait)
+            .await
+            .map_err(String::from)
     }
 
-    pub async fn route_typed(&self, engine_id: &str) -> Result<Route, RoutingError> {
+    pub async fn route_typed(
+        &self,
+        engine_id: &str,
+        admission: Admission,
+    ) -> Result<Route, RoutingError> {
         let Some(origin) = Origin::from_engine_id(engine_id).map_err(RoutingError::Permanent)?
         else {
             return Ok(Route {
@@ -416,15 +431,34 @@ impl Router {
         crate::worker::register_origin(&self.control, &origin)
             .await
             .map_err(|error| RoutingError::database("Register origin", error))?;
-        self.connect_typed(&origin).await
+        self.connect_typed(&origin, admission).await
     }
 
     pub async fn connect(&self, origin: &Origin) -> Result<Route, String> {
-        self.connect_typed(origin).await.map_err(String::from)
+        self.connect_typed(origin, Admission::Wait)
+            .await
+            .map_err(String::from)
     }
 
-    async fn connect_typed(&self, origin: &Origin) -> Result<Route, RoutingError> {
-        let permit = acquire_connections(1).await?;
+    async fn connect_typed(
+        &self,
+        origin: &Origin,
+        admission: Admission,
+    ) -> Result<Route, RoutingError> {
+        let permit = match admission {
+            // The orchestration's durable timer waits without occupying a worker slot.
+            Admission::GraphProbe => {
+                origin_slots()
+                    .try_acquire_owned()
+                    .map_err(|error| match error {
+                        TryAcquireError::NoPermits => RoutingError::AdmissionTimeout,
+                        TryAcquireError::Closed => {
+                            RoutingError::Retryable("Origin connection admission closed".into())
+                        }
+                    })?
+            }
+            Admission::Wait => acquire_connections(1).await?,
+        };
         let (database, allowed): (String, bool) = sqlx::query_as(
             "SELECT datname, datallowconn FROM pg_catalog.pg_database
              WHERE oid OPERATOR(pg_catalog.=) $1::pg_catalog.int8::pg_catalog.oid",
@@ -570,6 +604,41 @@ pub(crate) async fn assert_shared_metadata_usable(admin: &str, database: &str) {
 #[pg_schema]
 mod tests {
     use super::*;
+
+    #[pg_test]
+    fn graph_probe_yields_when_origin_slots_are_full() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let pool = PgPool::connect_lazy(&types::postgres_connection_string()).unwrap();
+                let router = Router::new(Arc::new(pool));
+                let origin = Origin {
+                    database_oid: 1,
+                    installation_id: Uuid::nil(),
+                };
+                let held = acquire_connections(crate::MAX_ORIGIN_CONNECTIONS.get() as u32)
+                    .await
+                    .unwrap();
+                let probe = router.connect_typed(&origin, Admission::GraphProbe);
+                let ordinary = router.connect_typed(&origin, Admission::Wait);
+                tokio::pin!(probe, ordinary);
+                poll_fn(|cx| {
+                    assert!(matches!(
+                        probe.as_mut().poll(cx),
+                        Poll::Ready(Err(RoutingError::AdmissionTimeout))
+                    ));
+                    assert!(ordinary.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                drop(held);
+            });
+    }
 
     #[pg_test]
     fn metadata_test_database_cleanup_preserves_panics() {

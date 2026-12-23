@@ -3298,13 +3298,13 @@ see the [deferred lifetime guarantees](docs/multi-database-installation.md#relea
 
 ### Backpressure Behavior
 
-Origin routes and maintenance share a semaphore. Admission waits up to 30 seconds
-for origin slots before returning an error. Increasing
-`max_management_connections` does not raise this satellite budget.
-
-When graph loading times out waiting for an origin slot, the workflow stays
-pending and tries again. These waits do not count against the retry budget
-for transient connection and database errors.
+Origin routes and maintenance share a semaphore. The transaction-aware graph
+probe checks for a free origin slot without waiting. If all slots are busy,
+the workflow stays pending and a durable timer schedules another probe.
+This leaves the worker free for other activities and does not spend the
+retry budget for database errors. Other activities and maintenance wait up
+to 30 seconds for a slot. Increasing `max_management_connections` does not
+raise this satellite budget.
 
 Origin metadata queries have a 1.5-second lock timeout and a 5-second statement
 timeout. These limits bound metadata contention and cancellation cleanup; they
