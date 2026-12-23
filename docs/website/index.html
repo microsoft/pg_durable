@@ -6,7 +6,7 @@
     <title>pg_durable — Durable SQL functions for PostgreSQL</title>
     <meta
       name="description"
-      content="Build durable, fault-tolerant functions in pure SQL. Retries, scheduling, parallel execution, and conditional branching — all inside PostgreSQL."
+      content="Build durable functions in pure SQL. Schedule work, run steps in parallel, and branch on results — all inside PostgreSQL."
     />
     <link rel="icon" type="image/svg+xml" href="favicon.svg" />
     <link rel="mask-icon" href="favicon.svg" color="#3d86c6" />
@@ -68,7 +68,7 @@
           <span class="hero-eyebrow">Open-source · durable functions for Postgres</span>
           <h1>Durable, crash-proof functions<br />built into <span class="accent">Postgres</span></h1>
           <p class="subtitle">
-            Orchestrate retries, scheduling, parallel fan-out, and conditional branching with a tiny SQL DSL.
+            Schedule work, run steps in parallel, and branch on results with a tiny SQL DSL.
             Built on Postgres&nbsp;+ a background worker — no containers, no external services, just Postgres.
           </p>
           <div class="cta-row">
@@ -547,10 +547,10 @@ SELECT job.id, v.ord, v.name, v.query, v.deps FROM job, (VALUES
         <div class="container">
           <div class="callout-box">
             <p>
-              ✏️ <strong>You write the SQL. pg_durable handles everything else.</strong>
+              ✏️ <strong>You write the SQL. pg_durable coordinates the steps.</strong>
             </p>
             <p>
-              Queue management, state tracking, crash recovery, step coordination, and retries —
+              Queue management, state tracking, scheduling, and crash recovery —
               <strong>pg_durable is the orchestration engine.</strong>
             </p>
             <div class="callout-links">
@@ -585,20 +585,19 @@ SELECT job.id, v.ord, v.name, v.query, v.deps FROM job, (VALUES
               <span class="card-emoji">🛡️</span>
               <h3>Durable by default</h3>
               <p>
-                Every step checkpoints state to PostgreSQL. Workflows survive crashes,
-                restarts, and connection drops. Resume exactly where you left off.
+                After a restart, pg_durable reuses results recorded in PostgreSQL.
+                A step can run again if its result wasn't recorded.
               </p>
               <a class="card-link" href="https://github.com/microsoft/pg_durable/blob/main/docs/SCENARIOS.md#scenario-1-getting-started">Learn more →</a>
             </article>
             <article class="card">
               <span class="card-emoji">🔁</span>
-              <h3>Automatic retries</h3>
+              <h3>Handle failures explicitly</h3>
               <p>
-                Built-in retry logic for flaky operations. When a step fails,
-                only that step retries — the rest of your workflow continues.
-                No manual error handling code needed.
+                pg_durable doesn't automatically retry failed SQL or HTTP steps.
+                Decide when to retry in your workflow and make repeated attempts safe.
               </p>
-              <a class="card-link" href="https://github.com/microsoft/pg_durable/blob/main/USER_GUIDE.md">Learn more →</a>
+              <a class="card-link" href="https://github.com/microsoft/pg_durable/blob/main/USER_GUIDE.md#durability">Learn more →</a>
             </article>
             <article class="card">
               <span class="card-emoji">🔎</span>
