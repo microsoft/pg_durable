@@ -369,6 +369,12 @@ fn build_tree_visualization(
     let max_len = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
     let padded_width = max_len + 4; // Add 4 spaces of padding
 
+    // Rust's format width must fit in a u16. Keep long labels intact
+    // without padding every other line to the same extreme width.
+    if padded_width > usize::from(u16::MAX) {
+        return output.trim_end().to_owned();
+    }
+
     lines
         .iter()
         .map(|line| format!("{line:padded_width$}"))

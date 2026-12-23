@@ -2346,6 +2346,18 @@ mod tests {
     }
 
     #[pg_test]
+    fn test_explain_long_signal_name() {
+        let result = Spi::get_one::<String>(
+            "SELECT df.explain($dsl$df.wait_for_signal(repeat('x', 70000)) ~> df.sleep(1)$dsl$)",
+        )
+        .unwrap()
+        .unwrap();
+        let (signal, next) = result.split_once('\n').unwrap();
+        assert_eq!(signal, format!("SIGNAL '{}'", "x".repeat(70_000)));
+        assert_eq!(next, "→ SLEEP 1s");
+    }
+
+    #[pg_test]
     fn test_explain_expression_loop() {
         let result = crate::explain::explain("df.loop(df.sql('SELECT 1'))");
         assert!(result.contains("LOOP"), "Expected LOOP: {result}");
