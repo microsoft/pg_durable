@@ -28,6 +28,12 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   the last value still wins. `char(n)` results now work. Non-finite `numeric`
   values and infinite dates and timestamps produce strings instead of
   failing the step after the statement committed.
+  **Upgrade:** A query with incompatible types under one label could
+  previously succeed if it returned no rows, the last column with that
+  label was `NULL` in every row, or a `void` column came first. Even a
+  binary-only upgrade causes the step to fail the next time it runs, for
+  example in an existing loop. Restart affected workflows with distinct
+  aliases in `SELECT` or `RETURNING`.
 - **JSON results (#456):** When a `json` key or string contains U+0000, the
   worker records the node's status, logs a warning and leaves its stored
   result `NULL`. The SQL step still succeeds. A later step that substitutes
