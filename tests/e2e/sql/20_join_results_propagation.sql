@@ -90,7 +90,7 @@ DROP TABLE test_join_named;
 
 CREATE TEMP TABLE _named_results (scenario text, instance_id text, expected int);
 
--- All branches read 1. The last changed value wins, not the last inherited copy.
+-- All branches read 1. The last assignment wins, not the last inherited copy.
 INSERT INTO _named_results SELECT 'rebind', df.start(
     ('SELECT 1' |=> 'cursor')
     ~> df.join3(
@@ -100,6 +100,38 @@ INSERT INTO _named_results SELECT 'rebind', df.start(
     )
     ~> 'SELECT $cursor AS actual'
 ), 3;
+
+INSERT INTO _named_results SELECT 'explicit reset', df.start(
+    ('SELECT 1 AS n' |=> 'x')
+    ~> df.join('SELECT 2 AS n' |=> 'x', 'SELECT 1 AS n' |=> 'x')
+    ~> 'SELECT $x AS actual'
+), 1;
+
+CREATE TABLE test_join_repeats (v int NOT NULL);
+INSERT INTO _named_results SELECT 'repeated assignment', df.start(df.loop(
+    df.join('SELECT 1 AS n' |=> 'x', 'SELECT 2 AS n' |=> 'x')
+    ~> 'INSERT INTO test_join_repeats VALUES ($x) RETURNING v AS actual',
+    'SELECT count(*) < 2 FROM test_join_repeats'
+)), 2;
+
+-- Only the first iteration assigns x, inside the winning RACE branch.
+CREATE SEQUENCE test_join_nested_iteration;
+INSERT INTO _named_results SELECT 'nested reset', df.start(
+    ('SELECT 1 AS n' |=> 'x')
+    ~> df.join(
+        'SELECT 2 AS n' |=> 'x',
+        df.loop(
+            df.if(
+                $$SELECT nextval('test_join_nested_iteration') = 1$$,
+                df.race(df.join('SELECT 1 AS n' |=> 'x', 'SELECT 0'), df.sleep(30)),
+                'SELECT 0'
+            ),
+            'SELECT last_value = 1 FROM test_join_nested_iteration',
+            continue_on_failure => true
+        )
+    )
+    ~> 'SELECT $x AS actual'
+), 1;
 
 INSERT INTO _named_results SELECT 'break', df.start(
     df.loop(df.break('"done"') & ('SELECT 4' |=> 'sibling'))
@@ -132,8 +164,13 @@ BEGIN
                 t.scenario, t.expected, actual, state;
         END IF;
     END LOOP;
+    IF (SELECT array_agg(v) FROM test_join_repeats) IS DISTINCT FROM ARRAY[2,2] THEN
+        RAISE EXCEPTION 'TEST FAILED: the right branch must win both iterations';
+    END IF;
 END $$;
 
+DROP SEQUENCE test_join_nested_iteration;
+DROP TABLE test_join_repeats;
 DROP SEQUENCE test_named_iteration;
 DROP TABLE _named_results;
 RESET SESSION AUTHORIZATION;

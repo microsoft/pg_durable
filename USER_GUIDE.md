@@ -353,11 +353,12 @@ SELECT df.start(
 );
 ```
 
-Each JOIN branch starts with the same named results. JOIN merges new and
-changed values in branch order, not completion order. If several branches
-change the same name, the last change wins. Returning the value from before
-the JOIN does not count as a change. If a branch calls `df.break()`, results
-from the other successful branches are still available after the loop.
+Each JOIN branch starts with the same named results. Only branches that
+assign a name can update it. If several do, the last assignment in branch
+order wins, regardless of completion order. Explicitly assigning the original
+value counts as an assignment; merely inheriting it does not. If a branch
+calls `df.break()`, results from other successful branches are still
+available after the loop.
 
 #### Dot-Notation (`$name.column`)
 
