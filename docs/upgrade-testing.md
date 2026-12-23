@@ -378,8 +378,9 @@ on `df.vars`.
 The binary still uses direct deletion on older schemas and for roles that
 already have `DELETE` (B1). The upgrade leaves data and existing grants
 unchanged; see [Privilege Grants](../USER_GUIDE.md#privilege-grants) to
-replace broad grants. B2 verifies column grants and variable removal for a
-newly granted role after upgrade. No durable inputs or histories change.
+replace broad grants. B2 verifies that a newly granted role can unset and
+clear its variables after upgrade without removing another role's variable
+of the same name. No durable inputs or histories change.
 
 #### Database usage statistics
 

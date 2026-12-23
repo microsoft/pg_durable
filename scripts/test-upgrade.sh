@@ -1315,11 +1315,21 @@ test_b2_grant_usage_after_upgrade() {
     assert_sql_equals "SELECT has_function_privilege('${probe_role}', 'df.start(text, text, text, text)', 'EXECUTE');" "t" || return 1
     assert_sql_equals "SELECT has_table_privilege('${probe_role}', 'df.usage_stats', 'SELECT');" "f" || return 1
     assert_sql_equals "SELECT has_table_privilege('${probe_role}', 'df.vars', 'UPDATE, DELETE');" "f" || return 1
+    # The view owner's DELETE can bypass RLS. Give the grantor a variable
+    # with the same name to exercise the upgraded rule's CURRENT_USER filter.
+    assert_sql_equals "SELECT df.setvar('upgrade_variable', 'grantor');" "OK" || return 1
     out=$(run_sql_capture "SET ROLE ${probe_role};
         SELECT df.setvar('upgrade_variable', 'first');
         SELECT df.setvar('upgrade_variable', 'second');
         SELECT df.unsetvar('upgrade_variable');") || { echo "$out"; return 1; }
     assert_sql_equals "SELECT count(*) FROM df.vars WHERE owner = '${probe_role}'::regrole;" "0" || return 1
+    assert_sql_equals "SELECT df.getvar('upgrade_variable');" "grantor" || return 1
+    out=$(run_sql_capture "SET ROLE ${probe_role};
+        SELECT df.setvar('upgrade_variable', 'third');
+        SELECT df.clearvars();") || { echo "$out"; return 1; }
+    assert_sql_equals "SELECT count(*) FROM df.vars WHERE owner = '${probe_role}'::regrole;" "0" || return 1
+    assert_sql_equals "SELECT df.getvar('upgrade_variable');" "grantor" || return 1
+    assert_sql_equals "SELECT df.unsetvar('upgrade_variable');" "OK" || return 1
 
     # Clean up the probe role.
     run_sql_capture "DROP OWNED BY ${probe_role}; DROP ROLE IF EXISTS ${probe_role};" >/dev/null 2>&1 || true
