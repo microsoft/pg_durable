@@ -169,4 +169,20 @@ BEGIN
 END $$;
 DROP TABLE _queued_cancel;
 
+-- After losing its engine record, a running local row can only be
+-- cancelled locally. A request would block on this queue fence.
+BEGIN;
+INSERT INTO df.instances(id,root_node,submitted_by,status)
+    VALUES ('ca110001','ca110001',current_user::regrole,'running');
+INSERT INTO df.nodes(id,instance_id,node_type,query,submitted_by,status)
+    VALUES ('ca110001','ca110001','SQL','SELECT 1',current_user::regrole,'running');
+DO $$ BEGIN
+    EXECUTE format('LOCK TABLE %I.orchestrator_queue IN SHARE MODE', df.duroxide_schema());
+    PERFORM df.cancel('ca110001');
+    IF df.status('ca110001') IS DISTINCT FROM 'cancelled' THEN
+        RAISE EXCEPTION 'TEST FAILED: missing engine record left an active local instance';
+    END IF;
+END $$;
+ROLLBACK;
+
 SELECT 'TEST PASSED: start fail-fast' AS result;

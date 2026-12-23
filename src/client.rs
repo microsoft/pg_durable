@@ -635,8 +635,8 @@ pub fn start_in_new_transaction(
     })
 }
 
-/// Prepare the client before locking the local row. Return false when a
-/// finalizer has already won, either locally or in the engine.
+/// Prepare the client before locking the local row. Return true when the
+/// caller should mark that row cancelled, even if no request was necessary.
 pub fn cancel_durable_function(
     instance_id: &str,
     reason: &str,
@@ -665,42 +665,52 @@ pub fn cancel_durable_function(
                 // The first dispatch replaces queued work with engine state.
                 // Inspect both in one snapshot, locking a materialized execution
                 // against its final acknowledgement until the enqueue commits.
-                let active: Option<bool> = sqlx::query_scalar(&format!(
-                    "SELECT COALESCE(
-                         (SELECT e.status OPERATOR(pg_catalog.<>) ALL(ARRAY['Completed','Failed'])
+                let (status, queued, known): (Option<String>, bool, bool) =
+                    sqlx::query_as(&format!(
+                        "SELECT
+                         (SELECT e.status
                           FROM {schema}.instances i JOIN {schema}.executions e
                             ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
                            AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
                           WHERE i.instance_id OPERATOR(pg_catalog.=) $1
                           FOR UPDATE OF i, e),
-                         (SELECT true FROM {schema}.orchestrator_queue q
-                          WHERE q.instance_id OPERATOR(pg_catalog.=) $1 LIMIT 1))"
-                ))
-                .bind(&inst_id)
-                .fetch_one(&mut *tx)
-                .await?;
-                let active = active.ok_or(sqlx::Error::RowNotFound)?;
-                if active {
-                    // Same provider call as Client::cancel_instance, on the
-                    // connection with the transaction-local server deadlines.
-                    sqlx::query(&format!(
-                        "SELECT {schema}.enqueue_orchestrator_work(
-                             $1, $2, pg_catalog.clock_timestamp(), NULL, NULL, NULL)"
+                         EXISTS (SELECT FROM {schema}.orchestrator_queue q
+                                 WHERE q.instance_id OPERATOR(pg_catalog.=) $1),
+                         EXISTS (SELECT FROM {schema}.instances i
+                                 WHERE i.instance_id OPERATOR(pg_catalog.=) $1)"
                     ))
                     .bind(&inst_id)
-                    .bind(&work_item)
-                    .execute(&mut *tx)
+                    .fetch_one(&mut *tx)
                     .await?;
+                match status.as_deref() {
+                    Some("Completed") => return Ok(false),
+                    // A cancellation can commit in the engine while the local
+                    // transaction rolls back. A missing engine and queue also
+                    // leave nothing to cancel except the stale local row.
+                    Some("Failed") => return Ok(true),
+                    None if !queued && !known => return Ok(true),
+                    None if !queued => return Err(sqlx::Error::RowNotFound),
+                    _ => {}
                 }
-                Ok::<_, sqlx::Error>(active)
+                // Same provider call as Client::cancel_instance, on the
+                // connection with the transaction-local server deadlines.
+                sqlx::query(&format!(
+                    "SELECT {schema}.enqueue_orchestrator_work(
+                         $1, $2, pg_catalog.clock_timestamp(), NULL, NULL, NULL)"
+                ))
+                .bind(&inst_id)
+                .bind(&work_item)
+                .execute(&mut *tx)
+                .await?;
+                Ok::<_, sqlx::Error>(true)
             }
             .await;
             match result {
-                Ok(active) => {
+                Ok(mark_cancelled) => {
                     tx.commit()
                         .await
                         .map_err(|e| format!("Cannot commit cancellation: {e}"))?;
-                    Ok(active)
+                    Ok(mark_cancelled)
                 }
                 Err(error) => {
                     tx.rollback()

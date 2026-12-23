@@ -158,6 +158,7 @@ BEGIN
         PERFORM dblink_exec('quota_trust_fence', format(
             'BEGIN; LOCK TABLE %I.executions IN SHARE MODE', df.duroxide_schema()
         ));
+        PERFORM dblink_exec('quota_trust_user', 'BEGIN');
         PERFORM * FROM dblink('quota_trust_user',
             format('SELECT df.cancel(%L)', instance)) AS cancelled(message TEXT);
         PERFORM dblink_exec('quota_trust_user', format($remote$
@@ -170,9 +171,24 @@ BEGIN
                 END;
             END $reject$;
         $remote$, mode));
+        PERFORM dblink_exec('quota_trust_user', 'ROLLBACK');
         PERFORM dblink_exec('quota_trust_fence', 'COMMIT');
-        PERFORM * FROM dblink('quota_trust_fence',
+        SELECT terminal.status INTO engine_status FROM dblink('quota_trust_fence',
             format('SELECT public._e2e_wait_for_engine_terminal(%L)', instance)) AS terminal(status TEXT);
+        IF engine_status IS DISTINCT FROM 'Failed' OR (SELECT status FROM dblink('quota_trust_user',
+            format('SELECT df.status(%L)', instance)) AS local_row(status text)) IS DISTINCT FROM 'running' THEN
+            RAISE EXCEPTION 'TEST FAILED: cancellation rollback did not leave a stale running row';
+        END IF;
+        -- A retry repairs the local status without sending a second cancellation.
+        PERFORM dblink_exec('quota_trust_fence', format(
+            'BEGIN; LOCK TABLE %I.orchestrator_queue IN SHARE MODE', df.duroxide_schema()));
+        PERFORM * FROM dblink('quota_trust_user',
+            format('SELECT df.cancel(%L)', instance)) AS cancelled(message TEXT);
+        PERFORM dblink_exec('quota_trust_fence', 'COMMIT');
+        IF (SELECT status FROM dblink('quota_trust_user',
+            format('SELECT df.status(%L)', instance)) AS local_row(status text)) IS DISTINCT FROM 'cancelled' THEN
+            RAISE EXCEPTION 'TEST FAILED: retry did not repair a rolled-back cancellation';
+        END IF;
 
         SELECT id INTO replacement FROM dblink('quota_trust_user', format(
             'SELECT df.start(''SELECT 1'', ''quota-trust-replacement'', NULL, %L)', mode

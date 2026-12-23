@@ -150,7 +150,10 @@ BEGIN
     RAISE NOTICE 'Workflow % is running (status: %, iterations: %)', inst_id, status, iteration_count;
 END $$;
 
--- Cancel from DIFFERENT connection using dblink
+-- A signal can hold KEY SHARE until its transaction ends. Cancellation
+-- changes no key and must not wait for this lock.
+BEGIN;
+SELECT id FROM df.instances WHERE id = (SELECT instance_id FROM _test_cross_cancel) FOR KEY SHARE;
 DO $$
 DECLARE
     inst_id TEXT;
@@ -161,12 +164,13 @@ BEGIN
     SELECT c.connstr INTO connstr FROM _dblink_conn c;
     
     SELECT * INTO result FROM dblink(
-        connstr,
+        connstr || ' options=''-c lock_timeout=1s''',
         format('SELECT df.cancel(%L, ''Canceled from external system'')', inst_id)
     ) AS t(result TEXT);
     
     RAISE NOTICE 'Cancel sent from other connection: %', result;
 END $$;
+COMMIT;
 
 DO $$
 DECLARE

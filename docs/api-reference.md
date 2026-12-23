@@ -598,13 +598,17 @@ df.signal('a1b2c3d4', 'approval', '{"approved": true}')
 Requests cancellation of a pending or running instance. `df.cancel()` prepares
 the engine client, then takes the table lock needed to update `df.instances`
 before locking the row or sending a request. It rechecks the status under
-the row lock. Both locks last until the calling transaction ends.
+`FOR NO KEY UPDATE`, which permits concurrent `FOR KEY SHARE` readers.
+Both locks last until the calling transaction ends.
 
-If the instance is already terminal locally or in the engine, the call returns
-the usual confirmation without sending another request or changing the outcome.
-Queued starts can be cancelled before first dispatch. Engine lookup and
-enqueue have server-side deadlines; a timeout or failed hand-off raises
-an SQL error.
+If the instance is already terminal locally, the call returns the usual
+confirmation without changing the outcome. Queued starts can be cancelled
+before first dispatch. If the local row is still active but the engine
+execution has failed, or both the engine instance and its queue entry are
+gone, `df.cancel()` marks the row `cancelled` without sending a request.
+This lets a caller retry a cancellation after rolling back its local update.
+Engine lookup and enqueue have server-side deadlines; a timeout or failed
+hand-off raises an SQL error.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|

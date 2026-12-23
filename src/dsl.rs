@@ -1723,8 +1723,8 @@ pub fn cancel(instance_id: &str, reason: default!(&str, "'Cancelled by user'")) 
     if active("") {
         Spi::connect_mut(|client| {
             let mut update = None;
-            let sent = cancel_durable_function(instance_id, reason, || {
-                // FOR UPDATE only takes ROW SHARE. Preparing the write first
+            let mark_cancelled = cancel_durable_function(instance_id, reason, || {
+                // FOR NO KEY UPDATE only takes ROW SHARE. Preparing the write first
                 // acquires ROW EXCLUSIVE before the row lock and engine request,
                 // without requiring table-level privileges.
                 update = Some(
@@ -1736,10 +1736,10 @@ pub fn cancel(instance_id: &str, reason: default!(&str, "'Cancelled by user'")) 
                     )
                     .unwrap_or_else(|e| pgrx::error!("Failed to prepare instance status update: {e}")),
                 );
-                active("FOR UPDATE")
+                active("FOR NO KEY UPDATE")
             })
             .unwrap_or_else(|e| pgrx::error!("Failed to cancel: {e}"));
-            if sent {
+            if mark_cancelled {
                 let plan = update.expect("cancellation requires a prepared status update");
                 let updated = client
                     .update(plan, Some(1), &[instance_id.into()])
