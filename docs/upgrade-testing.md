@@ -382,6 +382,19 @@ replace broad grants. B2 verifies that a newly granted role can unset and
 clear its variables after upgrade without removing another role's variable
 of the same name. No durable inputs or histories change.
 
+#### PUBLIC grants
+
+Fresh installs and upgrades accept `'PUBLIC'` in both usage helpers while
+preserving an exact quoted role named `"PUBLIC"`. Lowercase `'public'` targets
+all roles with helper definitions from 0.2.4 onward. The 0.2.2 and 0.2.3
+helpers require a matching `pg_roles` row. On those schemas, run
+`ALTER EXTENSION pg_durable UPDATE` to install newer helpers or
+[revoke the grants explicitly](../USER_GUIDE.md#hardening-upgraded-installs).
+
+B2 checks that an otherwise unprivileged role gains and then loses access
+through the upgraded helpers, including removal of the table-wide `df.vars`
+grant from 0.1.1.
+
 #### Database usage statistics
 
 Fresh installs and the upgrade script add `df.usage_stats`, a database-wide
