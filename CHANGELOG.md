@@ -28,9 +28,10 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   the last value still wins. `char(n)` results now work. Non-finite `numeric`
   values and infinite dates and timestamps produce strings instead of
   failing the step after the statement committed.
-- **JSON results (#456):** SQL steps now fail explicitly if a `json` key
-  or string contains U+0000. When a previously recorded result contains
-  U+0000, the worker saves the terminal node status without the result.
+- **JSON results (#456):** When a `json` key or string contains U+0000, the
+  worker records the node's status, logs a warning and leaves its stored
+  result `NULL`. The SQL step still succeeds. A later step that substitutes
+  U+0000 into SQL fails before running its statement.
 - **HTTP responses (#456):** If a response declared as text decodes to a
   string containing U+0000, the inline response now preserves the original
   bytes as base64 along with the status and headers.

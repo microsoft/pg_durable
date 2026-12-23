@@ -446,12 +446,14 @@ values. Cast unsupported types to a supported type such as `text`. An error
 reading a particular value can still occur after the statement has committed.
 
 PostgreSQL `json` accepts `\u0000` in a key or string, but `jsonb` cannot
-store that character. Returning it from a SQL step fails the step. Look for
-`U+0000` in the failed node's `result` using `df.instance_nodes()`. Return
-the `json` column as `text` to preserve its original escapes instead.
-If an older recording or another node such as `df.break()` supplies a value
-containing U+0000, the worker records the terminal status but discards the
-result. A discarded result is SQL `NULL`, not a zero-row query result.
+store that character. The SQL step still succeeds and its writes stand.
+The worker logs a warning and leaves the node's stored `result` as SQL
+`NULL`, not a zero-row result. This also applies to other nodes such as
+`df.break()`. Return the `json` column as `text` to preserve its escapes.
+
+If a later step substitutes a literal U+0000 into SQL, that step fails before
+its statement runs. Look for `U+0000` in the failed node's `result` using
+`df.instance_nodes()`.
 
 ### Cron Expression Format
 
@@ -3592,8 +3594,8 @@ WHERE status = 'failed';
 ```
 
 The failed node's `result` can contain an error message, such as a permission
-error or a JSON value containing `U+0000`. `df.result()` only returns the
-stored result of a completed root node.
+error or a `U+0000` substitution error. `df.result()` only returns the stored
+result of a completed root node.
 
 #### Step 3: Visualize the Execution Tree
 
