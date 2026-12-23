@@ -286,10 +286,11 @@ Idle scans follow `pg_durable.reconcile_interval`; pending pages continue after 
 satellite-retention, satellite-engine and registration-cleanup scans so an
 exhausted scan is not restarted on every continuation. Satellite retention takes
 one bounded page per origin, rotates to peers, and resumes saved per-origin
-cursors on subsequent rounds. Origins that finish or cannot make progress stay exhausted
-for the entire maintenance cycle, including while other scans continue. They are
-eligible again at the next scheduled cycle; a replacement installation UUID has
-its own independent cursor state.
+cursors on subsequent rounds. If a deadline expires before candidate processing,
+the worker gives age-only cleanup one more slice. If it interrupts a deletion,
+the worker retries that candidate with the saved cutoff before skipping a
+persistently stalled row. An exhausted origin waits for the next scheduled
+cycle; a replacement installation UUID has its own independent cursor state.
 
 Once per scan, the worker finds the cutoff for each role's newest 10,000
 terminal instances, then the cutoff for the newest 100,000 survivors in

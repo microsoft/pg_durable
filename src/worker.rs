@@ -1673,12 +1673,24 @@ impl MaintenanceProgress {
     }
 }
 
+enum OriginRetry {
+    AgeOnly,
+    Candidate(String),
+}
+
+#[derive(Default)]
+struct OriginRetentionPage {
+    after_id: Option<String>,
+    boundary: Option<RetentionBoundary>,
+    in_flight: Option<String>,
+    retry: Option<OriginRetry>,
+}
+
 #[derive(Default)]
 struct OriginRetentionCursor {
     origin: (i64, uuid::Uuid),
-    after_id: Option<String>,
-    boundary: Option<RetentionBoundary>,
-    pending: BTreeMap<(i64, uuid::Uuid), (String, Option<RetentionBoundary>)>,
+    page: OriginRetentionPage,
+    pending: BTreeMap<(i64, uuid::Uuid), OriginRetentionPage>,
     visited: HashSet<(i64, uuid::Uuid)>,
     finished: HashSet<(i64, uuid::Uuid)>,
 }
@@ -1687,26 +1699,32 @@ impl OriginRetentionCursor {
     fn enter(&mut self, origin: (i64, uuid::Uuid)) -> bool {
         self.visited.insert(origin);
         self.origin = origin;
-        self.after_id = None;
-        self.boundary = None;
-        if self.finished.contains(&origin) {
-            return false;
-        }
-        if let Some((after_id, boundary)) = self.pending.remove(&origin) {
-            self.after_id = Some(after_id);
-            self.boundary = boundary;
-        }
-        true
+        self.page = self.pending.remove(&origin).unwrap_or_default();
+        !self.finished.contains(&origin)
     }
 
-    fn resume_after_pass(&mut self, previous_id: Option<String>) -> bool {
-        let boundary = self.boundary.take();
-        if let Some(id) = self
-            .after_id
-            .take()
-            .filter(|id| Some(id) != previous_id.as_ref())
-        {
-            self.pending.insert(self.origin, (id, boundary));
+    fn resume_after_pass(&mut self, previous_id: Option<String>, timed_out: bool) -> bool {
+        let mut page = std::mem::take(&mut self.page);
+        let retry = page.retry.take();
+        if let Some(id) = page.in_flight.take() {
+            // Retry the interrupted row with the same cutoff. A second
+            // timeout on that row must not starve the rest of the page.
+            if matches!(retry, Some(OriginRetry::Candidate(previous)) if previous == id) {
+                page.after_id = Some(id);
+            } else {
+                page.retry = Some(OriginRetry::Candidate(id));
+            }
+        } else if timed_out && page.after_id == previous_id && retry.is_none() {
+            // Admission or selection spent the whole slice. Give age-only
+            // cleanup one turn, even if we have no starting ID yet.
+            page.retry = Some(OriginRetry::AgeOnly);
+            page.boundary = page.boundary.map(|boundary| RetentionBoundary {
+                expires_before: boundary.expires_before,
+                ..Default::default()
+            });
+        }
+        if page.retry.is_some() || (page.after_id.is_some() && page.after_id != previous_id) {
+            self.pending.insert(self.origin, page);
             return true;
         }
         self.finished.insert(self.origin);
@@ -1715,8 +1733,7 @@ impl OriginRetentionCursor {
 
     fn finish_round(&mut self) -> bool {
         self.origin = (0, uuid::Uuid::nil());
-        self.after_id = None;
-        self.boundary = None;
+        self.page = OriginRetentionPage::default();
         self.pending
             .retain(|origin, _| self.visited.contains(origin));
         self.visited.clear();
@@ -1732,7 +1749,7 @@ struct OriginRetentionCandidate {
 
 async fn retire_origin_candidates<Retire, Retired>(
     candidates: Vec<OriginRetentionCandidate>,
-    after_id: &mut Option<String>,
+    page: &mut OriginRetentionPage,
     mut retire: Retire,
 ) -> Result<(), String>
 where
@@ -1740,17 +1757,14 @@ where
     Retired: std::future::Future<Output = Result<(), String>>,
 {
     if candidates.is_empty() {
-        *after_id = None;
+        page.after_id = None;
     }
-    for (index, candidate) in candidates.into_iter().enumerate() {
-        let id = candidate.id.clone();
-        // If the first row alone times out, move past it. Otherwise keep
-        // the last completed cursor until the in-flight row has a result.
-        if index == 0 {
-            *after_id = Some(id.clone());
-        }
+    for candidate in candidates {
+        page.in_flight = Some(candidate.id.clone());
         let result = retire(candidate).await;
-        *after_id = Some(id);
+        // A reported error defers the row to the next scan. An interrupted
+        // operation has no result and leaves the previous cursor intact.
+        page.after_id = page.in_flight.take();
         result?;
     }
     Ok(())
@@ -1791,7 +1805,7 @@ async fn sweep_registered_origins(
                 .map_err(|_| "Invalid registered database OID")?,
             installation_id,
         };
-        let previous_id = cursor.after_id.clone();
+        let previous_id = cursor.page.after_id.clone();
         // Reserve the last five seconds for age selection and retirement.
         // Connection setup and activity lookup also consume the ranking budget.
         let deadline = Instant::now() + ORIGIN_OPERATION_TIMEOUT;
@@ -1804,7 +1818,7 @@ async fn sweep_registered_origins(
                 schema,
                 &origin,
                 retention_days,
-                cursor,
+                &mut cursor.page,
                 rank_by,
             )
             .await;
@@ -1812,12 +1826,13 @@ async fn sweep_registered_origins(
             result
         })
         .await;
+        let timed_out = result.is_err();
         match result {
             Ok(Ok(())) => {}
             Ok(Err(error)) => log!("pg_durable: retention for origin {origin:?} deferred: {error}"),
             Err(_) => log!("pg_durable: retention for origin {origin:?} timed out"),
         }
-        cursor.resume_after_pass(previous_id);
+        cursor.resume_after_pass(previous_id, timed_out);
     }
     Ok(true)
 }
@@ -1828,7 +1843,7 @@ async fn retire_origin_instances(
     schema: &str,
     origin: &Origin,
     retention_days: i32,
-    cursor: &mut OriginRetentionCursor,
+    cursor: &mut OriginRetentionPage,
     rank_by: Instant,
 ) -> Result<(), String> {
     let candidates = satellite_retention_candidates(
@@ -1843,7 +1858,7 @@ async fn retire_origin_instances(
     .await
     .map_err(|error| error.to_string())?;
     let full_page = candidates.len() == ORIGIN_RETENTION_PAGE as usize;
-    retire_origin_candidates(candidates, &mut cursor.after_id, |candidate| async move {
+    retire_origin_candidates(candidates, cursor, |candidate| async move {
         let engine_id = origin.engine_id(&candidate.id);
         if origin_local_id(origin, &engine_id).is_none() {
             return Ok(());
@@ -1906,7 +1921,7 @@ async fn satellite_retention_candidates(
     schema: &str,
     origin: &Origin,
     retention_days: i32,
-    cursor: &mut OriginRetentionCursor,
+    cursor: &mut OriginRetentionPage,
     rank_by: Instant,
 ) -> Result<Vec<OriginRetentionCandidate>, sqlx::Error> {
     // Attest before BEGIN so the first snapshot is taken under the metadata locks.
@@ -1926,6 +1941,16 @@ async fn satellite_retention_candidates(
 
     let boundary = match &cursor.boundary {
         Some(boundary) => boundary,
+        None if matches!(cursor.retry, Some(OriginRetry::AgeOnly)) => cursor.boundary.insert(
+            retention_boundary(
+                &mut tx,
+                retention_days,
+                RETENTION_PER_ROLE,
+                RETENTION_PER_DATABASE,
+                None,
+            )
+            .await?,
+        ),
         None => {
             // Starts commit their enqueue before their local row can commit.
             // Pin the satellite row set first so a later start cannot count.
@@ -3636,12 +3661,12 @@ mod tests {
             .unwrap()
             .block_on(async {
                 for undecidable_prefix in [false, true] {
-                    let mut after_id = None;
+                    let mut page = OriginRetentionPage::default();
                     let mut deleted = Vec::new();
                     let mut attempts = Vec::new();
                     let target = format!("{:08x}", RECLAIM_BATCH + 1);
                     let mut passes = 0;
-                    while after_id.as_deref() != Some(target.as_str()) {
+                    while page.after_id.as_deref() != Some(target.as_str()) {
                         let candidates: Vec<_> = (u32::from(!undecidable_prefix)
                             ..=RECLAIM_BATCH + 1)
                             .map(|index| OriginRetentionCandidate {
@@ -3649,12 +3674,14 @@ mod tests {
                                 xmin: "1".into(),
                             })
                             .filter(|candidate| {
-                                after_id.as_ref().is_none_or(|last| candidate.id > *last)
+                                page.after_id
+                                    .as_ref()
+                                    .is_none_or(|last| candidate.id > *last)
                             })
                             .take(RECLAIM_BATCH as usize)
                             .collect();
                         assert!(candidates.len() <= RECLAIM_BATCH as usize);
-                        let _ = retire_origin_candidates(candidates, &mut after_id, |candidate| {
+                        let _ = retire_origin_candidates(candidates, &mut page, |candidate| {
                             let id = candidate.id;
                             attempts.push(id.clone());
                             let result = if id == "00000000" {
@@ -3685,86 +3712,125 @@ mod tests {
     }
 
     #[test]
+    fn origin_retention_retries_a_stalled_scan_once_by_age() {
+        let origin = (42, uuid::Uuid::from_u128(7));
+        for ranked in [false, true] {
+            let mut cursor = OriginRetentionCursor::default();
+            assert!(cursor.enter(origin));
+            if ranked {
+                cursor.page.boundary = Some(RetentionBoundary {
+                    expires_before: "2026-01-01".into(),
+                    database_id: Some("00000002".into()),
+                    ..Default::default()
+                });
+            }
+            assert!(cursor.resume_after_pass(None, true));
+            assert!(cursor.finish_round());
+            assert!(cursor.enter(origin));
+            assert!(matches!(cursor.page.retry, Some(OriginRetry::AgeOnly)));
+            if ranked {
+                let boundary = cursor.page.boundary.as_ref().unwrap();
+                assert_eq!(boundary.expires_before, "2026-01-01");
+                assert!(boundary.database_id.is_none());
+            }
+            assert!(!cursor.resume_after_pass(None, true));
+            assert!(!cursor.finish_round());
+            assert!(!cursor.enter(origin));
+        }
+    }
+
+    #[test]
     fn worker_origin_retention_timeout_keeps_candidate_progress() {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap()
             .block_on(async {
-                let mut after_id = None;
-                let candidates = vec![OriginRetentionCandidate {
-                    id: "00000001".to_string(),
+                let origin = (42, uuid::Uuid::from_u128(7));
+                let mut cursor = OriginRetentionCursor::default();
+                assert!(cursor.enter(origin));
+                cursor.page.boundary = Some(RetentionBoundary {
+                    database_id: Some("00000004".into()),
+                    ..Default::default()
+                });
+                let candidate = |id: &str| OriginRetentionCandidate {
+                    id: id.into(),
                     xmin: "1".into(),
-                }];
+                };
                 assert!(tokio::time::timeout(
                     Duration::ZERO,
-                    retire_origin_candidates(candidates, &mut after_id, |_| {
+                    retire_origin_candidates(vec![candidate("00000001")], &mut cursor.page, |_| {
                         std::future::pending::<Result<(), String>>()
                     }),
                 )
                 .await
                 .is_err());
-                assert_eq!(after_id.as_deref(), Some("00000001"));
-                let page = ["00000001", "00000002"]
-                    .into_iter()
-                    .map(|id| OriginRetentionCandidate {
-                        id: id.into(),
-                        xmin: "1".into(),
-                    })
-                    .collect();
-                let mut partial = None;
+                assert_eq!(cursor.page.after_id, None, "the first row did not commit");
+                assert!(cursor.resume_after_pass(None, true));
+                assert!(cursor.enter((43, uuid::Uuid::from_u128(8))));
+                assert!(cursor.page.retry.is_none());
+                assert!(cursor.enter(origin));
+                assert_eq!(cursor.page.after_id, None);
+                assert_eq!(
+                    cursor
+                        .page
+                        .boundary
+                        .as_ref()
+                        .unwrap()
+                        .database_id
+                        .as_deref(),
+                    Some("00000004")
+                );
+                let mut retired = Vec::new();
+                let page = vec![candidate("00000001"), candidate("00000002")];
                 assert!(tokio::time::timeout(
                     Duration::ZERO,
-                    retire_origin_candidates(page, &mut partial, |candidate| async move {
-                        if candidate.id == "00000002" {
-                            std::future::pending::<()>().await;
+                    retire_origin_candidates(page, &mut cursor.page, |row| {
+                        let stalled = row.id == "00000002";
+                        if !stalled {
+                            retired.push(row.id);
                         }
-                        Ok(())
+                        async move {
+                            if stalled {
+                                std::future::pending::<()>().await;
+                            }
+                            Ok(())
+                        }
                     }),
                 )
                 .await
                 .is_err());
-                assert_eq!(
-                    partial, after_id,
-                    "do not skip a row interrupted at the end of a slice"
-                );
-
-                let mut cursor = OriginRetentionCursor {
-                    origin: (42, uuid::Uuid::from_u128(7)),
-                    after_id,
-                    ..Default::default()
-                };
-                assert!(cursor.resume_after_pass(None));
-                cursor.enter(cursor.origin);
-                let mut retired = Vec::new();
-                let candidates = ["00000001", "00000002"]
-                    .into_iter()
-                    .filter(|id| Some(*id) > cursor.after_id.as_deref())
-                    .map(|id| OriginRetentionCandidate {
-                        id: id.to_string(),
-                        xmin: "1".into(),
-                    })
-                    .collect();
-                retire_origin_candidates(candidates, &mut cursor.after_id, |candidate| {
-                    retired.push(candidate.id);
-                    std::future::ready(Ok(()))
-                })
+                assert_eq!(retired, vec!["00000001"]);
+                assert!(cursor.resume_after_pass(None, true));
+                assert!(cursor.enter(origin));
+                assert_eq!(cursor.page.after_id.as_deref(), Some("00000001"));
+                assert!(tokio::time::timeout(
+                    Duration::ZERO,
+                    retire_origin_candidates(vec![candidate("00000002")], &mut cursor.page, |_| {
+                        std::future::pending::<Result<(), String>>()
+                    }),
+                )
                 .await
-                .unwrap();
-                assert_eq!(retired, vec!["00000002"]);
+                .is_err());
+                assert!(cursor.resume_after_pass(Some("00000001".into()), true));
+                assert!(cursor.enter(origin));
+                assert_eq!(
+                    cursor.page.after_id.as_deref(),
+                    Some("00000002"),
+                    "skip a persistently stalled row after its retry"
+                );
 
                 retire_origin_candidates(
                     Vec::new(),
-                    &mut cursor.after_id,
+                    &mut cursor.page,
                     |_| -> std::future::Ready<Result<(), String>> {
                         panic!("an exhausted page cannot retire an instance");
                     },
                 )
                 .await
                 .unwrap();
-                assert!(!cursor.resume_after_pass(Some("00000002".to_string())));
-                assert_eq!(cursor.after_id, None);
-                let origin = cursor.origin;
+                assert!(!cursor.resume_after_pass(Some("00000002".to_string()), false));
+                assert_eq!(cursor.page.after_id, None);
                 assert!(!cursor.enter(origin));
                 let mut progress = MaintenanceProgress {
                     control: false,
@@ -3776,17 +3842,14 @@ mod tests {
                 };
                 assert!(!progress.finish_slice(&mut cursor));
                 assert!(cursor.enter(origin));
-                let candidates = vec![OriginRetentionCandidate {
-                    id: "00000001".to_string(),
-                    xmin: "1".into(),
-                }];
-                retire_origin_candidates(candidates, &mut cursor.after_id, |candidate| {
+                let candidates = vec![candidate("00000002")];
+                retire_origin_candidates(candidates, &mut cursor.page, |candidate| {
                     retired.push(candidate.id);
                     std::future::ready(Ok(()))
                 })
                 .await
                 .unwrap();
-                assert_eq!(retired, vec!["00000002", "00000001"]);
+                assert_eq!(retired, vec!["00000001", "00000002"]);
             });
     }
 
@@ -3829,11 +3892,11 @@ mod tests {
             let origin = (42, uuid::Uuid::from_u128(7));
             let mut cursor = OriginRetentionCursor::default();
             assert!(cursor.enter(origin));
-            cursor.boundary = Some(retention_boundary(&mut tx,30,2,5,satellite).await.unwrap());
+            cursor.page.boundary = Some(retention_boundary(&mut tx,30,2,5,satellite).await.unwrap());
             let mut deleted = Vec::new();
             loop {
-                let previous = cursor.after_id.clone();
-                let mut page = retention_candidates(&mut tx,cursor.boundary.as_ref().unwrap(),
+                let previous = cursor.page.after_id.clone();
+                let mut page = retention_candidates(&mut tx,cursor.page.boundary.as_ref().unwrap(),
                     previous.as_deref(),Some(1),false).await.unwrap();
                 let Some(candidate) = page.pop() else { break };
                 sqlx::query("DELETE FROM df.instances WHERE id=$1").bind(&candidate.id).execute(&mut *tx).await.unwrap();
@@ -3841,11 +3904,11 @@ mod tests {
                     sqlx::query("UPDATE df.instances SET status='completed',completed_at=clock_timestamp() WHERE id='0000000c'")
                         .execute(&mut *tx).await.unwrap();
                 }
-                cursor.after_id = Some(candidate.id.clone());
+                cursor.page.after_id = Some(candidate.id.clone());
                 deleted.push(candidate.id);
-                assert!(cursor.resume_after_pass(previous));
+                assert!(cursor.resume_after_pass(previous, false));
                 assert!(cursor.enter((43, uuid::Uuid::from_u128(8))));
-                assert!(cursor.boundary.is_none());
+                assert!(cursor.page.boundary.is_none());
                 assert!(cursor.enter(origin));
             }
             assert_eq!(deleted,["00000001","00000004","00000005","00000008","00000009","0000000a"]);
@@ -3864,20 +3927,20 @@ mod tests {
         let replacement = (42, uuid::Uuid::from_u128(8));
         let mut cursor = OriginRetentionCursor::default();
         cursor.enter(first);
-        cursor.after_id = Some("deadbeef".to_string());
-        assert!(cursor.resume_after_pass(None));
+        cursor.page.after_id = Some("deadbeef".to_string());
+        assert!(cursor.resume_after_pass(None, false));
         cursor.enter((43, uuid::Uuid::from_u128(8)));
-        assert_eq!(cursor.after_id, None);
+        assert_eq!(cursor.page.after_id, None);
         cursor.enter(first);
-        assert_eq!(cursor.after_id.as_deref(), Some("deadbeef"));
+        assert_eq!(cursor.page.after_id.as_deref(), Some("deadbeef"));
         cursor.enter(replacement);
-        assert_eq!(cursor.after_id, None);
-        cursor.after_id = Some("cafebabe".to_string());
+        assert_eq!(cursor.page.after_id, None);
+        cursor.page.after_id = Some("cafebabe".to_string());
         cursor.enter((43, uuid::Uuid::from_u128(8)));
-        assert_eq!(cursor.after_id, None);
-        cursor.after_id = Some("deadbeef".to_string());
-        assert!(!cursor.resume_after_pass(Some("deadbeef".to_string())));
-        assert_eq!(cursor.after_id, None);
+        assert_eq!(cursor.page.after_id, None);
+        cursor.page.after_id = Some("deadbeef".to_string());
+        assert!(!cursor.resume_after_pass(Some("deadbeef".to_string()), false));
+        assert_eq!(cursor.page.after_id, None);
         assert!(!cursor.enter((43, uuid::Uuid::from_u128(8))));
         assert!(cursor.enter((43, uuid::Uuid::from_u128(9))));
     }
@@ -3901,7 +3964,7 @@ mod tests {
                                 continue;
                             }
                             visits[index] += 1;
-                            let previous = cursor.after_id.clone();
+                            let previous = cursor.page.after_id.clone();
                             // Empty, persistently failing, unavailable, and long scan.
                             if index != 2 {
                                 let count = match index {
@@ -3915,29 +3978,30 @@ mod tests {
                                         xmin: "1".into(),
                                     })
                                     .filter(|row| {
-                                        cursor.after_id.as_ref().is_none_or(|last| row.id > *last)
+                                        cursor
+                                            .page
+                                            .after_id
+                                            .as_ref()
+                                            .is_none_or(|last| row.id > *last)
                                     })
                                     .take(2)
                                     .collect();
                                 let full = candidates.len() == 2;
-                                let result = retire_origin_candidates(
-                                    candidates,
-                                    &mut cursor.after_id,
-                                    |_| {
+                                let result =
+                                    retire_origin_candidates(candidates, &mut cursor.page, |_| {
                                         attempts[index] += 1;
                                         std::future::ready(if index == 1 {
                                             Err("persistent failure".into())
                                         } else {
                                             Ok(())
                                         })
-                                    },
-                                )
-                                .await;
+                                    })
+                                    .await;
                                 if result.is_ok() && !full {
-                                    cursor.after_id = None;
+                                    cursor.page.after_id = None;
                                 }
                             }
-                            cursor.resume_after_pass(previous);
+                            cursor.resume_after_pass(previous, false);
                         }
                         if !cursor.finish_round() {
                             break;
@@ -3971,8 +4035,8 @@ mod tests {
         let mut cursor = OriginRetentionCursor::default();
         let removed = (42, uuid::Uuid::from_u128(7));
         assert!(cursor.enter(removed));
-        cursor.after_id = Some("00000001".into());
-        assert!(cursor.resume_after_pass(None));
+        cursor.page.after_id = Some("00000001".into());
+        assert!(cursor.resume_after_pass(None, false));
         assert!(cursor.finish_round());
         // The registration is no longer seen on the following registry traversal.
         assert!(!cursor.finish_round());
