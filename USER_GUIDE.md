@@ -2654,29 +2654,34 @@ Notes:
   `completed`), otherwise from `created_at`. `updated_at` is intentionally **not**
   used, because it is user-writable and would let a low-privilege user influence
   what is removed.
-- In the control database, retention skips locked instances and checks
-  each workflow and its descendants together. A running execution, queued
-  work or an outstanding dispatch token defers that tree, not its peers.
-  An unused timer more than three minutes from dispatch is an exception:
-  the worker can remove it with a finished tree if it can lock the timer
-  without waiting. It rechecks dispatch tokens before deletion and does
-  not take the dispatcher's advisory locks.
-- Control retention deletes engine records and `df` rows in one transaction.
-  A failed batch rolls back and is retried in smaller pages. The worker
-  allows up to a minute to delete a single tree's engine history without
-  extending lock waits. Each page has a 90-second transaction timeout.
-  A failure on an individual tree defers it until the next scan.
-- The checks do not prevent new messages after the last check. A late
-  acknowledgement for an already finished workflow can leave an engine
-  execution marked `Running` with no instance, history or `df` row. This
-  does not rerun the workflow's SQL. The orphan scan cannot find an
+- In the control database, retention skips locked instances and checks each
+  workflow and its descendants together. A running execution, queued work
+  other than timers, or an outstanding dispatch token defers that tree,
+  not its peers.
+- A finished workflow can leave unused timers, for example when a signal
+  arrives before its timeout. The worker removes unclaimed timers in a
+  short transaction, even if they are already due. It leaves claimed timers
+  alone and defers their trees. This cleanup stays committed even if the
+  subsequent history deletion fails.
+- The worker skips instances locked or changed since timer cleanup and
+  rechecks all queues and dispatch tokens. It deletes engine history and
+  `df` rows in one transaction. A failed batch rolls back and is retried
+  in smaller pages. Deleting one tree's engine history has no statement
+  timeout, so a very large history can take a long time to remove without
+  starting over on each pass. Lock waits remain limited to 1.5 seconds.
+- A new engine message can arrive after the last check. Its acknowledgement
+  may wait for the same instance's deletion to finish. If both dispatchers
+  are waiting, other workflows can be delayed. A late acknowledgement
+  for a finished workflow can also leave an engine execution marked
+  `Running` with no instance, history or `df` row. This does not
+  rerun the workflow's SQL. The orphan scan cannot find an
   execution without an instance. If the root's submission record still
   exists, it can continue to count against the retained quota.
 - For satellites, the two stores are in different databases. The worker
   deletes engine records first; if the satellite delete fails, `df` rows
   can remain without their engine records until a later pass succeeds.
-- Reconciliation is best-effort: if a pass fails it is logged and retried on the
-  next interval; it never stops workflow execution.
+- Reconciliation is best-effort: the worker logs failures and retries on
+  later passes.
 - If you need to retain terminal history beyond these limits (e.g. for auditing),
   copy the rows you care about into your own table before they age out.
 
