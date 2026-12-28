@@ -343,9 +343,12 @@ recorded input shape or SQL API changes are required.
 ### Satellite Drop
 
 Dropping a satellite removes its local metadata, leaving control and peer
-installations intact. **pg_durable's own DROP protection covers short metadata
-transactions, not arbitrary SQL/HTTP activities.** Ordinary PostgreSQL locks
-held by caller transactions or user SQL can still delay DDL. This deliberately replaces
+installations intact. **pg_durable's own DROP protection covers its metadata
+transactions, not arbitrary SQL/HTTP activities.** Most of them are short.
+Retention is the exception: it keeps its satellite transaction open while it
+deletes a workflow's history in control. That has no time limit, so a large
+history can delay a conflicting `DROP`. Ordinary PostgreSQL locks held by
+caller transactions or user SQL can also delay DDL. This deliberately replaces
 the initial multi-database patch's activity-long guards. There is no DDL hook,
 automatic drain, or new administrative quiesce API.
 
