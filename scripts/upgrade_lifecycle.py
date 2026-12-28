@@ -263,6 +263,19 @@ class Cluster:
                                    OR h.instance_id LIKE c.instance_id || '::%')
                               AND h.event_data::jsonb->>'type'='ExternalSubscribed'
                               AND h.event_data::jsonb->>'name'='resume') AS subscribed,
+                    -- Whether any execution of the instance or its children recorded
+                    -- folded node-status inputs.
+                    EXISTS (SELECT FROM {self.schema}.history h
+                            WHERE (h.instance_id=c.instance_id
+                                   OR h.instance_id LIKE c.instance_id || '::%')
+                              AND h.event_data::jsonb->>'type'='ActivityScheduled'
+                              AND ((h.event_data::jsonb->>'name'
+                                        ='pg_durable::activity::execute-sql'
+                                    AND h.event_data::jsonb->>'input' LIKE '%"node_status":%')
+                                OR (h.event_data::jsonb->>'name'
+                                        ='pg_durable::activity::update-node-status'
+                                    AND h.event_data::jsonb->>'input'
+                                        LIKE '%"also_node_ids":%'))) AS folded_status,
                     coalesce((SELECT jsonb_agg(jsonb_build_object(
                         'path', m.path, 'occurrence', m.occurrence,
                         'value', m.value, 'executed_by', m.executed_by)
@@ -281,13 +294,13 @@ class Cluster:
             ) c;
         """, role=ROLE))
 
-    def validate(self, expected_names, completed):
+    def validate(self, expected_names, completed, folded=frozenset()):
         deadline = time.monotonic() + self.timeout
         while True:
             state = self.state()
             require_equal({case["name"] for case in state}, set(expected_names))
             problems = [f"{case['name']}: {problem}" for case in state
-                        for problem in case_problems(case, completed)]
+                        for problem in case_problems(case, completed, folded)]
             if not problems:
                 for case in state:
                     if not case["waiting"]:
@@ -300,7 +313,7 @@ class Cluster:
             time.sleep(0.1)
 
 
-def case_problems(case, completed):
+def case_problems(case, completed, folded=frozenset()):
     problems = []
     shape = SHAPES[case["shape"]]
     waiting = case["waiting"]
@@ -309,6 +322,11 @@ def case_problems(case, completed):
         problems.append(f"expected {expected_status} in all monitoring surfaces")
     if not case["listed"]:
         problems.append("missing from df.list_instances")
+    # Instances keep the node-status mode their graph was loaded with for life,
+    # including loop continuations and child orchestrations.
+    if case["folded_status"] != (case["name"] in folded):
+        problems.append("folded node status despite pre-upgrade start" if case["folded_status"]
+                        else "new-binary instance did not fold node status")
     expected_counts = shape["before"] if waiting else shape["after"]
     actual_counts = path_counts(case["marks"])
     if actual_counts != expected_counts:
@@ -351,11 +369,13 @@ def exercise(cluster, previous, current, old_package, new_package, output,
              non_superuser_worker=False):
     completed = {}
     names = [f"{family}-b1" for family in FAMILIES] + [f"{family}-b2" for family in FAMILIES]
+    # Cases the new binary starts; every other case was recorded by N-1.
+    folded = set()
 
     def check(phase, binary, schema):
         cluster.versions(binary, schema)
         require_equal(cluster.sql("SELECT df.getvar('lifecycle_increment');", role=ROLE), "999")
-        state = cluster.validate(names, completed)
+        state = cluster.validate(names, completed, folded)
         (output / f"{phase}.json").write_text(json.dumps(state, indent=2) + "\n")
         print(f"{phase}: {len(state)} instances validated (binary {binary}, schema {schema})",
               flush=True)
@@ -401,6 +421,7 @@ def exercise(cluster, previous, current, old_package, new_package, output,
         cluster.start_sequence("seq-binary-b2", waiting=True)
         cluster.start_case("quoting-binary-b2", "quoting", True)
         names += ["seq-done-b1", "seq-binary-b2", "quoting-binary-b2"]
+        folded.update(["seq-done-b1", "seq-binary-b2", "quoting-binary-b2"])
         check("b1", current, previous)
 
         # B2: new binary, new schema. Resume every -b2 case and start a fresh one.
@@ -414,6 +435,7 @@ def exercise(cluster, previous, current, old_package, new_package, output,
         cluster.release("quoting-binary-b2")
         cluster.start_sequence("seq-done-b2")
         names += ["seq-done-b2"]
+        folded.add("seq-done-b2")
         check("b2", current, current)
     finally:
         cluster.stop()

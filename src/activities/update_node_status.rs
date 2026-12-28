@@ -130,6 +130,159 @@ pub(crate) async fn finish_fenced_status_update(
     Ok("Node status write fenced (superseded by newer generation)".to_string())
 }
 
+/// Marks nodes running once an `execute_sql` activity's statement is admitted, in
+/// graphs whose node status is folded into the SQL activities.
+///
+/// Best-effort and single-attempt, like the separate status activity it replaces:
+/// a failure is traced and the statement still runs. It writes before any user
+/// effect, so it never delays acknowledging work that has already happened.
+pub(crate) async fn mark_running(
+    ctx: &ActivityContext,
+    pool: &PgPool,
+    status: &crate::activities::execute_sql::SqlNodeStatus,
+) {
+    let result = async {
+        let origin = crate::origin::Origin::from_engine_id(ctx.instance_id())?;
+        try_mark_running(pool, origin.as_ref(), status)
+            .await
+            .map_err(|error| error.to_string())
+    }
+    .await;
+    if let Err(error) = result {
+        ctx.trace_warn(format!("Node running status not recorded: {error}"));
+    }
+}
+
+async fn try_mark_running(
+    pool: &PgPool,
+    origin: Option<&crate::origin::Origin>,
+    status: &crate::activities::execute_sql::SqlNodeStatus,
+) -> Result<(), sqlx::Error> {
+    let mut tx = crate::origin::begin_metadata(pool, origin).await?;
+    // The statement holds a connection permit while it waits for this write, so skip
+    // the write rather than wait for another transaction's row locks.
+    let rows: Vec<(String, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT id::pg_catalog.text, status, status_details FROM df.nodes \
+         WHERE instance_id OPERATOR(pg_catalog.=) $1 \
+           AND id OPERATOR(pg_catalog.=) ANY($2::pg_catalog.text[]) \
+         ORDER BY id FOR UPDATE NOWAIT",
+    )
+    .bind(&status.instance_id)
+    .bind(&status.node_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let writable: Vec<String> = rows
+        .into_iter()
+        .filter(|(_, current, details)| {
+            running_write_allowed(
+                &status.execution_id,
+                current.as_deref(),
+                execution_id_from_details(details.as_ref()),
+            )
+        })
+        .map(|(id, ..)| id)
+        .collect();
+    if !writable.is_empty() {
+        let mut update = QueryBuilder::<Postgres>::new("");
+        push_status_update(
+            &mut update,
+            "running",
+            None,
+            Some(&status.execution_id),
+            true,
+        );
+        update
+            .push(", updated_at = pg_catalog.now() WHERE instance_id OPERATOR(pg_catalog.=) ")
+            .push_bind(status.instance_id.as_str())
+            .push(" AND id OPERATOR(pg_catalog.=) ANY(")
+            .push_bind(writable)
+            .push("::pg_catalog.text[])");
+        update.build().execute(&mut *tx).await?;
+    }
+    tx.commit().await
+}
+
+/// Whether an activity-side `running` write may replace a node's current state.
+fn running_write_allowed(
+    incoming: &str,
+    current_status: Option<&str>,
+    existing: Option<&str>,
+) -> bool {
+    if incoming_stamp_is_superseded(incoming, existing) {
+        return false;
+    }
+    // A terminal status with this same stamp was written by the orchestration after it
+    // accepted the node's outcome; a late or duplicate attempt must not undo it.
+    !(matches!(current_status, Some("completed" | "failed")) && existing == Some(incoming))
+}
+
+/// Writes one terminal status to a node and to the THEN nodes that transition with
+/// it in folded graphs, fencing each row like the single-node path.
+async fn write_folded_status(
+    mut tx: Transaction<'static, Postgres>,
+    instance_id: &str,
+    node_id: &str,
+    also_node_ids: Vec<String>,
+    status: &str,
+    result: Option<&str>,
+    execution_id: &str,
+) -> Result<String, String> {
+    let mut targets = also_node_ids;
+    targets.push(node_id.to_string());
+    targets.sort();
+    targets.dedup();
+
+    // Lock in id order so concurrent multi-row status writers cannot deadlock.
+    let rows: Vec<(String, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT id::pg_catalog.text, status_details FROM df.nodes \
+         WHERE instance_id OPERATOR(pg_catalog.=) $1 \
+           AND id OPERATOR(pg_catalog.=) ANY($2::pg_catalog.text[]) \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(instance_id)
+    .bind(&targets)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| format!("Failed to lock node status rows: {e}"))?;
+    if rows.len() != targets.len() {
+        return Err(format!(
+            "update_node_status found {} of {} nodes for node {node_id} in instance {instance_id}",
+            rows.len(),
+            targets.len()
+        ));
+    }
+
+    let writable: Vec<String> = rows
+        .into_iter()
+        .filter(|(_, details)| {
+            !incoming_stamp_is_superseded(execution_id, execution_id_from_details(details.as_ref()))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if writable.is_empty() {
+        return finish_fenced_status_update(tx).await;
+    }
+
+    let mut update = QueryBuilder::<Postgres>::new("");
+    push_status_update(&mut update, status, result, Some(execution_id), true);
+    update
+        .push(", updated_at = pg_catalog.now() WHERE instance_id OPERATOR(pg_catalog.=) ")
+        .push_bind(instance_id)
+        .push(" AND id OPERATOR(pg_catalog.=) ANY(")
+        .push_bind(writable)
+        .push("::pg_catalog.text[])");
+    update
+        .build()
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("Failed to update node status: {e}"))?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit node status update transaction: {e}"))?;
+    Ok("Node status updated".to_string())
+}
+
 /// Update the status and optionally the result of a node in df.nodes.
 pub async fn execute(
     ctx: ActivityContext,
@@ -165,6 +318,13 @@ pub async fn execute(
     // stamp's second token (the root loop generation) to derive pending/skipped.
     let execution_id = input.get("execution_id").and_then(|v| v.as_str());
 
+    // Folded graphs only: THEN nodes that take this node's terminal status with it.
+    let also_node_ids: Vec<String> = match input.get("also_node_ids") {
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|e| format!("Invalid also_node_ids: {e}"))?,
+        None => Vec::new(),
+    };
+
     // Only write status_details when the binary supplies a stamp AND the running
     // schema actually has the column (Scenario B1: a newer .so may run against a
     // pre-0.2.4 schema lacking it -- degrade to the plain status/result write).
@@ -173,6 +333,26 @@ pub async fn execute(
         .await
         .map_err(|error| format!("Node status origin validation failed: {error}"))?;
     let write_details = execution_id.is_some() && status_details_present(&mut tx).await?;
+
+    if !also_node_ids.is_empty() {
+        // The graph loader only folds status when the schema has status_details.
+        let Some(execution_id) = execution_id.filter(|_| write_details) else {
+            return Err(
+                "also_node_ids requires an execution stamp and df.nodes.status_details".to_string(),
+            );
+        };
+        return write_folded_status(
+            tx,
+            instance_id,
+            node_id,
+            also_node_ids,
+            status,
+            result,
+            execution_id,
+        )
+        .await
+        .inspect_err(|err_msg| ctx.trace_info(err_msg.clone()));
+    }
 
     let mut update = QueryBuilder::<Postgres>::new("");
     push_status_update(&mut update, status, result, execution_id, write_details);
@@ -326,6 +506,45 @@ mod tests {
         assert!(!incoming_stamp_is_superseded(
             "legacy",
             Some("root::1::loop::2")
+        ));
+    }
+
+    #[test]
+    fn activity_running_write_never_reopens_an_accepted_outcome() {
+        assert!(running_write_allowed("root::1", Some("pending"), None));
+        assert!(running_write_allowed(
+            "root::1",
+            Some("running"),
+            Some("root::1")
+        ));
+        // A terminal status in the same generation was written by the orchestration
+        // after it accepted the outcome; a late or duplicate attempt must not undo it.
+        assert!(!running_write_allowed(
+            "root::1",
+            Some("completed"),
+            Some("root::1")
+        ));
+        assert!(!running_write_allowed(
+            "root::1",
+            Some("failed"),
+            Some("root::1")
+        ));
+        // A newer loop generation runs the node again.
+        assert!(running_write_allowed(
+            "root::2",
+            Some("completed"),
+            Some("root::1")
+        ));
+        // A superseded generation never writes, terminal or not.
+        assert!(!running_write_allowed(
+            "root::1",
+            Some("running"),
+            Some("root::2")
+        ));
+        assert!(!running_write_allowed(
+            "root::1::inner::5",
+            Some("pending"),
+            Some("root::2::inner::1")
         ));
     }
 

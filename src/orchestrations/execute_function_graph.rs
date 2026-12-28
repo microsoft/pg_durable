@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -18,6 +19,7 @@ use duroxide::OrchestrationContext;
 
 use crate::activities;
 use crate::activities::load_function_graph::{TransactionAwareLoadInput, TransactionGraphProbe};
+use crate::orchestrations::status_folding::FoldPlan;
 use crate::types::{
     evaluate_condition, string_map_to_json, substitute_all_raw, substitute_all_with_options,
     FunctionGraph, FunctionInput, FunctionNode, LoopConfig, SqlQuotingVersion, SystemVars,
@@ -46,6 +48,8 @@ struct ExecutionContext {
     subtree_root: String,
     /// Shape of the input this orchestration re-enters itself with on loop `continue_as_new`.
     continuation: Continuation,
+    /// Which status writes ride on others; `None` for graphs recorded as legacy.
+    status_fold: Option<Arc<FoldPlan>>,
 }
 
 /// Which input envelope an inline loop must rebuild when it calls `continue_as_new`.
@@ -549,6 +553,7 @@ pub async fn execute(ctx: OrchestrationContext, input_json: String) -> Result<St
         loop_iteration: input.loop_iteration,
         subtree_root: graph.root_node_id.clone(),
         continuation: Continuation::Root,
+        status_fold: FoldPlan::for_graph(&graph),
     };
 
     let function_outcome =
@@ -614,6 +619,7 @@ pub async fn execute_subtree(
             "failed",
             Some(&e),
             &stamp,
+            &[],
         );
         (status_input, e)
     };
@@ -657,6 +663,7 @@ pub async fn execute_subtree(
         loop_iteration: input.iteration,
         subtree_root: input.node_id.clone(),
         continuation: Continuation::Subtree,
+        status_fold: FoldPlan::for_graph(&graph),
     };
 
     // Build the envelope carrying the result, the updated named-results map, and a typed
@@ -766,9 +773,12 @@ fn serialize_node_status_input(
     status: &str,
     result: Option<&str>,
     execution_id: &str,
+    also_node_ids: &[String],
 ) -> String {
     // Preserve the recorded field order for byte-for-byte replay compatibility.
     // Parent-loop stamps use a different order and must not use this serializer.
+    // `also_node_ids` is only ever non-empty in folded graphs, so legacy inputs keep
+    // their recorded bytes.
     #[derive(serde::Serialize)]
     struct NodeStatusInput<'a> {
         node_id: &'a str,
@@ -777,6 +787,8 @@ fn serialize_node_status_input(
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<&'a str>,
         execution_id: &'a str,
+        #[serde(skip_serializing_if = "<[String]>::is_empty")]
+        also_node_ids: &'a [String],
     }
 
     serde_json::to_string(&NodeStatusInput {
@@ -785,6 +797,7 @@ fn serialize_node_status_input(
         status,
         result,
         execution_id,
+        also_node_ids,
     })
     .expect("NodeStatusInput serialization cannot fail")
 }
@@ -832,19 +845,34 @@ async fn execute_function_node_with_vars(
     // reads are deterministic (instance_id/execution_id are stable within an execution).
     let execution_stamp = format!("{}::{}", ctx.instance_id(), ctx.execution_id());
 
+    // In folded graphs a SQL node's own activity marks it running, along with any THEN
+    // whose first step it is (see `status_folding`), so neither schedules a status write.
+    let fold = exec_ctx.status_fold.as_deref();
+    let is_sql = node.node_type.eq_ignore_ascii_case("sql");
+    let running_written_elsewhere = fold.is_some_and(|fold| is_sql || fold.start_folded(node_id));
+
     // Mark node as running
-    let running_input = serialize_node_status_input(
-        node_id,
-        &graph.instance_id,
-        "running",
-        None,
-        &execution_stamp,
-    );
-    let _ = ctx
-        .schedule_activity(activities::update_node_status::NAME, running_input)
-        .await;
+    if !running_written_elsewhere {
+        let running_input = serialize_node_status_input(
+            node_id,
+            &graph.instance_id,
+            "running",
+            None,
+            &execution_stamp,
+            &[],
+        );
+        let _ = ctx
+            .schedule_activity(activities::update_node_status::NAME, running_input)
+            .await;
+    }
 
     let execute_result = execute_node_inner(ctx, graph, node_id, node, results, exec_ctx).await;
+
+    // A THEN that succeeded through a SQL last step was already completed, with the same
+    // result, by that step's completion write below. Failures and breaks never fold.
+    if execute_result.is_ok() && fold.is_some_and(|fold| fold.finish_folded(node_id)) {
+        return execute_result;
+    }
 
     // Update node with final status and result. A `Break` is control flow rather than a
     // failure: record the node as completed (carrying the break value) so observability is
@@ -856,12 +884,18 @@ async fn execute_function_node_with_vars(
         Err(NodeError::Break(value)) => ("completed", value.as_str()),
         Err(NodeError::Application(err)) | Err(NodeError::Failure(err)) => ("failed", err.as_str()),
     };
+    // A successful SQL node also completes every THEN whose last step it is.
+    let also_node_ids = match fold {
+        Some(fold) if is_sql && execute_result.is_ok() => fold.finishes_with(node_id),
+        _ => &[],
+    };
     let status_input = serialize_node_status_input(
         node_id,
         &graph.instance_id,
         status,
         Some(status_result),
         &execution_stamp,
+        also_node_ids,
     );
     let _ = ctx
         .schedule_activity(activities::update_node_status::NAME, status_input)
@@ -945,11 +979,24 @@ async fn execute_sql_node(
     // GUC to decide what to emit.
     ctx.trace_info(format!("Executing SQL node {node_id}"));
 
+    // In folded graphs the activity itself marks this node, and every THEN whose first
+    // step it is, running just before it runs the statement.
+    let node_status = exec_ctx.status_fold.as_ref().map(|fold| {
+        let mut node_ids = vec![node_id.to_string()];
+        node_ids.extend_from_slice(fold.starts_with(node_id));
+        activities::execute_sql::SqlNodeStatus {
+            instance_id: sys_vars.instance_id.clone(),
+            execution_id: format!("{}::{}", ctx.instance_id(), ctx.execution_id()),
+            node_ids,
+        }
+    });
+
     let input = serde_json::to_string(&activities::execute_sql::ExecuteSqlInput {
         query: final_query,
         submitted_by: node.submitted_by.clone(),
         database: node.database.clone(),
         sql_quoting_version,
+        node_status,
     })
     .map_err(|e| format!("Failed to serialize execute_sql input: {e}"))?;
 
@@ -2275,12 +2322,27 @@ mod tests {
     #[test]
     fn node_status_input_preserves_recorded_layout() {
         assert_eq!(
-            serialize_node_status_input("node", "root", "running", None, "root::1"),
+            serialize_node_status_input("node", "root", "running", None, "root::1", &[]),
             r#"{"node_id":"node","instance_id":"root","status":"running","execution_id":"root::1"}"#
         );
         assert_eq!(
-            serialize_node_status_input("node", "root", "completed", Some("null"), "root::1"),
+            serialize_node_status_input("node", "root", "completed", Some("null"), "root::1", &[]),
             r#"{"node_id":"node","instance_id":"root","status":"completed","result":"null","execution_id":"root::1"}"#
+        );
+    }
+
+    #[test]
+    fn folded_node_status_input_appends_also_node_ids() {
+        assert_eq!(
+            serialize_node_status_input(
+                "node",
+                "root",
+                "completed",
+                Some("1"),
+                "root::1",
+                &["t1".to_string(), "t2".to_string()],
+            ),
+            r#"{"node_id":"node","instance_id":"root","status":"completed","result":"1","execution_id":"root::1","also_node_ids":["t1","t2"]}"#
         );
     }
 
@@ -2314,6 +2376,7 @@ mod tests {
                         status,
                         Some(result),
                         execution_id,
+                        &[],
                     ),
                     legacy,
                 );
@@ -2486,6 +2549,7 @@ mod tests {
             root_node_id: "cafebabe".to_string(),
             nodes: std::collections::BTreeMap::new(),
             sql_quoting_version: SqlQuotingVersion::Legacy,
+            node_status_version: crate::types::NodeStatusVersion::Legacy,
         };
         let exec_ctx = ExecutionContext {
             vars: HashMap::new(),
@@ -2494,6 +2558,7 @@ mod tests {
             loop_iteration: 7,
             subtree_root: "cafebabe".to_string(),
             continuation: Continuation::Root,
+            status_fold: None,
         };
         let first = HashMap::from([
             ("alpha".to_string(), "1".to_string()),

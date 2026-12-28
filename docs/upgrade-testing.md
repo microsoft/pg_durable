@@ -433,6 +433,32 @@ history (B2). Scenario A compares view definitions and options as well as column
   These pre-ledger measurements do not include the subsequent protected-ledger
   union; ledger lookups use the origin/owner-leading index.
 
+#### Folded node status for `~>` chains
+
+- **Binary compatibility:** No DDL. The graph loader folds node status only when
+  `df.nodes.status_details` exists, as it does from 0.2.4; older supported
+  schemas keep one status activity per transition.
+- **Replay:** The loader records the mode as `node_status_version` in the loaded
+  graph, which is a recorded activity result. Histories recorded by older
+  binaries load without it and replay unchanged. Their loop continuations and
+  child orchestrations reuse that graph, so such an instance keeps the previous
+  behavior for life, and legacy activity inputs keep their recorded bytes. An
+  older binary cannot replay a folded instance: its `execute-sql` inputs carry
+  `node_status`, its status inputs may carry `also_node_ids`, and it has no
+  separate `running` activities for SQL steps.
+- **Behavior change:** A SQL step writes `running` once its statement holds a
+  user-connection permit and its origin has been re-validated, so a step waiting
+  for a connection stays `pending`. Waiting for admission is otherwise unchanged,
+  which the multi-database fence tests observe. The write never waits for another
+  transaction's row locks; if it is skipped, the step stays `pending` until its
+  completion is recorded.
+- **Coverage:** `60_node_status_folding` checks statuses during and after
+  successful and failing chains, JOIN branches, and a step whose status row is
+  locked, and counts the status activities each schedules. The N-1 lifecycle
+  checks that instances started before the upgrade never record folded inputs,
+  including in later loop generations and child orchestrations, and that new
+  instances do.
+
 ### v0.2.8 → v0.2.9
 
 The post-tag changes in #379, #388, #389, #390, and #380 belong to the 0.2.9

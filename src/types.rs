@@ -803,6 +803,29 @@ impl SqlQuotingVersion {
     }
 }
 
+/// How an instance records node status transitions in `df.nodes`.
+///
+/// The graph loader picks the version and the loaded graph is a recorded
+/// activity result, so a history always replays with the behavior it was
+/// recorded under.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeStatusVersion {
+    /// Every node schedules its own `update_node_status` activities.
+    #[default]
+    Legacy,
+    /// A SQL node's `execute_sql` activity marks it running, and a THEN node's
+    /// transitions ride on the writes of its first and last SQL steps (see
+    /// `orchestrations::status_folding`). Requires `df.nodes.status_details`.
+    Folded,
+}
+
+impl NodeStatusVersion {
+    pub(crate) fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+}
+
 /// System variables available during workflow execution
 pub struct SystemVars {
     pub instance_id: String,
@@ -1555,6 +1578,8 @@ pub struct FunctionGraph {
     pub nodes: std::collections::BTreeMap<String, FunctionNode>,
     #[serde(default, skip_serializing_if = "SqlQuotingVersion::is_legacy")]
     pub sql_quoting_version: SqlQuotingVersion,
+    #[serde(default, skip_serializing_if = "NodeStatusVersion::is_legacy")]
+    pub node_status_version: NodeStatusVersion,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -3314,6 +3339,31 @@ mod tests {
         );
         assert!(serde_json::from_str::<FunctionGraph>(
             r#"{"instance_id":"instance","root_node_id":"root","nodes":{},"sql_quoting_version":"v2"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn node_status_version_preserves_legacy_graph_bytes() {
+        let legacy = r#"{"instance_id":"instance","root_node_id":"root","nodes":{},"sql_quoting_version":"v1"}"#;
+        let mut graph: FunctionGraph = serde_json::from_str(legacy).unwrap();
+        assert_eq!(graph.node_status_version, NodeStatusVersion::Legacy);
+        assert_eq!(serde_json::to_string(&graph).unwrap(), legacy);
+
+        graph.node_status_version = NodeStatusVersion::Folded;
+        let folded = serde_json::to_string(&graph).unwrap();
+        assert_eq!(
+            folded,
+            r#"{"instance_id":"instance","root_node_id":"root","nodes":{},"sql_quoting_version":"v1","node_status_version":"folded"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<FunctionGraph>(&folded)
+                .unwrap()
+                .node_status_version,
+            NodeStatusVersion::Folded
+        );
+        assert!(serde_json::from_str::<FunctionGraph>(
+            r#"{"instance_id":"instance","root_node_id":"root","nodes":{},"node_status_version":"batched"}"#
         )
         .is_err());
     }

@@ -35,6 +35,7 @@ def case(shape="seq", waiting=False):
         "engine_status": "running" if waiting else "completed",
         "info_status": "running" if waiting else "completed",
         "listed": True, "subscribed": waiting,
+        "folded_status": False,
         "result": result,
         "marks": marks,
         "race_loser_id": "test::1::loser" if shape == "race" else None,
@@ -78,6 +79,16 @@ class ValidationTests(unittest.TestCase):
         value = case()
         value["listed"] = False
         self.assertIn("missing from df.list_instances", lifecycle.case_problems(value, {}))
+
+    def test_node_status_mode_follows_the_starting_binary(self):
+        value = case()
+        value["folded_status"] = True
+        self.assertIn("folded node status despite pre-upgrade start",
+                      lifecycle.case_problems(value, {}))
+        self.assertEqual(lifecycle.case_problems(value, {}, folded={"test"}), [])
+        value["folded_status"] = False
+        self.assertIn("new-binary instance did not fold node status",
+                      lifecycle.case_problems(value, {}, folded={"test"}))
 
     def test_requires_durable_subscription_before_upgrade(self):
         for shape in lifecycle.FAMILIES:
@@ -281,8 +292,10 @@ class LifecycleTests(unittest.TestCase):
             cluster = Mock(prefix=output, schema="_duroxide")
             cluster.sql.return_value = "999"
             cohorts = []
-            def validate(names, completed):
+            folded_cohorts = []
+            def validate(names, completed, folded):
                 cohorts.append(set(names))
+                folded_cohorts.append(set(folded))
                 return []
             cluster.validate.side_effect = validate
             events = Mock()
@@ -318,6 +331,10 @@ class LifecycleTests(unittest.TestCase):
             binary = baseline | {"seq-done-b1", "seq-binary-b2", "quoting-binary-b2"}
             self.assertEqual(cohorts, [
                 baseline, baseline, binary, binary, binary | {"seq-done-b2"},
+            ])
+            new_binary = binary - baseline
+            self.assertEqual(folded_cohorts, [
+                set(), set(), new_binary, new_binary, new_binary | {"seq-done-b2"},
             ])
             self.assertEqual(cluster.versions.call_args_list, [
                 unittest.mock.call("0.2.8", "0.2.8"),
