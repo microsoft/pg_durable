@@ -299,16 +299,20 @@ proof of removal.
 
 The 15-second satellite slice covers routing, selection and preparation of
 each candidate. The worker locks the unchanged satellite row, then commits
-the removal of unused timers in a short control transaction. It rechecks
-the workflow tree in a fresh transaction. Any remaining queue entry,
+the removal of up to 10,000 unused timers in a short control transaction.
+A full batch releases the row and schedules another slice at that candidate,
+even if it was the first one. Before deleting history, the worker rechecks
+the tree in a fresh provider transaction. Any remaining queue entry,
 including a timer held by a dispatcher, defers that tree.
 
 Once deletion starts, the worker lets it finish even if the slice expires.
 It commits the engine delete first and then the satellite metadata delete,
 holding the satellite row lock across both. A large history can therefore
 delay the next maintenance slice or a conflicting `DROP`. The engine delete
-has no statement timeout, but lock waits remain bounded. If the satellite
-commit fails, a later pass can remove its remaining metadata.
+uses the existing provider pool, leaving management connections available
+for graph admission and status writes. It has no statement timeout, but
+lock waits remain bounded. If the satellite commit fails, a later pass
+can remove its remaining metadata.
 
 Legacy Failed candidates exclude `pgdf-` roots and children in SQL and use keyset
 pages before materialization. Registration cleanup separately scans even origins
