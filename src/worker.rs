@@ -1389,13 +1389,14 @@ struct ControlRetentionPage {
 /// SQLx records a transaction only after the server answers `BEGIN`. If
 /// `Pool::begin` is dropped before then, the connection returns to the pool
 /// with the transaction open, and later autocommit statements join it
-/// instead of committing. Let `BEGIN` finish in its own task. If nobody is
+/// instead of committing. Let the start finish in its own task. If nobody is
 /// left to receive the transaction, dropping it rolls it back.
 async fn begin_cancel_safe(
-    connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    pool: &sqlx::PgPool,
     statement: &'static str,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
-    tokio::spawn(sqlx::Transaction::begin(connection, Some(statement.into())))
+    let pool = pool.clone();
+    tokio::spawn(async move { pool.begin_with(statement).await })
         .await
         .map_err(std::io::Error::other)?
 }
@@ -1403,8 +1404,7 @@ async fn begin_cancel_safe(
 async fn begin_engine_retirement(
     pool: &sqlx::PgPool,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
-    let connection = pool.acquire().await?;
-    let mut tx = begin_cancel_safe(connection, "BEGIN ISOLATION LEVEL READ COMMITTED").await?;
+    let mut tx = begin_cancel_safe(pool, "BEGIN ISOLATION LEVEL READ COMMITTED").await?;
     crate::origin::configure_metadata_transaction(&mut tx).await?;
     Ok(tx)
 }
@@ -2103,7 +2103,8 @@ async fn satellite_retention_candidates(
     cursor: &mut OriginRetentionPage,
     deadline: Instant,
 ) -> Result<Vec<OriginRetentionCandidate>, sqlx::Error> {
-    // Attest before BEGIN so the first snapshot is taken under the metadata locks.
+    // Attest before BEGIN so the first snapshot is taken under the metadata
+    // locks. Then return the satellite's only connection for BEGIN to acquire.
     let mut connection = pool.acquire().await?;
     let before = crate::origin::attest_metadata(
         &mut connection,
@@ -2111,7 +2112,8 @@ async fn satellite_retention_candidates(
         crate::origin::MetadataScope::Graph,
     )
     .await?;
-    let mut tx = begin_cancel_safe(connection, "BEGIN ISOLATION LEVEL REPEATABLE READ").await?;
+    drop(connection);
+    let mut tx = begin_cancel_safe(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ").await?;
     crate::origin::configure_metadata_transaction(&mut tx).await?;
     crate::origin::lock_attested_metadata(&mut tx, origin, &before).await?;
     crate::origin::check_identity(&mut tx, origin).await?;
