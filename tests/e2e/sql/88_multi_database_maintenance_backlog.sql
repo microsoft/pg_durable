@@ -48,12 +48,13 @@ $sql$);
 SELECT dblink_exec('_e88_busy', $sql$
     BEGIN;
     SET CONSTRAINTS ALL DEFERRED;
+    -- 1,011 candidates require three 500-candidate pages.
     INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
         SELECT lpad(to_hex(n),8,'0'),lpad(to_hex(n),8,'0'),current_user::regrole,'completed',
             now()+interval '1 day',now()+interval '1 day' FROM generate_series(1,10010) n;
     INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
         SELECT lpad(to_hex(n),8,'0'),lpad(to_hex(n),8,'0'),current_user::regrole,'completed',
-            now()-interval '31 days',now()-interval '31 days' FROM generate_series(10011,12011) n;
+            now()-interval '31 days',now()-interval '31 days' FROM generate_series(10011,11011) n;
     INSERT INTO df.nodes(id,instance_id,node_type,query,submitted_by,status,result)
         SELECT id,id,'SQL','SELECT 1',current_user::regrole,'completed','{}'::jsonb FROM df.instances;
     COMMIT;
@@ -92,7 +93,7 @@ BEGIN
         IF attempts > 1 THEN
             RAISE EXCEPTION 'TEST FAILED: exhausted origin retried within the same maintenance cycle (% attempts)', attempts;
         END IF;
-        IF busy_count < 12011 THEN UPDATE _e88_progress SET first_progress=COALESCE(first_progress,clock_timestamp()); END IF;
+        IF busy_count < 11011 THEN UPDATE _e88_progress SET first_progress=COALESCE(first_progress,clock_timestamp()); END IF;
         IF peer_count = 0 THEN UPDATE _e88_progress SET peer_done=COALESCE(peer_done,clock_timestamp()); END IF;
         IF busy_count = 10000 THEN
             UPDATE _e88_progress SET busy_done=clock_timestamp();
