@@ -117,6 +117,15 @@ pub extern "C-unwind" fn _PG_init() {
         );
     }
 
+    // SAFETY: Set the backend default in the single-threaded postmaster at
+    // preload, not when a backend first needs a client. Other extensions
+    // may already have started threads there. EXEC_BACKEND children inherit it.
+    unsafe {
+        if !pg_sys::IsUnderPostmaster {
+            std::env::set_var("DUROXIDE_PG_POOL_MAX", "1");
+        }
+    }
+
     GucRegistry::define_string_guc(
         c"pg_durable.worker_role",
         c"PostgreSQL role used by the pg_durable background worker",
@@ -217,8 +226,8 @@ pub extern "C-unwind" fn _PG_init() {
 
     GucRegistry::define_int_guc(
         c"pg_durable.max_duroxide_connections",
-        c"Maximum number of connections in the duroxide provider pool (orchestration state + listener)",
-        c"",
+        c"Maximum number of connections in the duroxide provider pool",
+        c"The background worker requires at least 2 connections. Requires a server restart to change.",
         &MAX_DUROXIDE_CONNECTIONS,
         1,
         1000,
@@ -492,6 +501,25 @@ CREATE INDEX idx_instances_label ON df.instances(label, created_at DESC, id) WHE
 
 -- Admission reads each role's retained IDs, independently of display status.
 CREATE INDEX idx_instances_submitted_by ON df.instances(submitted_by, id);
+
+-- df.cancel() runs as the caller. Stamp NEW without granting the caller
+-- UPDATE on completed_at or elevating privileges for the status write.
+CREATE FUNCTION df._stamp_completed_at() RETURNS pg_catalog.trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $fn$
+BEGIN
+    NEW.completed_at := pg_catalog.clock_timestamp();
+    RETURN NEW;
+END;
+$fn$;
+REVOKE EXECUTE ON FUNCTION df._stamp_completed_at() FROM PUBLIC;
+CREATE TRIGGER df_stamp_completed_at
+BEFORE UPDATE OF status ON df.instances
+FOR EACH ROW WHEN (NEW.status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'cancelled'])
+    AND NEW.completed_at IS NULL
+    AND (OLD.status IS NULL OR OLD.status OPERATOR(pg_catalog.=) ANY (ARRAY['pending', 'running'])))
+EXECUTE FUNCTION df._stamp_completed_at();
 
 -- Index for finding nodes by instance
 CREATE INDEX idx_nodes_instance ON df.nodes(instance_id);
@@ -1831,6 +1859,86 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "pg13"))]
+    #[pg_test]
+    fn test_abandoned_workflow_sql_disconnects_before_query_finishes() {
+        use sqlx::Connection;
+        use std::time::Duration;
+
+        async fn wait_for_backend(
+            observer: &mut sqlx::PgConnection,
+            pid: i32,
+            expected: Option<bool>,
+        ) {
+            for _ in 0..250 {
+                let sleeping: Option<bool> = sqlx::query_scalar(
+                    "SELECT COALESCE(wait_event = 'PgSleep', false) FROM pg_stat_activity WHERE pid = $1",
+                )
+                .bind(pid)
+                .fetch_optional(&mut *observer)
+                .await
+                .unwrap();
+                if sleeping == expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("backend {pid} did not reach expected sleep state {expected:?}");
+        }
+
+        async fn abort_step(observer: &mut sqlx::PgConnection, user: &str, db: &str) -> i32 {
+            let mut workflow = crate::types::connect_as_user(user, Some(db)).await.unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut workflow)
+                .await
+                .unwrap();
+            let step = tokio::spawn(async move {
+                sqlx::query("SELECT pg_sleep(30)")
+                    .execute(&mut workflow)
+                    .await
+            });
+            wait_for_backend(observer, pid, Some(true)).await;
+            step.abort();
+            assert!(step.await.unwrap_err().is_cancelled());
+            pid
+        }
+
+        let conn = test_database_connection_string();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut observer = sqlx::PgConnection::connect(&conn).await.unwrap();
+            let (user, db): (String, String) =
+                sqlx::query_as("SELECT current_user::text, current_database()::text")
+                    .fetch_one(&mut observer)
+                    .await
+                    .unwrap();
+            let pid = abort_step(&mut observer, &user, &db).await;
+            wait_for_backend(&mut observer, pid, None).await;
+
+            sqlx::raw_sql(
+                "CREATE ROLE test_slow_disconnect LOGIN;
+                 ALTER ROLE test_slow_disconnect SET client_connection_check_interval = '31s'",
+            )
+            .execute(&mut observer)
+            .await
+            .unwrap();
+            let pid = abort_step(&mut observer, "test_slow_disconnect", &db).await;
+            let exited = tokio::time::timeout(
+                Duration::from_secs(5),
+                wait_for_backend(&mut observer, pid, None),
+            )
+            .await;
+            sqlx::query("DROP ROLE test_slow_disconnect")
+                .execute(&mut observer)
+                .await
+                .unwrap();
+            exited.expect("first disconnect check still used the inherited 31s deadline");
+        });
+    }
+
     #[pg_test]
     fn test_expired_instance_removal_respects_age_and_keep_count() {
         let conn = test_database_connection_string();
@@ -2321,6 +2429,13 @@ mod tests {
         let result = crate::explain::explain("df.sql('SELECT 42')");
         assert!(result.contains("SQL"), "Expected SQL in output: {result}");
         assert!(result.contains("42"), "Expected query content: {result}");
+    }
+
+    #[pg_test]
+    fn test_explain_preserves_multibyte_sql() {
+        let query = format!("SELECT '{}'", "🚀".repeat(13));
+        let result = crate::explain::explain(&query);
+        assert!(result.contains(&format!("SELECT '{}...", "🚀".repeat(9))));
     }
 
     #[pg_test]
@@ -3491,6 +3606,8 @@ mod tests {
             get_max_user_connections, get_new_transaction_start_timeout,
         };
 
+        // A backend must already have its provider limit before client setup.
+        assert_eq!(std::env::var("DUROXIDE_PG_POOL_MAX").as_deref(), Ok("1"));
         assert_eq!(get_max_management_connections(), 6);
         assert_eq!(get_max_duroxide_connections(), 10);
         assert_eq!(get_max_user_connections(), 10);
@@ -3603,8 +3720,23 @@ mod tests {
                 .unwrap()
                 .expect("df.start() should return an instance_id when GUC is on");
         assert!(!instance_id.is_empty(), "instance_id should not be empty");
-        // Cancel immediately so the BGW does not attempt to execute this instance.
-        Spi::run(&format!("SELECT df.cancel('{instance_id}')")).unwrap();
+    }
+
+    #[pg_test]
+    fn test_cancel_terminal_without_worker() {
+        let id = crate::dsl::start("SELECT 1", None, None);
+        for status in ["completed", "failed", "cancelled"] {
+            Spi::run_with_args(
+                "UPDATE df.instances SET status = $2 WHERE id = $1",
+                &[id.as_str().into(), status.into()],
+            )
+            .unwrap();
+            assert_eq!(
+                crate::dsl::cancel(&id, "done"),
+                format!("Instance {id} is already {status}")
+            );
+            assert_eq!(crate::dsl::status(&id).as_deref(), Some(status));
+        }
     }
 
     // ========================================================================
@@ -3889,6 +4021,7 @@ mod tests {
             instance_id: "test123".to_string(),
             label: Some("test".to_string()),
             vars: std::collections::HashMap::new(),
+            results: std::collections::HashMap::new(),
             loop_iteration: 42,
             graph: None,
             origin_xid: None,

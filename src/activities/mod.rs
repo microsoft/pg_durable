@@ -13,3 +13,10 @@ pub mod http_response;
 pub mod load_function_graph;
 pub mod update_instance_status;
 pub mod update_node_status;
+
+fn check_dispatch(ctx: &duroxide::ActivityContext) -> Result<(), String> {
+    if ctx.is_cancelled() {
+        return Err("Activity cancelled before dispatch".into());
+    }
+    Ok(())
+}

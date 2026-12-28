@@ -4,8 +4,8 @@
 //! UpdateInstanceStatus activity - updates df.instances status
 
 use duroxide::ActivityContext;
-use sqlx::PgPool;
-use std::sync::Arc;
+
+use crate::origin::{Admission, Route, Router};
 
 /// Activity name for registration and scheduling
 pub const NAME: &str = "pg_durable::activity::update-instance-status";
@@ -18,9 +18,9 @@ enum StatusUpdate {
 }
 
 /// Update the status of an instance in df.instances
-pub async fn execute(
+pub(crate) async fn execute(
     ctx: ActivityContext,
-    pool: Arc<PgPool>,
+    router: &Router,
     input_json: String,
 ) -> Result<String, String> {
     let input: serde_json::Value = serde_json::from_str(&input_json)
@@ -28,8 +28,26 @@ pub async fn execute(
 
     let instance_id = input["instance_id"].as_str().ok_or("Missing instance_id")?;
     let status = input["status"].as_str().ok_or("Missing status")?;
-    let origin = crate::origin::Origin::from_engine_id(ctx.instance_id())?;
-    let mut tx = crate::origin::begin_metadata(&pool, origin.as_ref())
+    // Only the running update lacks the orchestration's durable retry timer.
+    let route = if status == "running" {
+        router.route(&ctx).await?
+    } else {
+        router
+            .route_typed(ctx.instance_id(), Admission::Wait)
+            .await?
+    };
+    let result = write_status(&ctx, &route, instance_id, status).await;
+    route.close().await;
+    result
+}
+
+async fn write_status(
+    ctx: &ActivityContext,
+    route: &Route,
+    instance_id: &str,
+    status: &str,
+) -> Result<String, String> {
+    let mut tx = crate::origin::begin_metadata(&route.pool, route.origin.as_ref())
         .await
         .map_err(|error| format!("Instance status origin validation failed: {error}"))?;
 
@@ -69,7 +87,7 @@ async fn update_status(
     // Never overwrite a terminal state ('completed', 'failed', 'cancelled') with any status.
     // This prevents a race where an in-flight activity (scheduled just before cancel was
     // processed) tries to flip the status back from 'cancelled' to 'running'/'completed'.
-    let query = if status == "completed" {
+    let query = if matches!(status, "completed" | "failed" | "cancelled") {
         sqlx::query(
             "UPDATE df.instances
              SET status = $1, completed_at = pg_catalog.now(), updated_at = pg_catalog.now()
@@ -160,24 +178,37 @@ mod tests {
                     update_status(&mut tx, &id, "running").await.unwrap(),
                     StatusUpdate::Updated
                 );
+                let stamped: bool = sqlx::query_scalar(
+                    "UPDATE df.instances SET status='completed' WHERE id=$1
+                     RETURNING completed_at IS NOT NULL",
+                )
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                assert!(stamped, "a status-only completion needs a retention timestamp");
                 for terminal in ["completed", "failed", "cancelled"] {
-                    sqlx::query("UPDATE df.instances SET status=$1 WHERE id=$2")
-                        .bind(terminal)
+                    sqlx::query("UPDATE df.instances SET status='running', completed_at=NULL WHERE id=$1")
                         .bind(&id)
                         .execute(&mut *tx)
                         .await
                         .unwrap();
                     assert_eq!(
+                        update_status(&mut tx, &id, terminal).await.unwrap(),
+                        StatusUpdate::Updated
+                    );
+                    assert_eq!(
                         update_status(&mut tx, &id, "running").await.unwrap(),
                         StatusUpdate::AlreadyTerminal
                     );
-                    let stored: String =
-                        sqlx::query_scalar("SELECT status FROM df.instances WHERE id=$1")
+                    let (stored, worker_time): (String, bool) =
+                        sqlx::query_as("SELECT status, completed_at = pg_catalog.now() FROM df.instances WHERE id=$1")
                             .bind(&id)
                             .fetch_one(&mut *tx)
                             .await
                             .unwrap();
                     assert_eq!(stored, terminal);
+                    assert!(worker_time, "preserve the worker's {terminal} timestamp");
                 }
                 sqlx::query("UPDATE df.instances SET status=NULL WHERE id=$1")
                     .bind(&id)
