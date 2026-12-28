@@ -31,7 +31,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 - **Satellite retention:** The worker skips locked instances before deleting
   engine history and preserves local metadata for queued starts and cancellations.
   It removes unused timers separately and lets a history delete finish even
-  when it takes longer than the satellite's maintenance slice.
+  when it takes longer than the satellite's maintenance slice. It handles up
+  to 1,000 finished workflows at a time instead of one, so large backlogs
+  clear faster.
 - **Retention limits:** The worker keeps up to 10,000 terminal instances per
   submitting role, then the newest 100,000 survivors per database. It computes
   the cutoffs once per scan, excluding active and queued work, and can still

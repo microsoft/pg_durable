@@ -1371,8 +1371,9 @@ async fn rank_history(
     query.fetch_optional(&mut **tx).await
 }
 
-// The timer commit releases the first row locks. Never apply an old
-// retention decision to a replacement instance or a new termination time.
+// Control's timer commit releases its first row locks, and satellites select
+// their page in an earlier transaction. Never apply an old retention decision
+// to a replacement instance or a new termination time.
 async fn relock_expired_instances_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ids: &[String],
@@ -1437,10 +1438,68 @@ async fn delete_expired_instances_tx(
     })
 }
 
-struct ControlRetentionPage {
+/// Where a retention scan continues. Control and satellites share the rules
+/// for retrying and advancing.
+struct RetentionPage {
     after_id: Option<String>,
     limit: i64,
-    boundary: RetentionBoundary,
+    boundary: Option<RetentionBoundary>,
+    retry: Option<OriginRetry>,
+}
+
+impl Default for RetentionPage {
+    fn default() -> Self {
+        Self {
+            after_id: None,
+            limit: i64::from(RECLAIM_BATCH),
+            boundary: None,
+            retry: None,
+        }
+    }
+}
+
+impl RetentionPage {
+    fn next_page(self, ids: &[String], failed: bool, full_timer_batch: bool) -> Option<Self> {
+        // Retry from the same boundary in a fresh transaction on the next slice.
+        // A single failing tree must not prevent progress through the rest.
+        if failed && ids.len() > 1 {
+            Some(Self {
+                limit: ids.len() as i64 / 2,
+                ..self
+            })
+        } else if full_timer_batch {
+            // A single tree can have more timers than fit in one transaction.
+            Some(self)
+        } else if ids.len() == self.limit as usize {
+            Some(Self {
+                after_id: ids.last().cloned(),
+                limit: (self.limit * 2).min(i64::from(RECLAIM_BATCH)),
+                ..self
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Connecting or selecting the page spent the whole slice. Give age-only
+    /// cleanup one turn, even if the scan has no starting ID yet.
+    fn age_only(mut self) -> Option<Self> {
+        if self.retry.is_some() {
+            return None;
+        }
+        self.retry = Some(OriginRetry::AgeOnly);
+        self.boundary = self.boundary.map(|boundary| RetentionBoundary {
+            expires_before: boundary.expires_before,
+            ..Default::default()
+        });
+        Some(self)
+    }
+}
+
+/// Why a satellite's next slice repeats a page of the same size.
+enum OriginRetry {
+    AgeOnly,
+    Interrupted,
 }
 
 /// Start a transaction in a future that a deadline may drop.
@@ -1473,10 +1532,11 @@ async fn retire_control_instances(
     provider: &sqlx::PgPool,
     schema: &str,
     retention_days: i32,
-    next: &mut Option<ControlRetentionPage>,
+    next: &mut Option<RetentionPage>,
 ) -> Result<ExpiredDeletion, sqlx::Error> {
-    let mut page = match next.take() {
-        Some(page) => page,
+    let mut page = next.take().unwrap_or_default();
+    let boundary = match &page.boundary {
+        Some(boundary) => boundary,
         None => {
             // Ranking can take 30 seconds. Like history deletion, it must not
             // occupy the last management connection.
@@ -1490,25 +1550,18 @@ async fn retire_control_instances(
             )
             .await?;
             tx.rollback().await?;
-            ControlRetentionPage {
-                after_id: None,
-                limit: i64::from(RECLAIM_BATCH),
-                boundary,
-            }
+            page.boundary.insert(boundary)
         }
     };
     let mut tx = begin_engine_retirement(pool).await?;
-    let (ids, versions): (Vec<_>, Vec<_>) = retention_candidates(
+    let (ids, versions) = retention_candidates(
         &mut tx,
-        &page.boundary,
+        boundary,
         page.after_id.as_deref(),
         Some(page.limit),
         true,
     )
-    .await?
-    .into_iter()
-    .map(|candidate| (candidate.id, candidate.xmin))
-    .unzip();
+    .await?;
     if ids.is_empty() {
         tx.rollback().await?;
         return Ok(ExpiredDeletion::default());
@@ -1540,19 +1593,7 @@ async fn retire_control_instances(
         Ok(stats)
     }
     .await;
-    // Retry from the same boundary in a fresh transaction on the next slice.
-    // A single failing tree must not prevent progress through the rest.
-    if result.is_err() && ids.len() > 1 {
-        page.limit = ids.len() as i64 / 2;
-        *next = Some(page);
-    } else if full_timer_batch {
-        // A single tree can have more timers than fit in one transaction.
-        *next = Some(page);
-    } else if ids.len() == page.limit as usize {
-        page.after_id = ids.last().cloned();
-        page.limit = (page.limit * 2).min(i64::from(RECLAIM_BATCH));
-        *next = Some(page);
-    }
+    *next = page.next_page(&ids, result.is_err(), full_timer_batch);
     result
 }
 
@@ -1575,11 +1616,7 @@ pub(crate) async fn delete_expired_instances_transaction(
         )),
     )
     .await?;
-    let ids: Vec<String> = retention_candidates(tx, &boundary, None, None, true)
-        .await?
-        .into_iter()
-        .map(|candidate| candidate.id)
-        .collect();
+    let (ids, _) = retention_candidates(tx, &boundary, None, None, true).await?;
     delete_expired_instances_tx(tx, &ids).await
 }
 
@@ -1741,7 +1778,6 @@ async fn run_until_extension_dropped_or_shutdown(
 
 const ORIGIN_BATCH: i64 = 1;
 const ORIGIN_ENGINE_BATCH: i64 = 100;
-const ORIGIN_RETENTION_PAGE: i64 = 500;
 const ORIGIN_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 const ORIGIN_TRANSACTION_RESERVE: Duration = Duration::from_millis(500);
 const MAINTENANCE_CONTINUATION_DELAY: Duration = Duration::from_millis(100);
@@ -1786,125 +1822,40 @@ impl MaintenanceProgress {
     }
 }
 
-enum OriginRetry {
-    AgeOnly,
-    Candidate(String),
-}
-
-#[derive(Default)]
-struct OriginRetentionPage {
-    after_id: Option<String>,
-    boundary: Option<RetentionBoundary>,
-    interrupted: Option<String>,
-    retry: Option<OriginRetry>,
-}
-
 #[derive(Default)]
 struct OriginRetentionCursor {
     origin: (i64, uuid::Uuid),
-    page: OriginRetentionPage,
-    pending: BTreeMap<(i64, uuid::Uuid), OriginRetentionPage>,
+    pending: BTreeMap<(i64, uuid::Uuid), RetentionPage>,
     visited: HashSet<(i64, uuid::Uuid)>,
     finished: HashSet<(i64, uuid::Uuid)>,
 }
 
 impl OriginRetentionCursor {
-    fn enter(&mut self, origin: (i64, uuid::Uuid)) -> bool {
+    /// Returns no page if this cycle has already finished with the origin.
+    fn enter(&mut self, origin: (i64, uuid::Uuid)) -> Option<RetentionPage> {
         self.visited.insert(origin);
         self.origin = origin;
-        self.page = self.pending.remove(&origin).unwrap_or_default();
-        !self.finished.contains(&origin)
-    }
-
-    fn resume_after_timer_batch(&mut self) {
-        // A full committed batch made progress without advancing the row.
-        // Keep its cutoff and give future preparations a fresh retry.
-        self.page.retry = None;
-        self.pending
-            .insert(self.origin, std::mem::take(&mut self.page));
-    }
-
-    fn resume_after_pass(&mut self, previous_id: Option<String>, timed_out: bool) -> bool {
-        let mut page = std::mem::take(&mut self.page);
-        let retry = page.retry.take();
-        if let Some(id) = page.interrupted.take() {
-            // Row locking, timer cleanup and readiness still have deadlines.
-            // Retry once with the saved cutoff, then let later rows progress.
-            if matches!(retry, Some(OriginRetry::Candidate(previous)) if previous == id) {
-                page.after_id = Some(id);
-            } else {
-                page.retry = Some(OriginRetry::Candidate(id));
-            }
-        } else if timed_out && page.after_id == previous_id && retry.is_none() {
-            // Admission or selection spent the whole slice. Give age-only
-            // cleanup one turn, even if we have no starting ID yet.
-            page.retry = Some(OriginRetry::AgeOnly);
-            page.boundary = page.boundary.map(|boundary| RetentionBoundary {
-                expires_before: boundary.expires_before,
-                ..Default::default()
-            });
+        if self.finished.contains(&origin) {
+            return None;
         }
-        if page.retry.is_some() || (page.after_id.is_some() && page.after_id != previous_id) {
+        Some(self.pending.remove(&origin).unwrap_or_default())
+    }
+
+    fn leave(&mut self, next: Option<RetentionPage>) {
+        if let Some(page) = next {
             self.pending.insert(self.origin, page);
-            return true;
+        } else {
+            self.finished.insert(self.origin);
         }
-        self.finished.insert(self.origin);
-        false
     }
 
     fn finish_round(&mut self) -> bool {
         self.origin = (0, uuid::Uuid::nil());
-        self.page = OriginRetentionPage::default();
         self.pending
             .retain(|origin, _| self.visited.contains(origin));
         self.visited.clear();
         !self.pending.is_empty()
     }
-}
-
-#[derive(sqlx::FromRow)]
-struct OriginRetentionCandidate {
-    id: String,
-    xmin: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum OriginStep {
-    Advance,
-    MoreTimers,
-}
-
-async fn retire_origin_candidates<Retire, Retired>(
-    candidates: Vec<OriginRetentionCandidate>,
-    page: &mut OriginRetentionPage,
-    deadline: Instant,
-    mut retire: Retire,
-) -> Result<OriginStep, sqlx::Error>
-where
-    Retire: FnMut(OriginRetentionCandidate) -> Retired,
-    Retired: std::future::Future<Output = Result<OriginStep, sqlx::Error>>,
-{
-    if candidates.is_empty() {
-        page.after_id = None;
-    }
-    for candidate in candidates {
-        // An over-slice delete must not consume the next row's retry.
-        if Instant::now() >= deadline {
-            return Err(slice_exhausted());
-        }
-        let id = candidate.id.clone();
-        let result = retire(candidate).await;
-        if matches!(result, Ok(OriginStep::MoreTimers)) {
-            return result;
-        }
-        if result.as_ref().is_err_and(retirement_interrupted) {
-            page.interrupted = Some(id);
-            return result;
-        }
-        page.after_id = Some(id);
-        result?;
-    }
-    Ok(OriginStep::Advance)
 }
 
 /// Whether a slice deadline or a PostgreSQL statement, lock, idle-in-transaction
@@ -1946,7 +1897,7 @@ async fn within_origin_slice<T>(
 }
 
 // Only selection and timer cleanup end inside the slice. The satellite
-// row lock and the engine deletion must survive a longer history delete.
+// row locks and the engine deletion must survive a longer history delete.
 async fn cap_short_transaction(
     connection: &mut sqlx::PgConnection,
     deadline: Instant,
@@ -1996,48 +1947,44 @@ async fn sweep_registered_origins(
         return Ok(cursor.finish_round());
     }
     for (database_oid, installation_id) in origins {
-        if !cursor.enter((database_oid, installation_id)) {
+        let Some(page) = cursor.enter((database_oid, installation_id)) else {
             continue;
-        }
+        };
         let origin = Origin {
             database_oid: u32::try_from(database_oid)
                 .map_err(|_| "Invalid registered database OID")?,
             installation_id,
         };
-        let previous_id = cursor.page.after_id.clone();
         let deadline = Instant::now() + ORIGIN_OPERATION_TIMEOUT;
-        let timed_out = match tokio::time::timeout_at(deadline, router.connect(&origin)).await {
+        let next = match tokio::time::timeout_at(deadline, router.connect(&origin)).await {
             Ok(Ok(route)) => {
+                let mut next = Some(page);
                 let result = retire_origin_instances(
                     &route.pool,
                     provider,
                     schema,
                     &origin,
                     retention_days,
-                    &mut cursor.page,
+                    &mut next,
                     deadline,
                 )
                 .await;
                 let _ = tokio::time::timeout_at(deadline, route.close()).await;
-                if matches!(result, Ok(OriginStep::MoreTimers)) {
-                    cursor.resume_after_timer_batch();
-                    continue;
-                }
-                if let Err(error) = &result {
+                if let Err(error) = result {
                     log!("pg_durable: retention for origin {origin:?} deferred: {error}");
                 }
-                result.as_ref().is_err_and(retirement_interrupted)
+                next
             }
             Ok(Err(error)) => {
                 log!("pg_durable: retention for origin {origin:?} deferred: {error}");
-                false
+                None
             }
             Err(_) => {
                 log!("pg_durable: retention for origin {origin:?} timed out");
-                true
+                page.age_only()
             }
         };
-        cursor.resume_after_pass(previous_id, timed_out);
+        cursor.leave(next);
     }
     Ok(true)
 }
@@ -2062,12 +2009,11 @@ async fn retire_origin_instances(
     schema: &str,
     origin: &Origin,
     retention_days: i32,
-    cursor: &mut OriginRetentionPage,
+    next: &mut Option<RetentionPage>,
     deadline: Instant,
-) -> Result<OriginStep, sqlx::Error> {
-    use std::ops::ControlFlow;
-
-    let candidates = within_origin_slice(
+) -> Result<ExpiredDeletion, sqlx::Error> {
+    let mut page = next.take().unwrap_or_default();
+    let selected = within_origin_slice(
         deadline,
         satellite_retention_candidates(
             pool,
@@ -2075,80 +2021,78 @@ async fn retire_origin_instances(
             schema,
             origin,
             retention_days,
-            cursor,
+            &mut page,
             deadline,
         ),
     )
-    .await?;
-    let full_page = candidates.len() == ORIGIN_RETENTION_PAGE as usize;
-    let step = retire_origin_candidates(candidates, cursor, deadline, |candidate| async move {
-        let engine_id = origin.engine_id(&candidate.id);
-        if origin_local_id(origin, &engine_id).is_none() {
-            return Ok(OriginStep::Advance);
-        }
-        let prepared = within_origin_slice(deadline, async {
-            let mut tx = begin_origin_retirement(pool, origin).await?;
-            if !lock_origin_candidate(&mut tx, &candidate).await? {
-                tx.commit().await?;
-                return Ok(ControlFlow::Break(OriginStep::Advance));
+    .await;
+    let (ids, versions) = match selected {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            if retirement_interrupted(&error) {
+                *next = page.age_only();
             }
-            let ids = [engine_id];
+            return Err(error);
+        }
+    };
+    if ids.is_empty() {
+        return Ok(ExpiredDeletion::default());
+    }
+    let retry = page.retry.take();
+    let mut full_timer_batch = false;
+    let result = async {
+        let (mut tx, mut engine, roots, tree) = within_origin_slice(deadline, async {
+            let mut tx = begin_origin_retirement(pool, origin).await?;
+            let engine_ids: Vec<_> = relock_expired_instances_tx(&mut tx, &ids, &versions)
+                .await?
+                .iter()
+                .map(|id| origin.engine_id(id))
+                .filter(|id| origin_local_id(origin, id).is_some())
+                .collect();
             let mut timers = begin_engine_retirement(provider).await?;
             cap_short_transaction(&mut timers, deadline).await?;
-            let removed = delete_unused_timers(&mut timers, schema, &ids).await?;
+            let removed = delete_unused_timers(&mut timers, schema, &engine_ids).await?;
             timers.commit().await?;
-            if removed == u64::from(TIMER_CLEANUP_BATCH) {
-                tx.rollback().await?;
-                return Ok(ControlFlow::Break(OriginStep::MoreTimers));
-            }
+            full_timer_batch = removed == u64::from(TIMER_CLEANUP_BATCH);
 
             let mut engine = begin_engine_retirement(provider).await?;
-            let (roots, tree) = select_ready_engine_records(&mut engine, schema, &ids).await?;
-            if roots.is_empty() {
-                engine.rollback().await?;
-                tx.rollback().await?;
-                return Ok(ControlFlow::Break(OriginStep::Advance));
-            }
-            Ok(ControlFlow::Continue((tx, engine, tree)))
+            let (roots, tree) =
+                select_ready_engine_records(&mut engine, schema, &engine_ids).await?;
+            Ok((tx, engine, roots, tree))
         })
         .await?;
-        let (mut tx, mut engine, tree) = match prepared {
-            ControlFlow::Break(step) => return Ok(step),
-            ControlFlow::Continue(ready) => ready,
-        };
+        if roots.is_empty() {
+            engine.rollback().await?;
+            tx.rollback().await?;
+            return Ok(ExpiredDeletion::default());
+        }
         // Dropping a SQLx future would leave the server deleting history.
-        // Finish this tree and both commits while holding the origin row.
-        delete_engine_history(&mut engine, schema, &tree, true).await?;
+        // Finish the delete and both commits while holding the origin rows.
+        delete_engine_history(&mut engine, schema, &tree, ids.len() == 1).await?;
         engine.commit().await?;
-        delete_expired_instances_tx(&mut tx, &[candidate.id]).await?;
+        let retired: Vec<_> = roots
+            .iter()
+            .filter_map(|id| origin_local_id(origin, id))
+            .map(str::to_owned)
+            .collect();
+        let stats = delete_expired_instances_tx(&mut tx, &retired).await?;
         tx.commit().await?;
-        Ok(OriginStep::Advance)
-    })
-    .await?;
-    if !full_page && step == OriginStep::Advance {
-        cursor.after_id = None;
+        Ok(stats)
     }
-    Ok(step)
-}
-
-/// Selection and locking are separate satellite transactions. A replacement
-/// or a new termination time invalidates the earlier retention decision.
-async fn lock_origin_candidate(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    candidate: &OriginRetentionCandidate,
-) -> Result<bool, sqlx::Error> {
-    Ok(sqlx::query(
-        "SELECT id FROM df.instances
-         WHERE id OPERATOR(pg_catalog.=) $1
-           AND xmin::pg_catalog.text OPERATOR(pg_catalog.=) $2
-           AND status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled'])
-         FOR UPDATE SKIP LOCKED",
-    )
-    .bind(&candidate.id)
-    .bind(&candidate.xmin)
-    .fetch_optional(&mut **tx)
-    .await?
-    .is_some())
+    .await;
+    *next = if ids.len() == 1
+        && !full_timer_batch
+        && !matches!(retry, Some(OriginRetry::Interrupted))
+        && result.as_ref().is_err_and(retirement_interrupted)
+    {
+        // Row locking, timer cleanup and readiness still have deadlines. Retry
+        // once with the saved cutoffs, then let later rows progress.
+        page.retry = Some(OriginRetry::Interrupted);
+        Some(page)
+    } else {
+        page.next_page(&ids, result.is_err(), full_timer_batch)
+    };
+    result
 }
 
 async fn satellite_retention_candidates(
@@ -2157,9 +2101,9 @@ async fn satellite_retention_candidates(
     schema: &str,
     origin: &Origin,
     retention_days: i32,
-    cursor: &mut OriginRetentionPage,
+    cursor: &mut RetentionPage,
     deadline: Instant,
-) -> Result<Vec<OriginRetentionCandidate>, sqlx::Error> {
+) -> Result<(Vec<String>, Vec<String>), sqlx::Error> {
     // Attest before BEGIN so the first snapshot is taken under the metadata
     // locks. Then return the satellite's only connection for BEGIN to acquire.
     let mut connection = pool.acquire().await?;
@@ -2223,7 +2167,7 @@ async fn satellite_retention_candidates(
         &mut tx,
         boundary,
         cursor.after_id.as_deref(),
-        Some(ORIGIN_RETENTION_PAGE),
+        Some(cursor.limit),
         false,
     )
     .await?;
@@ -2239,7 +2183,7 @@ async fn retention_candidates(
     after_id: Option<&str>,
     limit: Option<i64>,
     lock_page: bool,
-) -> Result<Vec<OriginRetentionCandidate>, sqlx::Error> {
+) -> Result<(Vec<String>, Vec<String>), sqlx::Error> {
     // A row changed since a satellite's repeatable-read snapshot would
     // abort a locking SELECT. Recheck its xmin under the later row lock.
     let locking = if lock_page {
@@ -2247,9 +2191,9 @@ async fn retention_candidates(
     } else {
         ""
     };
-    sqlx::query_as(&format!(
+    let rows: Vec<(String, String)> = sqlx::query_as(&format!(
         r#"
-        SELECT i.id, i.xmin::pg_catalog.text AS xmin
+        SELECT i.id, i.xmin::pg_catalog.text
         FROM df.instances i
         WHERE i.id OPERATOR(pg_catalog.>) $1
           AND i.status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled'])
@@ -2285,7 +2229,8 @@ async fn retention_candidates(
     .bind(&boundary.role_ids)
     .bind(limit)
     .fetch_all(&mut **tx)
-    .await
+    .await?;
+    Ok(rows.into_iter().unzip())
 }
 
 fn origin_local_id<'a>(origin: &Origin, engine_id: &'a str) -> Option<&'a str> {
@@ -3488,18 +3433,17 @@ mod tests {
             // Retained rows must not consume the candidate budget.
             let satellite = Some(ActiveRoots::Satellite(42, &[],Instant::now()+Duration::from_secs(10)));
             let boundary = retention_boundary(&mut tx,30,10000,100000,satellite).await.unwrap();
-            let page = retention_candidates(&mut tx,&boundary,None,Some(1000),false).await.unwrap();
+            let (page, page_versions) = retention_candidates(&mut tx,&boundary,None,Some(1000),false).await.unwrap();
             assert_eq!(page.len(),1000);
-            let next = retention_candidates(&mut tx,&boundary,Some(&page.last().unwrap().id),Some(1000),false).await.unwrap();
+            let (next, _) = retention_candidates(&mut tx,&boundary,Some(&page[999]),Some(1000),false).await.unwrap();
             assert!(next.is_empty());
             let boundary = retention_boundary(&mut tx,30,12000,100000,satellite).await.unwrap();
-            let retained = retention_candidates(&mut tx,&boundary,None,Some(1000),false).await.unwrap();
+            let (retained, _) = retention_candidates(&mut tx,&boundary,None,Some(1000),false).await.unwrap();
             assert!(retained.is_empty());
             sqlx::query("UPDATE df.instances SET completed_at=now()-interval '31 days' WHERE id='00002af8'")
                 .execute(&mut *tx).await.unwrap();
-            let aged = retention_candidates(&mut tx,&boundary,None,Some(1000),false).await.unwrap();
-            assert_eq!(aged.len(),1);
-            assert_eq!(aged[0].id,"00002af8");
+            let (aged, aged_versions) = retention_candidates(&mut tx,&boundary,None,Some(1000),false).await.unwrap();
+            assert_eq!(aged,["00002af8"]);
             sqlx::raw_sql(
                 "SAVEPOINT revised;
                  UPDATE df.instances SET completed_at=now() WHERE id='00002af8';
@@ -3507,26 +3451,26 @@ mod tests {
                  INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
                  VALUES ('00000001','00000000',current_user::regrole,'completed',now(),now());"
             ).execute(&mut *tx).await.unwrap();
-            assert!(!lock_origin_candidate(&mut tx,&aged[0]).await.unwrap(),"changed completion");
-            assert!(!lock_origin_candidate(&mut tx,&page[0]).await.unwrap(),"replaced ID");
+            let ids = [page[0].clone(), aged[0].clone()];
+            let versions = [page_versions[0].clone(), aged_versions[0].clone()];
+            let locked = relock_expired_instances_tx(&mut tx,&ids,&versions).await.unwrap();
+            assert!(locked.is_empty(),"replaced ID or changed completion: {locked:?}");
             sqlx::query("ROLLBACK TO revised").execute(&mut *tx).await.unwrap();
-            assert!(lock_origin_candidate(&mut tx,&aged[0]).await.unwrap());
-            assert!(lock_origin_candidate(&mut tx,&page[0]).await.unwrap());
+            assert_eq!(relock_expired_instances_tx(&mut tx,&ids,&versions).await.unwrap(),ids);
             sqlx::query(
                 "UPDATE df.instances SET submitted_by=(n+1000000)::oid::regrole
                  FROM generate_series(1,$1::int) n WHERE id=lpad(to_hex(n),8,'0')",
             ).bind(RETENTION_MAX_ROLE_KEYS as i32).execute(&mut *tx).await.unwrap();
             let capped = retention_boundary(&mut tx,30,2,100000,satellite).await.unwrap();
-            let excess = retention_candidates(&mut tx,&capped,None,None,false).await.unwrap();
+            let (excess, _) = retention_candidates(&mut tx,&capped,None,None,false).await.unwrap();
             assert_eq!(excess.len(),11000 - RETENTION_MAX_ROLE_KEYS as usize - 2,
                 "roles with one row must not disable per-role retention");
             let capped = retention_boundary(&mut tx,30,2,100,satellite).await.unwrap();
-            let excess = retention_candidates(&mut tx,&capped,None,None,false).await.unwrap();
+            let (excess, _) = retention_candidates(&mut tx,&capped,None,None,false).await.unwrap();
             assert_eq!(excess.len(),10900,"small roles still count towards the database limit");
             let fallback = retention_boundary(&mut tx,30,1,1,satellite).await.unwrap();
-            let aged = retention_candidates(&mut tx,&fallback,None,None,false).await.unwrap();
-            assert_eq!(aged.len(),1,"too many actual role keys must disable count eviction");
-            assert_eq!(aged[0].id,"00002af8");
+            let (aged, _) = retention_candidates(&mut tx,&fallback,None,None,false).await.unwrap();
+            assert_eq!(aged,["00002af8"],"too many actual role keys must disable count eviction");
             tx.rollback().await.unwrap();
             connection.close().await.unwrap();
         });
@@ -3619,11 +3563,11 @@ mod tests {
                 let boundary = retention_boundary(&mut snapshot,30,10000,100000,Some(satellite)).await.unwrap();
                 sqlx::query("UPDATE df.instances SET updated_at=now() WHERE id='000003e9'")
                     .execute(&pool).await.unwrap();
-                let page = retention_candidates(&mut snapshot,&boundary,Some("000003e8"),Some(2),false).await.unwrap();
+                let (ids, versions) = retention_candidates(&mut snapshot,&boundary,Some("000003e8"),Some(2),false).await.unwrap();
                 snapshot.commit().await.unwrap();
                 let mut recheck = pool.begin().await.unwrap();
-                assert!(!lock_origin_candidate(&mut recheck,&page[0]).await.unwrap(),"defer the changed row");
-                assert!(lock_origin_candidate(&mut recheck,&page[1]).await.unwrap(),"other candidates remain reachable");
+                let unchanged = relock_expired_instances_tx(&mut recheck,&ids,&versions).await.unwrap();
+                assert_eq!(unchanged,[ids[1].clone()],"defer only the changed row");
                 recheck.rollback().await.unwrap();
 
                 // Cancel the blocked ranking statement (the same 57014 as a
@@ -3660,8 +3604,8 @@ mod tests {
                 let fallback = async {
                     let age_only = retention_boundary(&mut blocked,30,1,1,Some(ActiveRoots::Control("retention_engine"))).await.unwrap();
                     assert!(age_only.roles.is_empty() && age_only.database_id.is_none());
-                    let page = retention_candidates(&mut blocked,&age_only,None,Some(1),true).await.unwrap();
-                    assert_eq!(page[0].id,"00000001");
+                    let (page, _) = retention_candidates(&mut blocked,&age_only,None,Some(1),true).await.unwrap();
+                    assert_eq!(page,["00000001"]);
                 };
                 tokio::join!(fallback, release);
                 blocked.rollback().await.unwrap();
@@ -3682,8 +3626,8 @@ mod tests {
                     let fallback = retention_boundary(&mut late,30,1,1,Some(satellite)).await.unwrap();
                     assert!(started.elapsed() < Duration::from_secs(1));
                     gate.rollback().await.unwrap();
-                    let aged = retention_candidates(&mut late,&fallback,None,Some(1),false).await.unwrap();
-                    assert_eq!(aged[0].id,"00000001","the expired row is reachable within this slice");
+                    let (aged, _) = retention_candidates(&mut late,&fallback,None,Some(1),false).await.unwrap();
+                    assert_eq!(aged,["00000001"],"the expired row is reachable within this slice");
                     late.rollback().await.unwrap();
                 }
 
@@ -3747,9 +3691,10 @@ mod tests {
                 assert!(cursor.is_some(), "the blocked prefix must take several transactions");
 
                 let mut selected = begin_engine_retirement(&pool).await.unwrap();
-                let (ids, versions): (Vec<_>, Vec<_>) = retention_candidates(
-                    &mut selected, &cursor.as_ref().unwrap().boundary, Some("000003e8"), Some(3), true
-                ).await.unwrap().into_iter().map(|row| (row.id, row.xmin)).unzip();
+                let boundary = cursor.as_ref().and_then(|page| page.boundary.as_ref()).unwrap();
+                let (ids, versions) = retention_candidates(
+                    &mut selected, boundary, Some("000003e8"), Some(3), true
+                ).await.unwrap();
                 assert_eq!(ids,["000003e9","000003ea","000003eb"]);
                 selected.commit().await.unwrap();
                 let mut lock = pool.begin().await.unwrap();
@@ -3841,7 +3786,7 @@ mod tests {
                 let mut tx = pool.begin().await.unwrap();
                 let boundary = retention_boundary(&mut tx,30,10000,100000,None).await.unwrap();
                 tx.rollback().await.unwrap();
-                cursor = Some(ControlRetentionPage { after_id: Some("000003e7".into()), limit: 2, boundary });
+                cursor = Some(RetentionPage { after_id: Some("000003e7".into()), limit: 2, boundary: Some(boundary), retry: None });
                 let error = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap_err();
                 assert!(error.to_string().contains("bounded batch"),"{error}");
                 let deferred = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap();
@@ -4010,7 +3955,7 @@ mod tests {
                 let mut tx = pool.begin().await.unwrap();
                 let boundary = retention_boundary(&mut tx,30,10000,100000,Some(ActiveRoots::Control("retention_engine"))).await.unwrap();
                 tx.rollback().await.unwrap();
-                cursor = Some(ControlRetentionPage { after_id: Some("000003e8".into()), limit: 1000, boundary });
+                cursor = Some(RetentionPage { after_id: Some("000003e8".into()), limit: 1000, boundary: Some(boundary), retry: None });
                 let error = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap_err();
                 assert!(error.to_string().contains("batch too large"),"{error}");
                 let timers: i64 = sqlx::query_scalar(
@@ -4213,10 +4158,10 @@ mod tests {
                         pools.push(sqlx::postgres::PgPoolOptions::new().max_connections(1)
                             .connect_with(options.clone()).await.unwrap());
                     }
-                    let mut page = OriginRetentionPage::default();
+                    let mut next = None;
                     let deadline = Instant::now() + ORIGIN_OPERATION_TIMEOUT;
                     let finished = drop_after_polls(polls, retire_origin_instances(
-                        &pools[0], &pools[1], "retention_engine", &origin, 30, &mut page, deadline,
+                        &pools[0], &pools[1], "retention_engine", &origin, 30, &mut next, deadline,
                     )).await;
                     for pool in &pools {
                         sqlx::query("INSERT INTO public.autocommitted VALUES ($1)")
@@ -4229,13 +4174,187 @@ mod tests {
                         pool.close().await;
                     }
                     if let Some(result) = finished {
-                        assert_eq!(result.unwrap(),OriginStep::Advance);
+                        assert_eq!(result.unwrap().deleted_ids,["00000001"]);
                         break;
                     }
                 }
                 let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM df.instances")
                     .fetch_one(&mut observer).await.unwrap();
                 assert_eq!(remaining,0,"the last slice must run to completion");
+                observer.close().await.unwrap();
+                store.cleanup_schema().await.unwrap();
+            }).await;
+        });
+    }
+
+    #[pg_test]
+    fn satellite_retention_pages_defer_and_isolate_trees() {
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let database = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        let test_admin = admin.clone();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            crate::origin::with_metadata_test_database(&admin, &database, move |database| async move {
+                let options = sqlx::postgres::PgConnectOptions::from_str(&postgres_connection_string())
+                    .unwrap().username(&test_admin).database(&database);
+                let url = sqlx::ConnectOptions::to_url_lossy(&options);
+                let mut config = crate::types::backend_provider_config(url.as_str(), "retention_engine");
+                config.migration_policy = duroxide_pg::MigrationPolicy::ApplyAll;
+                let store = PostgresProvider::new_with_config(config).await.unwrap();
+                let mut observer = sqlx::PgConnection::connect_with(&options).await.unwrap();
+                let (database_oid, installation_id): (i64, uuid::Uuid) = sqlx::query_as(
+                    "SELECT d.oid::bigint, i.id FROM pg_database d CROSS JOIN df._installation i
+                     WHERE d.datname = current_database()",
+                ).fetch_one(&mut observer).await.unwrap();
+                let origin = Origin { database_oid: u32::try_from(database_oid).unwrap(), installation_id };
+                let prefix = origin.engine_id("");
+                let satellite = sqlx::postgres::PgPoolOptions::new().max_connections(1)
+                    .connect_with(options).await.unwrap();
+                sqlx::raw_sql(&format!(
+                    "CREATE FUNCTION public.finish(ids text[]) RETURNS void LANGUAGE sql AS $$
+                         INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
+                         SELECT id,id,current_user::regrole,'completed',now()-interval '60 days',now()-interval '60 days'
+                         FROM unnest(ids) AS t(id);
+                         INSERT INTO df.nodes(id,instance_id,node_type,query,status,submitted_by)
+                         SELECT id,id,'SQL','SELECT 1','completed',current_user::regrole FROM unnest(ids) AS t(id);
+                         INSERT INTO retention_engine.instances(instance_id,orchestration_name,created_at,updated_at)
+                         SELECT '{prefix}' || id,'retention-test',now(),now() FROM unnest(ids) AS t(id);
+                         INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at,completed_at)
+                         SELECT '{prefix}' || id,1,'Completed',now(),now() FROM unnest(ids) AS t(id);
+                     $$;
+                     BEGIN;
+                     SET CONSTRAINTS ALL DEFERRED;
+                     SELECT public.finish('{{00000001,00000002,00000003,00000004}}');
+                     COMMIT;
+                     INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
+                     VALUES ('{prefix}00000002','{{}}',now(),now());",
+                )).execute(&mut observer).await.unwrap();
+                let mut next = None;
+                let retired = retire_origin_instances(&satellite,store.pool(),"retention_engine",&origin,30,&mut next,
+                    Instant::now()+ORIGIN_OPERATION_TIMEOUT).await.unwrap();
+                assert_eq!(retired.deleted_ids,["00000001","00000003","00000004"],"a busy tree must not hold back its page");
+                assert_eq!(retired.nodes_deleted,3);
+                assert!(next.is_none());
+                let kept: Vec<String> = sqlx::query_scalar("SELECT instance_id FROM retention_engine.instances")
+                    .fetch_all(&mut observer).await.unwrap();
+                assert_eq!(kept,[origin.engine_id("00000002")]);
+
+                // Stand in for a history too large for the statement timeout.
+                sqlx::raw_sql(&format!(
+                    "BEGIN;
+                     SET CONSTRAINTS ALL DEFERRED;
+                     SELECT public.finish('{{00000005,00000006,00000007}}');
+                     COMMIT;
+                     CREATE FUNCTION public.huge_tree() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN
+                         IF current_setting('statement_timeout') <> '0' THEN
+                             RAISE EXCEPTION 'still in a page' USING ERRCODE = 'query_canceled';
+                         END IF;
+                         RETURN OLD;
+                     END $$;
+                     CREATE TRIGGER huge_tree BEFORE DELETE ON retention_engine.instances
+                     FOR EACH ROW WHEN (OLD.instance_id = '{prefix}00000005') EXECUTE FUNCTION public.huge_tree();",
+                )).execute(&mut observer).await.unwrap();
+                let mut slices = Vec::new();
+                loop {
+                    let retired = retire_origin_instances(&satellite,store.pool(),"retention_engine",&origin,30,&mut next,
+                        Instant::now()+ORIGIN_OPERATION_TIMEOUT).await;
+                    slices.push(retired.map(|stats| stats.deleted_ids).map_err(|error| error.to_string().contains("still in a page")));
+                    if next.is_none() { break; }
+                    assert!(slices.len() < 10,"{slices:?}");
+                }
+                // The second page holds the busy tree and the huge one. Only one
+                // is ready, but the delete must still not outlast the timeout.
+                let ids = |ids: &[&str]| Ok(ids.iter().map(ToString::to_string).collect::<Vec<_>>());
+                assert_eq!(slices,[Err(true), Err(true), ids(&[]), Err(true), ids(&["00000005"]),
+                    ids(&["00000006","00000007"]), ids(&[])]);
+
+                // The databases commit separately. If the satellite's commit
+                // fails, only its rows remain, and a later page removes them.
+                sqlx::raw_sql(
+                    "DELETE FROM retention_engine.orchestrator_queue;
+                     BEGIN;
+                     SET CONSTRAINTS ALL DEFERRED;
+                     SELECT public.finish('{00000008}');
+                     COMMIT;
+                     CREATE FUNCTION public.reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN RAISE EXCEPTION 'satellite commit failed'; END $$;
+                     CREATE CONSTRAINT TRIGGER reject_commit AFTER DELETE ON df.instances DEFERRABLE INITIALLY DEFERRED
+                     FOR EACH ROW EXECUTE FUNCTION public.reject_commit();",
+                ).execute(&mut observer).await.unwrap();
+                let error = retire_origin_instances(&satellite,store.pool(),"retention_engine",&origin,30,&mut next,
+                    Instant::now()+ORIGIN_OPERATION_TIMEOUT).await.unwrap_err();
+                assert!(error.to_string().contains("satellite commit failed"),"{error}");
+                let remaining: (i64, i64) = sqlx::query_as(
+                    "SELECT (SELECT count(*) FROM retention_engine.instances),(SELECT count(*) FROM df.instances)")
+                    .fetch_one(&mut observer).await.unwrap();
+                assert_eq!(remaining,(0,2));
+                sqlx::query("DROP TRIGGER reject_commit ON df.instances").execute(&mut observer).await.unwrap();
+                for expected in ["00000002","00000008"] {
+                    let retired = retire_origin_instances(&satellite,store.pool(),"retention_engine",&origin,30,&mut next,
+                        Instant::now()+ORIGIN_OPERATION_TIMEOUT).await.unwrap();
+                    assert_eq!(retired.deleted_ids,[expected]);
+                }
+
+                // A full timer batch repeats the page, but its ready trees
+                // need not wait for the rest of the timers.
+                sqlx::raw_sql(
+                    "BEGIN;
+                     SET CONSTRAINTS ALL DEFERRED;
+                     SELECT public.finish('{00000009,0000000a}');
+                     COMMIT;",
+                ).execute(&mut observer).await.unwrap();
+                sqlx::query("INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
+                             SELECT $1,'{\"TimerFired\":{}}',now(),now() FROM generate_series(0,$2)")
+                    .bind(origin.engine_id("00000009")).bind(i64::from(TIMER_CLEANUP_BATCH))
+                    .execute(&mut observer).await.unwrap();
+                for expected in ["0000000a","00000009"] {
+                    let retired = retire_origin_instances(&satellite,store.pool(),"retention_engine",&origin,30,&mut next,
+                        Instant::now()+ORIGIN_OPERATION_TIMEOUT).await.unwrap();
+                    assert_eq!(retired.deleted_ids,[expected]);
+                    assert_eq!(next.is_some(),expected=="0000000a","only a full timer batch needs another slice");
+                }
+
+                // An interrupted candidate gets one retry with the same cutoffs,
+                // then later rows get their turn.
+                sqlx::raw_sql(&format!(
+                    "BEGIN;
+                     SET CONSTRAINTS ALL DEFERRED;
+                     SELECT public.finish('{{0000000b,0000000c}}');
+                     COMMIT;
+                     CREATE FUNCTION public.stalled_tree() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN RAISE EXCEPTION 'still locked' USING ERRCODE = 'lock_not_available'; END $$;
+                     CREATE TRIGGER stalled_tree BEFORE DELETE ON retention_engine.instances
+                     FOR EACH ROW WHEN (OLD.instance_id = '{prefix}0000000b') EXECUTE FUNCTION public.stalled_tree();",
+                )).execute(&mut observer).await.unwrap();
+                next = Some(RetentionPage { limit: 1, ..Default::default() });
+                let mut attempts = Vec::new();
+                for _ in 0..2 {
+                    let error = retire_origin_instances(&satellite,store.pool(),"retention_engine",&origin,30,&mut next,
+                        Instant::now()+ORIGIN_OPERATION_TIMEOUT).await.unwrap_err();
+                    assert!(error.to_string().contains("still locked"),"{error}");
+                    let page = next.as_ref().unwrap();
+                    attempts.push((page.after_id.clone(), page.boundary.as_ref().unwrap().expires_before.clone()));
+                }
+                assert_eq!(attempts[0].0,None,"retry before moving on");
+                assert_eq!(attempts[1].0.as_deref(),Some("0000000b"),"only one retry");
+                assert_eq!(attempts[0].1,attempts[1].1,"the retry must not rank again");
+                let retired = retire_origin_instances(&satellite,store.pool(),"retention_engine",&origin,30,&mut next,
+                    Instant::now()+ORIGIN_OPERATION_TIMEOUT).await.unwrap();
+                assert_eq!(retired.deleted_ids,["0000000c"]);
+                assert!(next.is_none());
+
+                // A slice that ends before it selects a page gets one more.
+                for another in [true, false] {
+                    let error = retire_origin_instances(&satellite,store.pool(),"retention_engine",&origin,30,&mut next,
+                        Instant::now()).await.unwrap_err();
+                    assert!(retirement_interrupted(&error),"{error}");
+                    assert_eq!(next.is_some(),another);
+                }
+                satellite.close().await;
                 observer.close().await.unwrap();
                 store.cleanup_schema().await.unwrap();
             }).await;
@@ -4427,68 +4546,50 @@ mod tests {
         });
     }
 
+    fn select_page(page: &RetentionPage, ids: &[String]) -> Vec<String> {
+        ids.iter()
+            .filter(|id| page.after_id.as_ref().is_none_or(|last| *id > last))
+            .take(page.limit as usize)
+            .cloned()
+            .collect()
+    }
+
     #[test]
-    fn worker_origin_retention_advances_past_running_and_undecidable_prefix() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap()
-            .block_on(async {
-                for undecidable_prefix in [false, true] {
-                    let mut page = OriginRetentionPage::default();
-                    let mut deleted = Vec::new();
-                    let mut attempts = Vec::new();
-                    let target = format!("{:08x}", RECLAIM_BATCH + 1);
-                    let mut passes = 0;
-                    while page.after_id.as_deref() != Some(target.as_str()) {
-                        let candidates: Vec<_> = (u32::from(!undecidable_prefix)
-                            ..=RECLAIM_BATCH + 1)
-                            .map(|index| OriginRetentionCandidate {
-                                id: format!("{index:08x}"),
-                                xmin: "1".into(),
-                            })
-                            .filter(|candidate| {
-                                page.after_id
-                                    .as_ref()
-                                    .is_none_or(|last| candidate.id > *last)
-                            })
-                            .take(RECLAIM_BATCH as usize)
-                            .collect();
-                        assert!(candidates.len() <= RECLAIM_BATCH as usize);
-                        let deadline = Instant::now() + ORIGIN_OPERATION_TIMEOUT;
-                        let _ = retire_origin_candidates(
-                            candidates,
-                            &mut page,
-                            deadline,
-                            |candidate| {
-                                let id = candidate.id;
-                                attempts.push(id.clone());
-                                let result = if id == "00000000" {
-                                    Err(sqlx::Error::Protocol("engine state undecidable".into()))
-                                } else {
-                                    if id == target {
-                                        deleted.push(id);
-                                    }
-                                    Ok(OriginStep::Advance)
-                                };
-                                std::future::ready(result)
-                            },
-                        )
-                        .await;
-                        passes += 1;
-                        assert!(
-                            passes <= 3,
-                            "retention must not restart at the skipped prefix"
-                        );
+    fn retention_pages_isolate_a_failing_tree() {
+        let origin = (42, uuid::Uuid::from_u128(7));
+        let ids: Vec<_> = (0..=2 * RECLAIM_BATCH)
+            .map(|n| format!("{n:08x}"))
+            .collect();
+        // A large tree succeeds once it has a page to itself. A broken one never does.
+        for succeeds_alone in [true, false] {
+            for failing in [0, 700, 2 * RECLAIM_BATCH as usize] {
+                let mut cursor = OriginRetentionCursor::default();
+                let mut retired = Vec::new();
+                let mut isolated = false;
+                let mut slices = 0;
+                while let Some(page) = cursor.enter(origin) {
+                    let selected = select_page(&page, &ids);
+                    let alone = selected == ids[failing..=failing];
+                    let failed = selected.contains(&ids[failing]) && !(alone && succeeds_alone);
+                    isolated |= alone;
+                    if !failed {
+                        retired.extend(selected.clone());
                     }
-                    assert_eq!(passes, if undecidable_prefix { 3 } else { 2 });
-                    assert_eq!(
-                        attempts.len(),
-                        RECLAIM_BATCH as usize + 1 + usize::from(undecidable_prefix)
-                    );
-                    assert_eq!(deleted, vec![target]);
+                    cursor.leave(page.next_page(&selected, failed, false));
+                    cursor.finish_round();
+                    slices += 1;
+                    assert!(slices < 60, "stuck at {failing}");
                 }
-            });
+                assert!(isolated);
+                let expected = ids
+                    .iter()
+                    .filter(|id| succeeds_alone || **id != ids[failing]);
+                assert!(
+                    retired.iter().eq(expected),
+                    "every other tree must retire once"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4496,223 +4597,27 @@ mod tests {
         let origin = (42, uuid::Uuid::from_u128(7));
         for ranked in [false, true] {
             let mut cursor = OriginRetentionCursor::default();
-            assert!(cursor.enter(origin));
+            let mut page = cursor.enter(origin).unwrap();
             if ranked {
-                cursor.page.boundary = Some(RetentionBoundary {
+                page.boundary = Some(RetentionBoundary {
                     expires_before: "2026-01-01".into(),
                     database_id: Some("00000002".into()),
                     ..Default::default()
                 });
             }
-            assert!(cursor.resume_after_pass(None, true));
+            cursor.leave(page.age_only());
             assert!(cursor.finish_round());
-            assert!(cursor.enter(origin));
-            assert!(matches!(cursor.page.retry, Some(OriginRetry::AgeOnly)));
+            let page = cursor.enter(origin).unwrap();
+            assert!(matches!(page.retry, Some(OriginRetry::AgeOnly)));
             if ranked {
-                let boundary = cursor.page.boundary.as_ref().unwrap();
+                let boundary = page.boundary.as_ref().unwrap();
                 assert_eq!(boundary.expires_before, "2026-01-01");
                 assert!(boundary.database_id.is_none());
             }
-            assert!(!cursor.resume_after_pass(None, true));
+            cursor.leave(page.age_only());
             assert!(!cursor.finish_round());
-            assert!(!cursor.enter(origin));
+            assert!(cursor.enter(origin).is_none());
         }
-    }
-
-    #[test]
-    fn origin_retention_resumes_full_timer_batches() {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let origin = (42, uuid::Uuid::from_u128(7));
-                for previous in [None, Some("00000000".to_string())] {
-                    let mut cursor = OriginRetentionCursor::default();
-                    assert!(cursor.enter(origin));
-                    cursor.page.after_id = previous.clone();
-                    cursor.page.boundary = Some(RetentionBoundary {
-                        database_id: Some("00000004".into()),
-                        ..Default::default()
-                    });
-                    cursor.page.retry = Some(OriginRetry::Candidate("00000001".into()));
-                    for _ in 0..2 {
-                        let candidate = OriginRetentionCandidate {
-                            id: "00000001".into(),
-                            xmin: "1".into(),
-                        };
-                        let step = retire_origin_candidates(
-                            vec![candidate],
-                            &mut cursor.page,
-                            Instant::now() + ORIGIN_OPERATION_TIMEOUT,
-                            |_| std::future::ready(Ok(OriginStep::MoreTimers)),
-                        )
-                        .await
-                        .unwrap();
-                        assert_eq!(step, OriginStep::MoreTimers);
-                        cursor.resume_after_timer_batch();
-                        assert!(cursor.finish_round());
-                        assert!(cursor.enter(origin));
-                        assert_eq!(cursor.page.after_id, previous);
-                        assert!(cursor.page.retry.is_none());
-                        assert_eq!(
-                            cursor
-                                .page
-                                .boundary
-                                .as_ref()
-                                .unwrap()
-                                .database_id
-                                .as_deref(),
-                            Some("00000004")
-                        );
-                    }
-                }
-            });
-    }
-
-    #[test]
-    fn worker_origin_retention_timeout_keeps_candidate_progress() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let origin = (42, uuid::Uuid::from_u128(7));
-                let mut cursor = OriginRetentionCursor::default();
-                assert!(cursor.enter(origin));
-                cursor.page.boundary = Some(RetentionBoundary {
-                    database_id: Some("00000004".into()),
-                    ..Default::default()
-                });
-                let candidate = |id: &str| OriginRetentionCandidate {
-                    id: id.into(),
-                    xmin: "1".into(),
-                };
-                let deadline = Instant::now() + ORIGIN_OPERATION_TIMEOUT;
-                let stalled = |_| {
-                    within_origin_slice(
-                        Instant::now() + Duration::from_millis(1),
-                        std::future::pending(),
-                    )
-                };
-                let error = retire_origin_candidates(
-                    vec![candidate("00000001")],
-                    &mut cursor.page,
-                    deadline,
-                    stalled,
-                )
-                .await
-                .unwrap_err();
-                assert!(retirement_interrupted(&error));
-                assert_eq!(cursor.page.after_id, None, "the first row did not commit");
-                assert!(cursor.resume_after_pass(None, true));
-                assert!(cursor.enter((43, uuid::Uuid::from_u128(8))));
-                assert!(cursor.page.retry.is_none());
-                assert!(cursor.enter(origin));
-                assert_eq!(cursor.page.after_id, None);
-                assert_eq!(
-                    cursor
-                        .page
-                        .boundary
-                        .as_ref()
-                        .unwrap()
-                        .database_id
-                        .as_deref(),
-                    Some("00000004")
-                );
-                let mut retired = Vec::new();
-                retire_origin_candidates(
-                    vec![candidate("00000001")],
-                    &mut cursor.page,
-                    deadline,
-                    |row| {
-                        retired.push(row.id);
-                        std::future::ready(Ok(OriginStep::Advance))
-                    },
-                )
-                .await
-                .unwrap();
-                // The first delete completed after the slice expired.
-                let error = retire_origin_candidates(
-                    vec![candidate("00000002")],
-                    &mut cursor.page,
-                    Instant::now(),
-                    |row| {
-                        retired.push(row.id);
-                        std::future::ready(Ok(OriginStep::Advance))
-                    },
-                )
-                .await
-                .unwrap_err();
-                assert!(retirement_interrupted(&error));
-                assert_eq!(retired, vec!["00000001"]);
-                assert!(cursor.resume_after_pass(None, true));
-                assert!(cursor.enter(origin));
-                assert_eq!(cursor.page.after_id.as_deref(), Some("00000001"));
-                assert!(
-                    cursor.page.retry.is_none(),
-                    "the next row was not attempted"
-                );
-                let error = retire_origin_candidates(
-                    vec![candidate("00000002")],
-                    &mut cursor.page,
-                    deadline,
-                    stalled,
-                )
-                .await
-                .unwrap_err();
-                assert!(retirement_interrupted(&error));
-                assert!(cursor.resume_after_pass(Some("00000001".into()), true));
-                assert!(cursor.enter(origin));
-                assert_eq!(cursor.page.after_id.as_deref(), Some("00000001"));
-                let error = retire_origin_candidates(
-                    vec![candidate("00000002")],
-                    &mut cursor.page,
-                    deadline,
-                    stalled,
-                )
-                .await
-                .unwrap_err();
-                assert!(retirement_interrupted(&error));
-                assert!(cursor.resume_after_pass(Some("00000001".into()), true));
-                assert!(cursor.enter(origin));
-                assert_eq!(
-                    cursor.page.after_id.as_deref(),
-                    Some("00000002"),
-                    "skip a persistently stalled row after its retry"
-                );
-
-                retire_origin_candidates(
-                    Vec::new(),
-                    &mut cursor.page,
-                    deadline,
-                    |_| -> std::future::Ready<Result<OriginStep, sqlx::Error>> {
-                        panic!("an exhausted page cannot retire an instance");
-                    },
-                )
-                .await
-                .unwrap();
-                assert!(!cursor.resume_after_pass(Some("00000002".to_string()), false));
-                assert_eq!(cursor.page.after_id, None);
-                assert!(!cursor.enter(origin));
-                let mut progress = MaintenanceProgress {
-                    control: false,
-                    legacy: false,
-                    origins: false,
-                    engine: false,
-                    registrations: false,
-                    submissions: false,
-                };
-                assert!(!progress.finish_slice(&mut cursor));
-                assert!(cursor.enter(origin));
-                let candidates = vec![candidate("00000002")];
-                retire_origin_candidates(candidates, &mut cursor.page, deadline, |candidate| {
-                    retired.push(candidate.id);
-                    std::future::ready(Ok(OriginStep::Advance))
-                })
-                .await
-                .unwrap();
-                assert_eq!(retired, vec!["00000001", "00000002"]);
-            });
     }
 
     #[pg_test]
@@ -4747,37 +4652,36 @@ mod tests {
             ).execute(&mut *tx).await.unwrap();
             let satellite = Some(ActiveRoots::Satellite(42, &[],Instant::now()+Duration::from_secs(10)));
             let role_only = retention_boundary(&mut tx,30,2,100,satellite).await.unwrap();
-            let page = retention_candidates(&mut tx,&role_only,None,None,false).await.unwrap();
-            let ids: Vec<_> = page.iter().map(|row| row.id.as_str()).collect();
+            let (ids, _) = retention_candidates(&mut tx,&role_only,None,None,false).await.unwrap();
             assert_eq!(ids,["00000001","00000004","00000005","00000008"]);
 
             let origin = (42, uuid::Uuid::from_u128(7));
             let mut cursor = OriginRetentionCursor::default();
-            assert!(cursor.enter(origin));
-            cursor.page.boundary = Some(retention_boundary(&mut tx,30,2,5,satellite).await.unwrap());
+            cursor.enter(origin).unwrap();
+            cursor.leave(Some(RetentionPage {
+                limit: 1,
+                boundary: Some(retention_boundary(&mut tx,30,2,5,satellite).await.unwrap()),
+                ..Default::default()
+            }));
             let mut deleted = Vec::new();
-            loop {
-                let previous = cursor.page.after_id.clone();
-                let mut page = retention_candidates(&mut tx,cursor.page.boundary.as_ref().unwrap(),
-                    previous.as_deref(),Some(1),false).await.unwrap();
-                let Some(candidate) = page.pop() else { break };
-                sqlx::query("DELETE FROM df.instances WHERE id=$1").bind(&candidate.id).execute(&mut *tx).await.unwrap();
+            while let Some(page) = cursor.enter(origin) {
+                let (ids, _) = retention_candidates(&mut tx,page.boundary.as_ref().unwrap(),
+                    page.after_id.as_deref(),Some(page.limit),false).await.unwrap();
+                sqlx::query("DELETE FROM df.instances WHERE id=ANY($1)").bind(&ids).execute(&mut *tx).await.unwrap();
                 if deleted.is_empty() {
                     sqlx::query("UPDATE df.instances SET status='completed',completed_at=clock_timestamp() WHERE id='0000000c'")
                         .execute(&mut *tx).await.unwrap();
                 }
-                cursor.page.after_id = Some(candidate.id.clone());
-                deleted.push(candidate.id);
-                assert!(cursor.resume_after_pass(previous, false));
-                assert!(cursor.enter((43, uuid::Uuid::from_u128(8))));
-                assert!(cursor.page.boundary.is_none());
-                assert!(cursor.enter(origin));
+                cursor.leave(page.next_page(&ids,false,false));
+                deleted.push(ids);
+                assert!(cursor.enter((43, uuid::Uuid::from_u128(8))).unwrap().boundary.is_none());
             }
+            assert!(deleted.len() > 1,"the cutoffs must outlive a page");
+            let deleted = deleted.concat();
             assert_eq!(deleted,["00000001","00000004","00000005","00000008","00000009","0000000a"]);
             let next_scan = retention_boundary(&mut tx,30,2,5,satellite).await.unwrap();
-            let page = retention_candidates(&mut tx,&next_scan,None,None,false).await.unwrap();
-            assert_eq!(page.len(),1);
-            assert_eq!(page[0].id,"00000003","the later completion counts only on the next scan");
+            let (ids, _) = retention_candidates(&mut tx,&next_scan,None,None,false).await.unwrap();
+            assert_eq!(ids,["00000003"],"the later completion counts only on the next scan");
             tx.rollback().await.unwrap();
             connection.close().await.unwrap();
         });
@@ -4787,123 +4691,84 @@ mod tests {
     fn worker_origin_retention_cursor_is_scoped_to_installation() {
         let first = (42, uuid::Uuid::from_u128(7));
         let replacement = (42, uuid::Uuid::from_u128(8));
+        let other = (43, uuid::Uuid::from_u128(8));
         let mut cursor = OriginRetentionCursor::default();
-        cursor.enter(first);
-        cursor.page.after_id = Some("deadbeef".to_string());
-        assert!(cursor.resume_after_pass(None, false));
-        cursor.enter((43, uuid::Uuid::from_u128(8)));
-        assert_eq!(cursor.page.after_id, None);
-        cursor.enter(first);
-        assert_eq!(cursor.page.after_id.as_deref(), Some("deadbeef"));
-        cursor.enter(replacement);
-        assert_eq!(cursor.page.after_id, None);
-        cursor.page.after_id = Some("cafebabe".to_string());
-        cursor.enter((43, uuid::Uuid::from_u128(8)));
-        assert_eq!(cursor.page.after_id, None);
-        cursor.page.after_id = Some("deadbeef".to_string());
-        assert!(!cursor.resume_after_pass(Some("deadbeef".to_string()), false));
-        assert_eq!(cursor.page.after_id, None);
-        assert!(!cursor.enter((43, uuid::Uuid::from_u128(8))));
-        assert!(cursor.enter((43, uuid::Uuid::from_u128(9))));
+        cursor.enter(first).unwrap();
+        cursor.leave(Some(RetentionPage {
+            after_id: Some("deadbeef".into()),
+            limit: 4,
+            ..Default::default()
+        }));
+        assert_eq!(cursor.enter(other).unwrap().after_id, None);
+        cursor.leave(None);
+        let page = cursor.enter(first).unwrap();
+        assert_eq!(
+            (page.after_id.as_deref(), page.limit),
+            (Some("deadbeef"), 4)
+        );
+        assert_eq!(cursor.enter(replacement).unwrap().after_id, None);
+        assert!(cursor.enter(other).is_none());
+        assert!(cursor.enter((43, uuid::Uuid::from_u128(9))).is_some());
     }
 
     #[test]
     fn origin_retention_exhaustion_lasts_for_entire_cycle() {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let origins: Vec<_> = (1..=4).map(|oid| (oid, uuid::Uuid::from_u128(7))).collect();
-                let mut cursor = OriginRetentionCursor::default();
-                let mut attempts = [0; 4];
-                for cycle in 0..2 {
-                    let mut visits = [0; 4];
-                    let mut rounds = 0;
-                    loop {
-                        rounds += 1;
-                        for (index, origin) in origins.iter().enumerate() {
-                            if !cursor.enter(*origin) {
-                                continue;
-                            }
-                            visits[index] += 1;
-                            let previous = cursor.page.after_id.clone();
-                            // Empty, persistently failing, unavailable, and long scan.
-                            if index != 2 {
-                                let count = match index {
-                                    1 => 1,
-                                    3 => 9,
-                                    _ => 0,
-                                };
-                                let candidates: Vec<_> = (1..=count)
-                                    .map(|n| OriginRetentionCandidate {
-                                        id: format!("{n:08x}"),
-                                        xmin: "1".into(),
-                                    })
-                                    .filter(|row| {
-                                        cursor
-                                            .page
-                                            .after_id
-                                            .as_ref()
-                                            .is_none_or(|last| row.id > *last)
-                                    })
-                                    .take(2)
-                                    .collect();
-                                let full = candidates.len() == 2;
-                                let deadline = Instant::now() + ORIGIN_OPERATION_TIMEOUT;
-                                let result = retire_origin_candidates(
-                                    candidates,
-                                    &mut cursor.page,
-                                    deadline,
-                                    |_| {
-                                        attempts[index] += 1;
-                                        std::future::ready(if index == 1 {
-                                            Err(sqlx::Error::Protocol("persistent failure".into()))
-                                        } else {
-                                            Ok(OriginStep::Advance)
-                                        })
-                                    },
-                                )
-                                .await;
-                                if result.is_ok() && !full {
-                                    cursor.page.after_id = None;
-                                }
-                            }
-                            cursor.resume_after_pass(previous, false);
-                        }
-                        if !cursor.finish_round() {
-                            break;
-                        }
-                        assert!(rounds < 10, "exhausted origins must not restart a cycle");
-                    }
-                    assert_eq!(rounds, 5);
-                    assert_eq!(visits, [1, 2, 1, 5]);
-                    assert_eq!(attempts, [0, cycle + 1, 0, 9 * (cycle + 1)]);
-                    let mut progress = MaintenanceProgress {
-                        control: false,
-                        legacy: false,
-                        origins: false,
-                        engine: true,
-                        registrations: false,
-                        submissions: false,
+        let origins: Vec<_> = (1..=4).map(|oid| (oid, uuid::Uuid::from_u128(7))).collect();
+        let ids: Vec<_> = (0..=4 * RECLAIM_BATCH)
+            .map(|n| format!("{n:08x}"))
+            .collect();
+        let mut cursor = OriginRetentionCursor::default();
+        for _ in 0..2 {
+            let mut visits = [0; 4];
+            let mut rounds = 0;
+            loop {
+                rounds += 1;
+                for (index, origin) in origins.iter().enumerate() {
+                    let Some(page) = cursor.enter(*origin) else {
+                        continue;
                     };
-                    assert!(progress.finish_slice(&mut cursor));
-                    for origin in &origins {
-                        assert!(!cursor.enter(*origin));
-                    }
-                    progress.engine = false;
-                    assert!(!progress.finish_slice(&mut cursor));
-                    assert!(progress.origins);
+                    visits[index] += 1;
+                    // Empty, persistently failing, unavailable, and long scan.
+                    cursor.leave(match index {
+                        0 => page.next_page(&[], false, false),
+                        1 => page.next_page(&ids[..1], true, false),
+                        2 => None,
+                        _ => {
+                            let selected = select_page(&page, &ids);
+                            page.next_page(&selected, false, false)
+                        }
+                    });
                 }
-            });
+                if !cursor.finish_round() {
+                    break;
+                }
+                assert!(rounds < 10, "exhausted origins must not restart a cycle");
+            }
+            assert_eq!(rounds, 5);
+            assert_eq!(visits, [1, 1, 1, 5]);
+            let mut progress = MaintenanceProgress {
+                control: false,
+                legacy: false,
+                origins: false,
+                engine: true,
+                registrations: false,
+                submissions: false,
+            };
+            assert!(progress.finish_slice(&mut cursor));
+            for origin in &origins {
+                assert!(cursor.enter(*origin).is_none());
+            }
+            progress.engine = false;
+            assert!(!progress.finish_slice(&mut cursor));
+            assert!(progress.origins);
+        }
     }
 
     #[test]
     fn origin_retention_discards_pending_deleted_registrations() {
         let mut cursor = OriginRetentionCursor::default();
-        let removed = (42, uuid::Uuid::from_u128(7));
-        assert!(cursor.enter(removed));
-        cursor.page.after_id = Some("00000001".into());
-        assert!(cursor.resume_after_pass(None, false));
+        let page = cursor.enter((42, uuid::Uuid::from_u128(7)));
+        cursor.leave(page);
         assert!(cursor.finish_round());
         // The registration is no longer seen on the following registry traversal.
         assert!(!cursor.finish_round());

@@ -48,8 +48,9 @@ $sql$);
 SELECT dblink_exec('_e88_busy', $sql$
     BEGIN;
     SET CONSTRAINTS ALL DEFERRED;
-    -- 1,011 candidates require three 500-candidate pages. The 10,000th
-    -- newest row (10751 = 000029ff) is in the second page's ID range.
+    -- 1,011 candidates take two pages once a lock timeout has halved the
+    -- first. The 10,000th newest row (10751 = 000029ff) is in the second
+    -- page's ID range.
     -- Re-ranking after a new completion would evict it early.
     INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
         SELECT lpad(to_hex(n),8,'0'),lpad(to_hex(n),8,'0'),current_user::regrole,'completed',
@@ -120,9 +121,9 @@ BEGIN
 END $$;
 SELECT dblink_exec('_e88_busy', $sql$
     BEGIN;
-    -- The snapshot reads take ACCESS SHARE, but the first candidate's separate
+    -- The snapshot reads take ACCESS SHARE, but the page's separate
     -- row-version check waits for ROW SHARE. Outlast its lock timeout, then
-    -- commit the new row while the retry waits.
+    -- commit the new row while the smaller retry waits.
     LOCK TABLE df.instances IN EXCLUSIVE MODE;
     DO $submit$
     DECLARE target text; waiting bool; waited bool := false; waits int := 0;
@@ -167,11 +168,11 @@ BEGIN
         END IF;
         IF busy_count < 11015 THEN UPDATE _e88_progress SET first_progress=COALESCE(first_progress,clock_timestamp()); END IF;
         IF peer_count = 0 THEN UPDATE _e88_progress SET peer_done=COALESCE(peer_done,clock_timestamp()); END IF;
-        -- Candidates retire in ID order.
+        -- Pages retire in ID order.
         IF EXISTS (SELECT FROM dblink('_e88_busy',
             'SELECT id FROM df.instances WHERE id=''00000001'' AND NOT EXISTS (
-                SELECT FROM df.instances WHERE id=''00000003'')') AS skipped(id text)) THEN
-            RAISE EXCEPTION 'TEST FAILED: a lock timeout skipped its candidate';
+                SELECT FROM df.instances WHERE id=''00002b03'')') AS skipped(id text)) THEN
+            RAISE EXCEPTION 'TEST FAILED: a lock timeout skipped its page';
         END IF;
         IF busy_count <= 10005 THEN
             IF NOT EXISTS (SELECT FROM dblink('_e88_busy',

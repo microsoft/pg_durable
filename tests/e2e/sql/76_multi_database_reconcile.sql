@@ -290,7 +290,8 @@ SELECT dblink_exec('_e2e73_origin', $remote$
 $remote$);
 SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids
 WHERE origin = '_e2e73_origin' AND scenario IN ('failed', 'cancelled');
--- The engine delete alone takes longer than the entire satellite slice.
+-- The engine delete alone takes longer than the entire satellite slice. In a
+-- page with other candidates it times out; a retry must isolate it.
 CREATE OR REPLACE FUNCTION public.e2e73_slow_retirement() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     statement_ms int := (SELECT setting::int FROM pg_settings WHERE name='statement_timeout');
@@ -300,7 +301,7 @@ BEGIN
     IF current_setting('application_name') <> 'pg_durable:worker:duroxide' THEN
         RAISE EXCEPTION 'TEST FAILED: satellite history deletion did not use the provider pool';
     END IF;
-    IF statement_ms <> 0 OR transaction_ms <> 0 OR lock_ms NOT BETWEEN 1 AND 1500 THEN
+    IF statement_ms NOT IN (0, 5000) OR transaction_ms <> 0 OR lock_ms NOT BETWEEN 1 AND 1500 THEN
         RAISE EXCEPTION 'TEST FAILED: unexpected satellite deadlines: statement %, transaction %, lock %',
             statement_ms, transaction_ms, lock_ms;
     END IF;
