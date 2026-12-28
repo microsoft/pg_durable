@@ -346,6 +346,11 @@ if [ "$VERBOSE" = true ]; then
 fi
 
 info "=== Epoch fallback: replace the extension after a failed sentinel insert ==="
+# Readiness and workflow dispatch both precede the pause before epoch revalidation.
+if ! wait_for_log "epoch sentinel written" "$LOG_MARK" 60; then
+    fail "Worker did not publish a sentinel before the failed insert test"
+    exit 1
+fi
 PREVIOUS_EPOCH=$("$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres -Atqc \
     "SELECT epoch_id FROM df._worker_epoch;")
 "$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres -v ON_ERROR_STOP=1 -q <<'SQL'
