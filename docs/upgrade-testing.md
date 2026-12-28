@@ -365,6 +365,20 @@ what the upgrade script handles, and any backward compatibility considerations.
 
 ### v0.2.9 → v0.2.10 (unreleased)
 
+#### Retention after termination
+
+The worker records `completed_at` on failure using the existing column and
+worker privileges, including on older schemas (B1). Fresh installs and the
+upgrade script add a `BEFORE UPDATE` trigger on `df.instances` that stamps
+active rows changing to `cancelled` or `completed` only if `completed_at`
+is still `NULL`. A status-only repair therefore records the repair time,
+while the worker's own timestamp is preserved. The trigger modifies `NEW`
+as the caller, without granting direct access to the timestamp or bypassing
+RLS. The binary does not call the trigger function or need to detect its
+presence. Status-only updates do not set timestamps until
+`ALTER EXTENSION pg_durable UPDATE`.
+Existing rows are not backfilled and durable history is unchanged (B2).
+
 #### Database usage statistics
 
 Fresh installs and the upgrade script add `df.usage_stats`, a database-wide
@@ -402,6 +416,8 @@ history (B2). Scenario A compares view definitions and options as well as column
   The enqueue WorkItem and orchestration input are unchanged.
   ID allocation reserves the ledger key before the local instance row and retries
   collisions in either store, including IDs retained after caller rollback.
+  Reservation also checks for engine records or queued work that predate the
+  ledger, using the same absence check as accounting cleanup.
   The ledger transaction stays uncommitted until enqueue; local persistence
   failures release the reservation without leaving a charge or queue item.
   Pre-upgrade orphans that already lost their `df` identity cannot be attributed

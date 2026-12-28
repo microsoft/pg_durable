@@ -199,12 +199,18 @@ Pure `pg_extension` polling can miss a DROP → CREATE cycle if both happen betw
 The **epoch sentinel** solves this:
 
 - Extension SQL declares `df._worker_epoch (epoch_id UUID PRIMARY KEY, started_at TIMESTAMPTZ, last_seen_at TIMESTAMPTZ)`.
-- After init, the BGW inserts a row with a fresh UUID.
-- The running-state poll checks: "does my UUID still exist?" instead of "does the extension exist?"
-- Three outcomes:
-  - **Row exists** → keep running.
-  - **Row missing / different UUID** → extension was drop+recreated → break → reinit.
-  - **Query error** (table/schema gone) → extension was dropped → break → reinit.
+- After initialization, the worker replaces the previous row with a fresh UUID in one statement.
+- Each heartbeat verifies the worker identity, then updates `last_seen_at` for its UUID.
+  If the initial insert failed, it compares the extension OID with the one captured
+  before initialization instead. Both checks run on one polling connection in one
+  transaction with a 1.5-second lock timeout and a 5-second statement timeout.
+- A rejected identity, a missing or changed OID, or a sentinel update that finds
+  no row, table or schema stops the runtime. A permission denial on that update
+  also stops dispatch so initialization can diagnose missing grants and retry.
+  Errors during login or identity lookup do not establish that the sentinel is
+  missing or inaccessible.
+- A failed connection or other query error, including a timeout, leaves the
+  runtime running. The worker logs the error and retries at the next heartbeat.
 
 Because `DROP EXTENSION CASCADE` removes the entire `df` schema (including `_worker_epoch`), the sentinel row is destroyed by a drop, so the running state can never miss a replacement.
 
@@ -224,7 +230,7 @@ Regression coverage: `scripts/test-epoch-race.sh`.
 Key design choices vs. the original sketch:
 - **Epoch sentinel**: Eliminates the drop+recreate blind spot; no need for explicit sleeps in tests between DROP and CREATE EXTENSION.
 - **Reusable polling pool**: A single `PgPool(max_connections=1)` is created once and shared across all polling calls, avoiding the overhead of opening/closing a TCP connection on every poll.
-- **Direct shutdown check**: `is_shutdown_requested()` reads a volatile atomic and does not need `spawn_blocking`; the check runs every 1 second rather than every 100ms.
+- **Direct shutdown check**: The idle worker checks for shutdown every second. During a heartbeat, `wait_for_shutdown()` checks every 100 ms so the worker can stop without waiting out the polling pool's 5-second connection timeout.
 - **Config helpers**: `worker_provider_config()`, `backend_provider_config()`, and `new_backend_provider()` in `src/types.rs` centralize provider construction and lifecycle policy choices.
 
 ### 4. Prevent df Functions from Triggering Schema Creation
