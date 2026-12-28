@@ -15,9 +15,9 @@ path = "./src/bin/pgrx_embed.rs"
 
 [features]
 default = ["pg17"]
-# Compiles the background worker's timing hooks (see `test_pause_before_ready`).
+# Compiles the background worker's timing hooks (see `test_pause`).
 # Never enable in a shipped build: the hooks let the process environment stall
-# worker initialization.
+# worker initialization and heartbeats.
 test-hooks = []
 pg13 = ["pgrx/pg13", "pgrx-tests/pg13" ]
 pg14 = ["pgrx/pg14", "pgrx-tests/pg14" ]
@@ -58,6 +58,7 @@ chrono = "0.4"
 # stays on native-tls with no rustls/ring/aws-lc in the tree.
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "multipart", "gzip", "deflate"] }
 http = "1"
+bytes = "1"
 sha2 = "0.10"
 
 # Canonical URL parsing for SSRF validation. Semver-compatible with reqwest's own

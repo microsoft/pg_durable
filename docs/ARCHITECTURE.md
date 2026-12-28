@@ -149,7 +149,7 @@ pg_durable executes durable SQL functions in two distinct phases:
 
 3. **Communication via Tables**: The two contexts communicate through PostgreSQL tables:
    - `df.nodes`, `df.instances`, `df.vars`: Application-level state (function graphs, instances, config)
-   - `duroxide.*`: Orchestration runtime state (work queues, checkpoints, history)
+   - `_duroxide.*` in the control database (`duroxide.*` on legacy installations): Work queues, checkpoints and history. The extension owns the schema, but the worker creates its tables outside the extension.
 
 4. **Background Worker Registration**:
 
@@ -175,7 +175,7 @@ pub extern "C-unwind" fn _PG_init() {
    - **Deployment**: Just install the extension. No separate services to manage.
    - **Durability**: State is stored in PostgreSQL tables with full ACID guarantees.
    - **Failover**: If PostgreSQL fails over, the new primary picks up where the old one left off.
-   - **Backup**: Regular PostgreSQL backups include all orchestration state.
+   - **Backup**: Physical cluster backups preserve both stores. A default `pg_dump` of the control database includes the engine tables but omits the rows in the extension's `df` tables. See [Backup and Restore](../USER_GUIDE.md#backup-and-restore).
    - **Security**: Uses PostgreSQL's authentication and authorization.
 
 ---
@@ -455,10 +455,13 @@ pub async fn execute(
 `df.start()` commits the duroxide start independently while its `df.instances`
 and `df.nodes` writes remain in the caller's transaction. New orchestration
 inputs therefore carry the originating top-level transaction ID. Graph
-admission uses a single-shot probe: load immediately when the graph is visible,
-otherwise inspect `pg_xact_status()`, then wait with deterministic durable
-timers while the transaction is in progress. An abort terminates the engine
-record without executing SQL; a committed transaction whose graph is still
+admission first checks `pg_xact_status()` and snapshot visibility before
+reading the graph. An open transaction or a metadata lock timeout, including
+while routing to a satellite, uses the durable wait timer without consuming a
+transient-failure retry. The transaction-aware probe limits waits for
+installation and graph locks to 150 ms each and logs the lock error with
+the instance ID. An abort terminates the engine record without executing
+SQL; a committed transaction whose graph is still
 absent identifies a savepoint rollback. The wait periodically uses
 `continue_as_new` to bound replay history and never holds a management
 connection between probes. Historical orchestration inputs omit the transaction

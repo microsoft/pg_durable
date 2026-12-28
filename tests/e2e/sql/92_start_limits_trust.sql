@@ -31,6 +31,7 @@ DECLARE
     mode TEXT;
     forged_status TEXT;
     engine_status TEXT;
+    cancel_result TEXT;
     victim_oid OID := 'quota_trust_user'::regrole;
 BEGIN
     PERFORM dblink_connect('quota_trust_user', base_conn || ' user=quota_trust_user');
@@ -135,11 +136,30 @@ BEGIN
         END IF;
         PERFORM dblink_exec('quota_trust_fence', 'COMMIT');
 
+        PERFORM dblink_exec('quota_trust_user', format(
+            'UPDATE df.instances SET status = ''running'' WHERE id = %L', instance));
+
+        -- An enqueue timeout must roll back both the provider transaction and
+        -- the caller's row lock, so the next cancellation can still succeed.
+        PERFORM dblink_exec('quota_trust_fence', format(
+            'BEGIN; LOCK TABLE %I.orchestrator_queue IN SHARE MODE', df.duroxide_schema()));
+        BEGIN
+            PERFORM * FROM dblink('quota_trust_user',
+                format('SELECT df.cancel(%L)', instance)) AS cancelled(message TEXT);
+            RAISE EXCEPTION 'TEST FAILED: cancellation ignored the enqueue lock';
+        EXCEPTION WHEN OTHERS THEN
+            IF SQLERRM NOT LIKE 'Failed to cancel:%lock timeout%' THEN RAISE; END IF;
+        END;
+        PERFORM * FROM dblink('quota_trust_fence', format(
+            'SELECT id FROM df.instances WHERE id = %L FOR UPDATE NOWAIT', instance)) AS locked(id text);
+        PERFORM dblink_exec('quota_trust_fence', 'COMMIT');
+
         -- Hold engine acknowledgment, not enqueue, so cancellation is definitely
         -- requested but not yet terminal when admission is checked.
         PERFORM dblink_exec('quota_trust_fence', format(
             'BEGIN; LOCK TABLE %I.executions IN SHARE MODE', df.duroxide_schema()
         ));
+        PERFORM dblink_exec('quota_trust_user', 'BEGIN');
         PERFORM * FROM dblink('quota_trust_user',
             format('SELECT df.cancel(%L)', instance)) AS cancelled(message TEXT);
         PERFORM dblink_exec('quota_trust_user', format($remote$
@@ -152,9 +172,24 @@ BEGIN
                 END;
             END $reject$;
         $remote$, mode));
+        PERFORM dblink_exec('quota_trust_user', 'ROLLBACK');
         PERFORM dblink_exec('quota_trust_fence', 'COMMIT');
-        PERFORM * FROM dblink('quota_trust_fence',
+        SELECT terminal.status INTO engine_status FROM dblink('quota_trust_fence',
             format('SELECT public._e2e_wait_for_engine_terminal(%L)', instance)) AS terminal(status TEXT);
+        IF engine_status IS DISTINCT FROM 'Failed' OR (SELECT status FROM dblink('quota_trust_user',
+            format('SELECT df.status(%L)', instance)) AS local_row(status text)) IS DISTINCT FROM 'running' THEN
+            RAISE EXCEPTION 'TEST FAILED: cancellation rollback did not leave a stale running row';
+        END IF;
+        -- A retry repairs the local status without sending a second cancellation.
+        PERFORM dblink_exec('quota_trust_fence', format(
+            'BEGIN; LOCK TABLE %I.orchestrator_queue IN SHARE MODE', df.duroxide_schema()));
+        PERFORM * FROM dblink('quota_trust_user',
+            format('SELECT df.cancel(%L)', instance)) AS cancelled(message TEXT);
+        PERFORM dblink_exec('quota_trust_fence', 'COMMIT');
+        IF (SELECT status FROM dblink('quota_trust_user',
+            format('SELECT df.status(%L)', instance)) AS local_row(status text)) IS DISTINCT FROM 'cancelled' THEN
+            RAISE EXCEPTION 'TEST FAILED: retry did not repair a rolled-back cancellation';
+        END IF;
 
         SELECT id INTO replacement FROM dblink('quota_trust_user', format(
             'SELECT df.start(''SELECT 1'', ''quota-trust-replacement'', NULL, %L)', mode
@@ -164,6 +199,19 @@ BEGIN
         IF engine_status <> 'Completed' THEN
             RAISE EXCEPTION 'TEST FAILED: capacity did not recover after cancellation';
         END IF;
+        FOREACH forged_status IN ARRAY ARRAY['pending', 'running'] LOOP
+            PERFORM dblink_exec('quota_trust_fence', format(
+                'UPDATE df.instances SET status = %L, completed_at = NULL WHERE id = %L',
+                forged_status, replacement));
+            SELECT message INTO cancel_result FROM dblink('quota_trust_user',
+                format('SELECT df.cancel(%L)', replacement)) AS cancelled(message TEXT);
+            IF cancel_result IS DISTINCT FROM format('Instance %s had already completed', replacement)
+               OR (SELECT status FROM dblink('quota_trust_user',
+                  format('SELECT status FROM df.instances WHERE id=%L AND completed_at IS NOT NULL',
+                         replacement)) AS local_row(status text)) IS DISTINCT FROM 'completed' THEN
+                RAISE EXCEPTION 'TEST FAILED: cancellation did not restore engine completion: %', cancel_result;
+            END IF;
+        END LOOP;
     END LOOP;
     PERFORM dblink_disconnect('quota_trust_user');
     PERFORM dblink_disconnect('quota_trust_attacker');

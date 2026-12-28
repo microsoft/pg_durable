@@ -42,6 +42,9 @@ BEGIN
     FOREACH origin_name IN ARRAY ARRAY['_e2e73_origin', '_e2e73_peer', '_e2e73_removed'] LOOP
         PERFORM dblink_connect(origin_name, format(
             'host=localhost port=%s dbname=%L user=postgres', current_setting('port'), origin_name));
+        IF origin_name = '_e2e73_removed' THEN
+            PERFORM dblink_exec(origin_name, 'BEGIN');
+        END IF;
         PERFORM dblink_exec(origin_name, $remote$
             CREATE EXTENSION pg_durable;
             CREATE TEMP TABLE test_state (scenario TEXT PRIMARY KEY, local_id TEXT);
@@ -143,6 +146,18 @@ SELECT dblink_exec('_e2e73_peer', $remote$
     INSERT INTO test_state VALUES ('live', df.start(df.wait_for_signal('release')
         ~> 'INSERT INTO public._e2e73_success VALUES (''peer'') ON CONFLICT DO NOTHING', 'e2e73-peer-live'));
 $remote$);
+-- Hold only the first activity until the installation commits. The engine
+-- root is real and running, but no activity can read uncommitted metadata.
+CREATE OR REPLACE FUNCTION public.e2e73_hold_first_activity() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.instance_id LIKE TG_ARGV[0] THEN NEW.visible_at := now() + interval '1 day'; END IF;
+    RETURN NEW;
+END $$;
+DO $$ BEGIN
+    EXECUTE format('CREATE TRIGGER e2e73_hold_first BEFORE INSERT ON %I.worker_queue
+        FOR EACH ROW EXECUTE FUNCTION public.e2e73_hold_first_activity(%L)', df.duroxide_schema(),
+        'pgdf-' || (SELECT oid FROM pg_database WHERE datname = '_e2e73_removed') || '-%');
+END $$;
 SELECT dblink_exec('_e2e73_removed', $remote$
     INSERT INTO test_state VALUES ('removed', df.start(
         'SELECT 73' ~> df.wait_for_signal('never-release'), 'e2e73-removed'));
@@ -150,8 +165,63 @@ $remote$);
 SELECT pg_temp.capture_ids(origin_name)
 FROM unnest(ARRAY['_e2e73_origin', '_e2e73_peer', '_e2e73_removed']) AS origins(origin_name);
 
+-- Finish the deliberate SQL failures before checking the reclamation log.
 SELECT pg_temp.wait_engine(engine_id, CASE WHEN scenario = 'completed' THEN 'Completed'
     WHEN scenario = 'failed' THEN 'Failed' ELSE 'Running' END) FROM _e2e73_ids;
+-- Both peers should be reclaimed while the installation is still open.
+\getenv e76_log PGDURABLE_TEST_SERVER_LOG
+CREATE TEMP TABLE _e2e73_install AS SELECT engine_id,
+    left(engine_id, -1) || CASE WHEN right(engine_id, 1) = '0' THEN '1' ELSE '0' END AS peer,
+    left(engine_id, -1) || CASE WHEN right(engine_id, 1) = '2' THEN '3' ELSE '2' END AS other_peer,
+    :'e76_log'::text AS log_file, (pg_stat_file(:'e76_log')).size AS log_start
+FROM _e2e73_ids WHERE scenario = 'removed';
+DO $$
+DECLARE item RECORD; target text;
+BEGIN
+    SELECT * INTO STRICT item FROM _e2e73_install;
+    EXECUTE format('INSERT INTO %I._origins (database_oid, installation_id)
+        VALUES ($1,$2) ON CONFLICT DO NOTHING', df.duroxide_schema())
+        USING split_part(item.engine_id, '-', 2)::bigint, split_part(item.engine_id, '-', 3)::uuid;
+    FOREACH target IN ARRAY ARRAY[item.peer, item.other_peer] LOOP
+        EXECUTE format('INSERT INTO %I.instances (instance_id, orchestration_name, created_at, updated_at)
+            VALUES ($1, ''reclaim-peer'', now(), now())', df.duroxide_schema()) USING target;
+        EXECUTE format('INSERT INTO %I.executions (instance_id, execution_id, status, started_at, completed_at)
+            VALUES ($1, 1, ''Failed'', now(), now() - interval ''1 minute'')', df.duroxide_schema()) USING target;
+        EXECUTE format('INSERT INTO %I.history (instance_id, execution_id, event_id, event_type, event_data, created_at)
+            VALUES ($1, 1, 1, ''Event'', $2, now())', df.duroxide_schema())
+            USING target, json_build_object('type','OrchestrationStarted','input',
+                CASE WHEN target = item.peer THEN
+                    json_build_object('instance_id',right(target,8),'origin_xid','18446744073709551615')::text
+                ELSE '' END)::text;
+    END LOOP;
+END $$;
+SELECT pg_temp.wait_engine(peer, NULL) FROM _e2e73_install;
+DO $$
+DECLARE root TEXT := (SELECT engine_id FROM _e2e73_install); queued BOOLEAN; released INT;
+BEGIN
+    IF EXISTS (SELECT FROM _e2e73_install
+               WHERE pg_read_file(log_file, log_start, (pg_stat_file(log_file)).size - log_start)
+                     LIKE '%ERROR:%') THEN
+        RAISE EXCEPTION 'TEST FAILED: server error while checking recorded submissions';
+    END IF;
+    PERFORM pg_temp.wait_engine(other_peer, NULL) FROM _e2e73_install;
+    EXECUTE format('SELECT EXISTS (SELECT FROM %I.orchestrator_queue
+        WHERE instance_id=$1 AND work_item LIKE ''%%CancelInstance%%'')', df.duroxide_schema())
+        INTO queued USING root;
+    IF queued OR pg_temp.engine_status(root) IS DISTINCT FROM 'Running' THEN
+        RAISE EXCEPTION 'TEST FAILED: reclamation cancelled an uncommitted installation';
+    END IF;
+    PERFORM dblink_exec('_e2e73_removed', 'COMMIT');
+    EXECUTE format('DROP TRIGGER e2e73_hold_first ON %I.worker_queue', df.duroxide_schema());
+    EXECUTE format('UPDATE %I.worker_queue SET visible_at=now() WHERE instance_id=$1',
+                   df.duroxide_schema()) USING root;
+    GET DIAGNOSTICS released = ROW_COUNT;
+    IF released <> 1 THEN RAISE EXCEPTION 'TEST FAILED: first activity missing'; END IF;
+END $$;
+DROP FUNCTION public.e2e73_hold_first_activity();
+SELECT pg_temp.wait_subscription(engine_id, 'never-release') FROM _e2e73_install;
+DROP TABLE _e2e73_install;
+
 SELECT dblink_exec('_e2e73_origin', $remote$
     DO $cancel$ BEGIN
         PERFORM df.cancel((SELECT local_id FROM test_state WHERE scenario = 'cancelled'), 'e2e73 cancellation');

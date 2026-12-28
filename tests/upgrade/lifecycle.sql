@@ -134,7 +134,11 @@ BEGIN
             -- counter r.c. The condition loops while r.c has an odd count.
             graph := df.loop(
                 df.seq(
-                    df.seq(public.upgrade_lifecycle_mark_sql(label, 'r.b'),
+                    -- Repeated compatible result labels must also work on
+                    -- the next iteration after a binary-only upgrade.
+                    df.seq(public.upgrade_lifecycle_mark_sql(label, 'r.b')
+                        || $sql$, 1, 2, pg_notify('loop_a', 'a'), pg_notify('loop_b', 'b'),
+                                  'old'::text AS title, 'new'::varchar(50) AS title$sql$,
                         df.if(public.upgrade_lifecycle_count_sql(label, 'r.c', '= 0'),
                               gate, 'SELECT 1')),
                     public.upgrade_lifecycle_mark_sql(label, 'r.c')),

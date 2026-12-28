@@ -132,7 +132,7 @@ every family:
 | `seq` | Between two sequenced markers | Ordered continuation and the captured variable |
 | `if-then` | Inside the taken then-branch | Branch selection; the else marker stays unrun |
 | `if-else` | Inside the taken else-branch | Explicit else selection; the then marker stays unrun |
-| `loop` | During the first iteration | Iteration state; later iterations run exactly once each |
+| `loop` | During the first iteration | Later iterations run exactly once, including a step with repeated labels on compatible column types |
 | `break` | During logical iteration 1, before breaking on iteration 3 | Captured iteration state and exactly one marker for each of iterations 1, 2, 3 |
 | `join` | One branch done, one suspended | The completed branch is not re-run on resume |
 | `race` | Winner suspended, loser on a durably recorded long timer | Race resolution; the loser reaches terminal cancellation and never marks |
@@ -365,6 +365,20 @@ what the upgrade script handles, and any backward compatibility considerations.
 
 ### v0.2.9 → v0.2.10 (unreleased)
 
+#### Retention after termination
+
+The worker records `completed_at` on failure using the existing column and
+worker privileges, including on older schemas (B1). Fresh installs and the
+upgrade script add a `BEFORE UPDATE` trigger on `df.instances` that stamps
+active rows changing to `cancelled` or `completed` only if `completed_at`
+is still `NULL`. A status-only repair therefore records the repair time,
+while the worker's own timestamp is preserved. The trigger modifies `NEW`
+as the caller, without granting direct access to the timestamp or bypassing
+RLS. The binary does not call the trigger function or need to detect its
+presence. Status-only updates do not set timestamps until
+`ALTER EXTENSION pg_durable UPDATE`.
+Existing rows are not backfilled and durable history is unchanged (B2).
+
 #### Database usage statistics
 
 Fresh installs and the upgrade script add `df.usage_stats`, a database-wide
@@ -402,6 +416,8 @@ history (B2). Scenario A compares view definitions and options as well as column
   The enqueue WorkItem and orchestration input are unchanged.
   ID allocation reserves the ledger key before the local instance row and retries
   collisions in either store, including IDs retained after caller rollback.
+  Reservation also checks for engine records or queued work that predate the
+  ledger, using the same absence check as accounting cleanup.
   The ledger transaction stays uncommitted until enqueue; local persistence
   failures release the reservation without leaving a charge or queue item.
   Pre-upgrade orphans that already lost their `df` identity cannot be attributed
