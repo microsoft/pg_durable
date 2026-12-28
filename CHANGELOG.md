@@ -24,10 +24,54 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Fixed
 
+- **`df.explain()`:** Long output, SQL, URL and `df.break()` previews no
+  longer fail when the display limit falls inside a multibyte character.
+- **Provider initialization:** Backends inherit the provider pool limit at
+  preload. Only the worker overrides it, before starting Tokio. Creating or
+  reconnecting a client no longer changes a running backend's environment.
+- **Nested starts:** If another transaction by the same role in the same
+  database keeps a nested `df.start()` waiting for the start lock for
+  1.5 seconds (or a shorter nonzero `lock_timeout`), the call raises
+  `55P03`. An uncaught timeout fails the SQL step without a retry. Keep
+  transactions that call `df.start()` short and avoid starting many children
+  from parallel branches in one long statement.
+- **Unfinished nodes:** `df.instance_nodes()` and `df.explain()` now show
+  unfinished nodes as `skipped` after the workflow is cancelled or fails.
+  The stored node statuses and results are unchanged.
+- **Workflow IDs:** `df.start()` retries a generated ID if the engine still
+  has work or history for it, including starts from before submission
+  accounting that left no local instance row.
+- **Instance listings:** `df.list_instances()` no longer drops rows before
+  first dispatch or when the engine metadata lookup fails. It preserves
+  pagination and returns `NULL` for missing engine fields. A failed
+  connection or query also emits a warning.
+- **Retention after termination:** New failures and cancellations set
+  `completed_at`, so retention measures age from termination rather than
+  submission. A completion repaired without a timestamp uses the repair
+  time, not the engine's original completion time. On existing installations
+  run `ALTER EXTENSION pg_durable UPDATE` to enable cancellation and repair
+  timestamps. Existing rows are not backfilled.
+- **Cancellation:** `df.cancel()` now raises an SQL error if the engine cannot
+  accept the cancellation, instead of returning `Failed to cancel: …` as text.
+  It locks the instance before deciding whether to send the request. A no-op
+  now reports the existing terminal status instead of claiming cancellation.
+  If the engine has already completed an apparently active instance, the
+  call restores `completed` and returns `Instance <id> had already completed`.
+- **Satellite reconciliation:** Orphan cleanup no longer opens satellite
+  connections for pages of successful or running workflows. It still checks
+  every root after confirming an installation was removed.
+- **Signal documentation (#456):** `df.signal()` can return `OK` even
+  when a signal arrives too early and is dropped. The [guide](USER_GUIDE.md#signal-delivery)
+  explains when a single signal can satisfy several parallel waits.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
   history tables, so its cost grew with retained history.
+- **Shutdown during worker startup:** A fast shutdown that arrived while the
+  background worker was starting up could wait up to 30 seconds for the
+  provider's connection attempts, or 5 seconds for each of the worker's own
+  queries, before the server finished stopping. The worker now abandons that
+  work as soon as shutdown is requested.
 
 ### Security
 
