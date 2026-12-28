@@ -12,6 +12,11 @@
 #   A — Idle worker:  worker ready, no running functions, clean stop
 #   B — Active work:  worker mid-execution, clean stop
 #   C — Rapid cycle:  back-to-back stop/start to detect postmaster.pid conflicts
+#   D — Connections:  stop before worker pool connection, provider
+#                     construction, epoch revalidation and heartbeat acquisition
+#
+# Builds with the `test-hooks` feature for Scenario D's pauses. The hooks do
+# nothing unless their environment variables are set.
 #
 # Usage: ./scripts/test-shutdown.sh [options]
 #
@@ -112,8 +117,13 @@ pg_durable.enable_superuser_instances = on
 EOF
 }
 
+# The postmaster passes these optional pauses (in ms) to the worker.
 start_server() {
-    "$PG_CTL" -D "$DATA_DIR" -l "$LOG_FILE" start >/dev/null 2>&1
+    PG_DURABLE_TEST_PAUSE_BEFORE_POOL_MS="${1:-}" \
+    PG_DURABLE_TEST_PAUSE_BEFORE_PROVIDER_MS="${2:-}" \
+    PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS="${3:-}" \
+    PG_DURABLE_TEST_PAUSE_BEFORE_HEARTBEAT_MS="${4:-}" \
+        "$PG_CTL" -D "$DATA_DIR" -l "$LOG_FILE" start >/dev/null 2>&1
     local attempts=0
     until "$PG_ISREADY" -h localhost -p "$PG_PORT" -U postgres -q >/dev/null 2>&1; do
         attempts=$((attempts + 1))
@@ -139,6 +149,25 @@ wait_for_worker() {
         attempts=$((attempts + 1))
     done
     echo "Worker did not become ready within 60 s"
+    return 1
+}
+
+# Emit the portion of the server log written after line $1.
+log_since() {
+    tail -n +"$(($1 + 1))" "$LOG_FILE" 2>/dev/null || true
+}
+
+# Wait up to $3 seconds for a log line containing $1, written after line $2.
+wait_for_log() {
+    local pattern="$1" from_line="$2" timeout_s="${3:-30}"
+    local attempts=0 max=$((timeout_s * 10))
+    while [ "$attempts" -lt "$max" ]; do
+        if log_since "$from_line" | grep -qF -- "$pattern"; then
+            return 0
+        fi
+        sleep 0.1
+        attempts=$((attempts + 1))
+    done
     return 1
 }
 
@@ -189,7 +218,8 @@ SQL
 
 info "Building pg_durable extension..."
 cd "$PROJECT_DIR"
-if ! cargo pgrx install --pg-config="$PG_CONFIG" > /tmp/pg_durable-shutdown-build.log 2>&1; then
+if ! cargo pgrx install --pg-config="$PG_CONFIG" --features test-hooks \
+        > /tmp/pg_durable-shutdown-build.log 2>&1; then
     echo -e "${RED}Build failed:${NC}"
     cat /tmp/pg_durable-shutdown-build.log
     exit 1
@@ -290,6 +320,68 @@ for cycle in $(seq 1 "$CYCLES"); do
     else
         fail "Scenario C cycle $cycle: restart failed (possible stale postmaster.pid)"
     fi
+done
+
+# ---------------------------------------------------------------------------
+# Scenario D: The worker must not wait out connection retries against a
+# server that is shutting down, even after startup.
+# ---------------------------------------------------------------------------
+
+info ""
+info "=== Scenario D: stop during startup or a heartbeat ($CYCLES cycles per pause point) ==="
+
+# Scenario C leaves the extension installed. The pauses end on shutdown,
+# so the 3 s limit catches a worker waiting out the 5 s pool acquire timeout.
+PAUSE_MS=5000
+for point in pool provider ready heartbeat; do
+    if [ "$point" = pool ]; then
+        pauses=("$PAUSE_MS")
+        where="before worker pool connection"
+    elif [ "$point" = provider ]; then
+        pauses=("" "$PAUSE_MS")
+        where="before provider construction"
+    elif [ "$point" = ready ]; then
+        pauses=("" "" "$PAUSE_MS")
+        where="before epoch revalidation"
+    else
+        pauses=("" "" "" "$PAUSE_MS")
+        where="before heartbeat connection acquisition"
+    fi
+
+    for cycle in $(seq 1 "$CYCLES"); do
+        if "$PG_CTL" status -D "$DATA_DIR" >/dev/null 2>&1; then
+            timed_stop >/dev/null || true
+            sleep 1
+        fi
+
+        info "  Cycle $cycle: starting server with a ${PAUSE_MS}ms pause $where..."
+        LOG_MARK=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
+        if ! start_server "${pauses[@]}"; then
+            fail "Scenario D ($where) cycle $cycle: server did not start"
+            continue
+        fi
+        if ! wait_for_log "TEST hook — pausing ${PAUSE_MS}ms $where" "$LOG_MARK" 30; then
+            fail "Scenario D ($where) cycle $cycle: worker never reached the pause (is the test-hooks feature enabled?)"
+            continue
+        fi
+
+        elapsed_ms=$(timed_stop) && clean=true || clean=false
+        elapsed=$(fmt_secs "$elapsed_ms")
+        if [ "$VERBOSE" = true ]; then
+            log "    stop took ${elapsed}s (limit ${SHUTDOWN_LATENCY_LIMIT}s)"
+        fi
+
+        if [ "$clean" != true ] || [ "$elapsed_ms" -gt "$((SHUTDOWN_LATENCY_LIMIT * 1000))" ]; then
+            fail "Scenario D ($where) cycle $cycle: stop took ${elapsed}s or required immediate fallback"
+        elif [ "$point" = heartbeat ] &&
+             log_since "$LOG_MARK" | grep -E 'pg_durable: (heartbeat|worker health check) failed' >/dev/null; then
+            fail "Scenario D ($where) cycle $cycle: shutdown was reported as a heartbeat failure"
+        else
+            ok "Scenario D ($where) cycle $cycle: clean stop in ${elapsed}s"
+        fi
+
+        sleep 1
+    done
 done
 
 # Final cleanup
