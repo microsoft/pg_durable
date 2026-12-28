@@ -2668,9 +2668,9 @@ Notes:
   rechecks all queues and dispatch tokens. It deletes engine history and
   `df` rows in one transaction. A failed batch rolls back and is retried
   in smaller pages. The engine delete keeps its five-second statement
-  timeout whenever the transaction locks multiple candidates, even if
-  only one is ready. With just one candidate locked, a large history can
-  take as long as needed without holding up signals to other candidates.
+  timeout whenever the page has multiple candidates, even if only one is
+  ready. In a page with just one candidate, a large history can take as
+  long as needed without holding up signals to other candidates.
   Lock waits remain limited to 1.5 seconds.
 - A new engine message can arrive after the last check. Its acknowledgement
   may wait for the same instance's deletion to finish. If both dispatchers
