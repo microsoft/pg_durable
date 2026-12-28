@@ -137,19 +137,7 @@ where
     if !has_client {
         // Need to create a new client
         let schema = control.schema;
-        let provider = rt.block_on(async {
-            // Limit backend provider to 1 connection — backends need minimal
-            // duroxide access (start/cancel/signal and quota checks).
-            //
-            // SAFETY: Each PostgreSQL backend is a separate process (fork model).
-            // This code runs in a single-threaded tokio runtime with no worker
-            // threads. No concurrent thread can be reading env simultaneously.
-            unsafe {
-                std::env::set_var("DUROXIDE_PG_POOL_MAX", "1");
-            }
-
-            new_backend_provider(&pg_conn_str, schema).await
-        })?;
+        let provider = rt.block_on(new_backend_provider(&pg_conn_str, schema))?;
 
         DUROXIDE_CLIENT.with(|cell| {
             *cell.borrow_mut() = Some(BackendClient {
