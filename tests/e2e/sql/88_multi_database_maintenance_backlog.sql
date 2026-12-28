@@ -96,6 +96,10 @@ SELECT dblink_exec('_e88_peer', $sql$
     INSERT INTO df.nodes(id,instance_id,node_type,query,submitted_by,status,result)
         VALUES ('00000001','00000001','SQL','SELECT 1',current_user::regrole,'completed','{}');
     COMMIT;
+    -- Hold up the identity check on the worker's first connection. The lock
+    -- timeout must earn the peer another turn before the next cycle.
+    BEGIN;
+    LOCK TABLE df._installation IN ACCESS EXCLUSIVE MODE;
 $sql$);
 ALTER DATABASE _e88_unavailable ALLOW_CONNECTIONS false;
 DO $$
@@ -149,6 +153,8 @@ SELECT dblink_exec('_e88_busy', $sql$
     END $submit$;
     COMMIT;
 $sql$);
+-- The first round has now tried every origin, and the busy one has its second turn.
+SELECT dblink_exec('_e88_peer', 'COMMIT');
 CREATE TEMP TABLE _e88_progress(first_progress timestamptz, peer_done timestamptz,
     busy_done timestamptz, first_attempt timestamptz, next_cycle_attempt timestamptz);
 INSERT INTO _e88_progress VALUES (NULL,NULL,NULL,NULL,NULL);

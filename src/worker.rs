@@ -1481,8 +1481,8 @@ impl RetentionPage {
         }
     }
 
-    /// Connecting or selecting the page spent the whole slice. Give age-only
-    /// cleanup one turn, even if the scan has no starting ID yet.
+    /// Connecting or selecting the page timed out. Give age-only cleanup one
+    /// turn, even if the scan has no starting ID yet.
     fn age_only(mut self) -> Option<Self> {
         if self.retry.is_some() {
             return None;
@@ -1861,7 +1861,7 @@ impl OriginRetentionCursor {
 
 /// Whether a slice deadline or a PostgreSQL statement, lock, idle-in-transaction
 /// or transaction timeout stopped the work.
-fn retirement_interrupted(error: &sqlx::Error) -> bool {
+pub(crate) fn retirement_interrupted(error: &sqlx::Error) -> bool {
     use std::io::ErrorKind;
 
     match error {
@@ -1957,7 +1957,7 @@ async fn sweep_registered_origins(
             installation_id,
         };
         let deadline = Instant::now() + ORIGIN_OPERATION_TIMEOUT;
-        let next = match tokio::time::timeout_at(deadline, router.connect(&origin)).await {
+        let next = match tokio::time::timeout_at(deadline, router.connect_typed(&origin)).await {
             Ok(Ok(route)) => {
                 let mut next = Some(page);
                 let result = retire_origin_instances(
@@ -1977,8 +1977,14 @@ async fn sweep_registered_origins(
                 next
             }
             Ok(Err(error)) => {
+                let next = if error.timed_out() {
+                    page.age_only()
+                } else {
+                    None
+                };
+                let error = String::from(error);
                 log!("pg_durable: retention for origin {origin:?} deferred: {error}");
-                None
+                next
             }
             Err(_) => {
                 log!("pg_durable: retention for origin {origin:?} timed out");
@@ -4543,8 +4549,11 @@ mod tests {
             let mut locked = connection.begin().await.unwrap();
             sqlx::query("LOCK TABLE df._installation IN ACCESS EXCLUSIVE MODE")
                 .execute(&mut *locked).await.unwrap();
-            let unavailable = origin_is_removed(&control, &origin).await.unwrap_err();
+            let (unavailable, admission) = tokio::join!(
+                origin_is_removed(&control, &origin), router.connect_typed(&origin));
+            let unavailable = unavailable.unwrap_err();
             assert!(unavailable.contains("lock timeout"), "{unavailable}");
+            assert!(admission.err().expect("the lock must stop admission").timed_out());
             locked.rollback().await.unwrap();
             assert!(!origin_is_removed(&control, &origin).await.unwrap());
             sqlx::raw_sql(

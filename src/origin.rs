@@ -15,6 +15,8 @@ pub(crate) const REPLACED: &str = "Origin installation removed or replaced";
 
 #[derive(Debug)]
 pub(crate) enum RoutingError {
+    /// A lock or statement timeout, as retryable as a lost connection.
+    TimedOut(String),
     Retryable(String),
     Permanent(String),
 }
@@ -27,9 +29,21 @@ impl RoutingError {
         if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501")
             || crate::activities::load_function_graph::is_retryable_database_error(&error)
         {
-            Self::Retryable(message)
+            if crate::worker::retirement_interrupted(&error) {
+                Self::TimedOut(message)
+            } else {
+                Self::Retryable(message)
+            }
         } else {
             Self::Permanent(message)
+        }
+    }
+
+    /// No wildcard: each new variant has to decide whether it counts.
+    pub(crate) fn timed_out(&self) -> bool {
+        match self {
+            Self::TimedOut(_) => true,
+            Self::Retryable(_) | Self::Permanent(_) => false,
         }
     }
 }
@@ -37,7 +51,9 @@ impl RoutingError {
 impl From<RoutingError> for String {
     fn from(error: RoutingError) -> Self {
         match error {
-            RoutingError::Retryable(message) | RoutingError::Permanent(message) => message,
+            RoutingError::TimedOut(message)
+            | RoutingError::Retryable(message)
+            | RoutingError::Permanent(message) => message,
         }
     }
 }
@@ -421,7 +437,7 @@ impl Router {
         self.connect_typed(origin).await.map_err(String::from)
     }
 
-    async fn connect_typed(&self, origin: &Origin) -> Result<Route, RoutingError> {
+    pub async fn connect_typed(&self, origin: &Origin) -> Result<Route, RoutingError> {
         let permit = acquire_connections(1)
             .await
             .map_err(RoutingError::Retryable)?;
@@ -835,6 +851,8 @@ mod identity_tests {
             RoutingError::database("lookup", sqlx::Error::PoolTimedOut),
             RoutingError::Retryable(_)
         ));
+        let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert!(RoutingError::database("lookup", timeout.into()).timed_out());
         assert!(matches!(
             RoutingError::database("identity", sqlx::Error::Protocol(REPLACED.into())),
             RoutingError::Permanent(_)
