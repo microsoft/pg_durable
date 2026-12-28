@@ -150,8 +150,11 @@ BEGIN
         EXCEPTION WHEN OTHERS THEN
             IF SQLERRM NOT LIKE 'Failed to cancel:%lock timeout%' THEN RAISE; END IF;
         END;
+        -- Wait out a brief worker status update. A lock still held by the
+        -- caller would block the fence until the timeout.
+        PERFORM dblink_exec('quota_trust_fence', 'SET LOCAL lock_timeout = ''5s''');
         PERFORM * FROM dblink('quota_trust_fence', format(
-            'SELECT id FROM df.instances WHERE id = %L FOR UPDATE NOWAIT', instance)) AS locked(id text);
+            'SELECT id FROM df.instances WHERE id = %L FOR UPDATE', instance)) AS locked(id text);
         PERFORM dblink_exec('quota_trust_fence', 'COMMIT');
 
         -- Hold engine acknowledgment, not enqueue, so cancellation is definitely
