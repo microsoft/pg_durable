@@ -16,10 +16,9 @@
 //! now classified in two stages, because neither the header nor the bytes alone
 //! are enough:
 //!
-//! 1. A `Content-Type` that *declares* a textual type is decoded as text, using
-//!    the charset the server named. This has to come first: a body declared
-//!    `text/plain; charset=iso-8859-1` is not UTF-8, and inspecting its bytes
-//!    would wrongly conclude it is binary.
+//! 1. A `Content-Type` that *declares* a textual type uses reqwest's text
+//!    decoder. If the decoded text contains NUL, PostgreSQL cannot store it
+//!    as jsonb, so encode the original bytes as base64 instead.
 //! 2. Everything else — an unrecognised type, or no type at all — is decided by
 //!    its bytes rather than its label. Labels are unreliable in both directions:
 //!    servers omit the header for binary downloads, emit `application/octet-stream`
@@ -203,9 +202,10 @@ fn sink_error(operation: &str, error: sqlx::Error) -> String {
     }
 }
 
-struct SinkDestination<'a> {
-    database: Option<&'a str>,
-    source: &'a crate::origin::Route,
+pub(super) struct SinkDestination<'a> {
+    pub database: Option<&'a str>,
+    pub source: &'a crate::origin::Route,
+    pub ctx: &'a duroxide::ActivityContext,
 }
 
 async fn store_response(
@@ -223,12 +223,12 @@ async fn store_response(
         crate::types::get_max_user_connections(),
     )
     .await?;
-    destination.source.validate().await?;
+    destination.source.validate(destination.ctx).await?;
     let database = destination
         .database
         .or(destination.source.database.as_deref());
     let mut connection = crate::types::connect_as_user(submitted_by, database).await?;
-    destination.source.validate().await?;
+    destination.source.validate(destination.ctx).await?;
     let mut transaction = connection
         .begin()
         .await
@@ -298,9 +298,10 @@ async fn store_response(
     let (table, database) =
         table_location.ok_or("HTTP response sink requires a permanent table")?;
     if Some(database.as_str()) != destination.source.database.as_deref() {
-        destination.source.validate().await?;
+        destination.source.validate(destination.ctx).await?;
     }
     let key = uuid::Uuid::new_v4();
+    super::check_dispatch(destination.ctx)?;
     let inserted = sqlx::query(&format!(
         "INSERT INTO {table} (sink_key, body) VALUES ($1::pg_catalog.uuid, $2::pg_catalog.bytea)"
     ))
@@ -368,14 +369,13 @@ impl ResponseContent {
         )
     }
 
-    pub(crate) async fn store_in_sink(
+    pub(super) async fn store_in_sink(
         &mut self,
         options: &HttpBodyOptions,
         submitted_by: &str,
-        database: Option<&str>,
+        destination: SinkDestination<'_>,
         semaphore: &Semaphore,
         timeout: Duration,
-        source: &crate::origin::Route,
     ) -> Result<(), String> {
         let Some(body) = self.sink_body.as_deref() else {
             return Ok(());
@@ -395,7 +395,7 @@ impl ResponseContent {
                 body,
                 sha256,
                 submitted_by,
-                SinkDestination { database, source },
+                destination,
                 semaphore,
                 timeout,
             ),
@@ -450,7 +450,10 @@ pub async fn read_body(
     let inline = if mode != HttpResponseMode::Inline {
         None
     } else if is_declared_textual(content_type.as_ref().and_then(|value| value.to_str().ok())) {
-        let mut buffered = http::Response::new(bytes);
+        // Decoding can replace invalid characters. Share the original bytes
+        // with reqwest so the base64 fallback preserves them exactly.
+        let bytes = bytes::Bytes::from(bytes);
+        let mut buffered = http::Response::new(bytes.clone());
         if let Some(content_type) = content_type {
             buffered
                 .headers_mut()
@@ -460,7 +463,11 @@ pub async fn read_body(
             .text()
             .await
             .map_err(|error| format!("Failed to read response body: {}", error.without_url()))?;
-        Some(ResponseBody::text(text))
+        Some(if text.contains('\0') {
+            ResponseBody::base64(&bytes)
+        } else {
+            ResponseBody::text(text)
+        })
     } else {
         Some(match text_from_bytes(bytes) {
             Ok(text) => ResponseBody::text(text),
@@ -766,12 +773,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_text_decoding_matches_reqwest() {
+    async fn bounded_text_decoding_matches_reqwest_unless_text_contains_nul() {
         for (content_type, bytes) in [
             ("text/plain; charset=iso-8859-1", b"caf\xe9".as_slice()),
             ("text/plain; charset=utf-16le", b"\xff\xfeh\0i\0".as_slice()),
             ("application/json", b"\xef\xbb\xbf{}".as_slice()),
             ("text/plain", b"\xf0\x9f\x98\x80".as_slice()),
+            ("text/plain", b"a\0b".as_slice()),
+            ("text/plain", b"a\0b\xff".as_slice()),
         ] {
             let response = || {
                 reqwest::Response::from(
@@ -787,7 +796,17 @@ mod tests {
                 ..Default::default()
             };
             let content = read_body(response(), &options).await.unwrap();
-            assert_eq!(content.inline.unwrap().body, expected, "{content_type}");
+            let body = content.inline.unwrap();
+            if expected.contains('\0') {
+                assert_eq!(body.encoding, "base64", "{content_type}");
+                assert_eq!(
+                    body.body,
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                );
+            } else {
+                assert_eq!(body.encoding, "text", "{content_type}");
+                assert_eq!(body.body, expected, "{content_type}");
+            }
             assert_eq!(content.bytes, bytes.len() as u64);
         }
     }
