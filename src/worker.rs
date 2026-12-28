@@ -1499,7 +1499,8 @@ impl RetentionPage {
 /// Why a satellite's next slice repeats a page of the same size.
 enum OriginRetry {
     AgeOnly,
-    Interrupted,
+    /// The page's only candidate, which was interrupted.
+    Interrupted(String),
 }
 
 /// Start a transaction in a future that a deadline may drop.
@@ -2038,7 +2039,10 @@ async fn retire_origin_instances(
     if ids.is_empty() {
         return Ok(ExpiredDeletion::default());
     }
-    let retry = page.retry.take();
+    let last_interrupted = match page.retry.take() {
+        Some(OriginRetry::Interrupted(id)) => Some(id),
+        _ => None,
+    };
     let mut full_timer_batch = false;
     let result = async {
         let (mut tx, mut engine, roots, tree) = within_origin_slice(deadline, async {
@@ -2080,17 +2084,18 @@ async fn retire_origin_instances(
         Ok(stats)
     }
     .await;
-    *next = if ids.len() == 1
-        && !full_timer_batch
-        && !matches!(retry, Some(OriginRetry::Interrupted))
-        && result.as_ref().is_err_and(retirement_interrupted)
-    {
+    *next = match ids.as_slice() {
         // Row locking, timer cleanup and readiness still have deadlines. Retry
-        // once with the saved cutoffs, then let later rows progress.
-        page.retry = Some(OriginRetry::Interrupted);
-        Some(page)
-    } else {
-        page.next_page(&ids, result.is_err(), full_timer_batch)
+        // once with the saved cutoffs, then let later rows progress. Another
+        // row can take this page before the retry, and gets one of its own.
+        [id] if !full_timer_batch
+            && last_interrupted.as_ref() != Some(id)
+            && result.as_ref().is_err_and(retirement_interrupted) =>
+        {
+            page.retry = Some(OriginRetry::Interrupted(id.clone()));
+            Some(page)
+        }
+        _ => page.next_page(&ids, result.is_err(), full_timer_batch),
     };
     result
 }
@@ -4311,7 +4316,7 @@ mod tests {
                              SELECT $1,'{\"TimerFired\":{}}',now(),now() FROM generate_series(0,$2)")
                     .bind(origin.engine_id("00000009")).bind(i64::from(TIMER_CLEANUP_BATCH))
                     .execute(&mut observer).await.unwrap();
-                next = Some(RetentionPage { retry: Some(OriginRetry::Interrupted), ..Default::default() });
+                next = Some(RetentionPage { retry: Some(OriginRetry::Interrupted("00000009".into())), ..Default::default() });
                 for expected in ["0000000a","00000009"] {
                     let retired = retire_origin_instances(&satellite,store.pool(),"retention_engine",&origin,30,&mut next,
                         Instant::now()+ORIGIN_OPERATION_TIMEOUT).await.unwrap();
@@ -4330,7 +4335,8 @@ mod tests {
                      CREATE FUNCTION public.stalled_tree() RETURNS trigger LANGUAGE plpgsql AS $$
                      BEGIN RAISE EXCEPTION 'still locked' USING ERRCODE = 'lock_not_available'; END $$;
                      CREATE TRIGGER stalled_tree BEFORE DELETE ON retention_engine.instances
-                     FOR EACH ROW WHEN (OLD.instance_id = '{prefix}0000000b') EXECUTE FUNCTION public.stalled_tree();",
+                     FOR EACH ROW WHEN (OLD.instance_id IN ('{prefix}0000000b','{prefix}0000000d'))
+                     EXECUTE FUNCTION public.stalled_tree();",
                 )).execute(&mut observer).await.unwrap();
                 next = Some(RetentionPage { limit: 1, ..Default::default() });
                 let mut attempts = Vec::new();
@@ -4348,6 +4354,27 @@ mod tests {
                     Instant::now()+ORIGIN_OPERATION_TIMEOUT).await.unwrap();
                 assert_eq!(retired.deleted_ids,["0000000c"]);
                 assert!(next.is_none());
+
+                // The retry belongs to that candidate. If another row takes the
+                // page first, its own timeout must not use up the retry.
+                sqlx::raw_sql(
+                    "BEGIN;
+                     SET CONSTRAINTS ALL DEFERRED;
+                     SELECT public.finish('{0000000d}');
+                     COMMIT;",
+                ).execute(&mut observer).await.unwrap();
+                next = Some(RetentionPage { limit: 1, ..Default::default() });
+                let mut attempts = Vec::new();
+                for _ in 0..3 {
+                    let error = retire_origin_instances(&satellite,store.pool(),"retention_engine",&origin,30,&mut next,
+                        Instant::now()+ORIGIN_OPERATION_TIMEOUT).await.unwrap_err();
+                    assert!(error.to_string().contains("still locked"),"{error}");
+                    attempts.push(next.as_ref().unwrap().after_id.clone());
+                    sqlx::query("UPDATE df.instances SET status='running' WHERE id='0000000b'")
+                        .execute(&mut observer).await.unwrap();
+                }
+                assert_eq!(attempts,[None,None,Some("0000000d".to_string())]);
+                next = None;
 
                 // A slice that ends before it selects a page gets one more.
                 for another in [true, false] {
