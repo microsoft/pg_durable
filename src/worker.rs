@@ -1223,12 +1223,27 @@ struct ControlRetentionPage {
     limit: i64,
 }
 
+/// Start a transaction in a future that a deadline may drop.
+///
+/// SQLx records a transaction only after the server answers `BEGIN`. If
+/// `Pool::begin` is dropped before then, the connection returns to the pool
+/// with the transaction open, and later autocommit statements join it
+/// instead of committing. Let `BEGIN` finish in its own task. If nobody is
+/// left to receive the transaction, dropping it rolls it back.
+async fn begin_cancel_safe(
+    connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    statement: &'static str,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    tokio::spawn(sqlx::Transaction::begin(connection, Some(statement.into())))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 async fn begin_engine_retirement(
     pool: &sqlx::PgPool,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await?;
+    let connection = pool.acquire().await?;
+    let mut tx = begin_cancel_safe(connection, "BEGIN ISOLATION LEVEL READ COMMITTED").await?;
     crate::origin::configure_metadata_transaction(&mut tx).await?;
     Ok(tx)
 }
@@ -1634,6 +1649,8 @@ fn slice_exhausted() -> sqlx::Error {
     .into()
 }
 
+/// Drops `step` at the deadline, so its transactions must start with
+/// `begin_cancel_safe`.
 async fn within_origin_slice<T>(
     deadline: Instant,
     step: impl std::future::Future<Output = Result<T, sqlx::Error>>,
@@ -1736,6 +1753,20 @@ async fn sweep_registered_origins(
     Ok(true)
 }
 
+/// The same checks as `begin_metadata`, after a start the slice may drop.
+async fn begin_origin_retirement(
+    pool: &sqlx::PgPool,
+    origin: &Origin,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = begin_engine_retirement(pool).await?;
+    let before =
+        crate::origin::attest_metadata(&mut tx, origin, crate::origin::MetadataScope::Graph)
+            .await?;
+    crate::origin::lock_attested_metadata(&mut tx, origin, &before).await?;
+    crate::origin::check_identity(&mut tx, origin).await?;
+    Ok(tx)
+}
+
 async fn retire_origin_instances(
     pool: &sqlx::PgPool,
     provider: &sqlx::PgPool,
@@ -1748,7 +1779,7 @@ async fn retire_origin_instances(
     use std::ops::ControlFlow;
 
     let candidates = within_origin_slice(deadline, async {
-        let mut tx = crate::origin::begin_metadata(pool, Some(origin)).await?;
+        let mut tx = begin_origin_retirement(pool, origin).await?;
         cap_short_transaction(&mut tx, deadline).await?;
         let candidates = origin_retention_candidates(
             &mut tx,
@@ -1773,7 +1804,7 @@ async fn retire_origin_instances(
                 return Ok(OriginStep::Advance);
             }
             let prepared = within_origin_slice(deadline, async {
-                let mut tx = crate::origin::begin_metadata(pool, Some(origin)).await?;
+                let mut tx = begin_origin_retirement(pool, origin).await?;
                 if !lock_origin_candidate(&mut tx, &candidate).await? {
                     tx.commit().await?;
                     return Ok(ControlFlow::Break(OriginStep::Advance));
@@ -3573,6 +3604,96 @@ mod tests {
                 assert_eq!(retired.unwrap().deleted_ids,["00000002"],"only the changed row must be deferred");
                 store.cleanup_schema().await.unwrap();
                 pool.close().await;
+            }).await;
+        });
+    }
+
+    async fn drop_after_polls<T>(
+        mut polls: i64,
+        future: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|context| {
+            polls -= 1;
+            match future.as_mut().poll(context) {
+                std::task::Poll::Ready(output) => std::task::Poll::Ready(Some(output)),
+                std::task::Poll::Pending if polls == 0 => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    #[pg_test]
+    fn dropped_satellite_slices_leave_no_transaction_open() {
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let database = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        let test_admin = admin.clone();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            crate::origin::with_metadata_test_database(&admin, &database, move |database| async move {
+                let options = sqlx::postgres::PgConnectOptions::from_str(&postgres_connection_string())
+                    .unwrap().username(&test_admin).database(&database);
+                let url = sqlx::ConnectOptions::to_url_lossy(&options);
+                let mut config = crate::types::backend_provider_config(url.as_str(), "retention_engine");
+                config.migration_policy = duroxide_pg::MigrationPolicy::ApplyAll;
+                let store = PostgresProvider::new_with_config(config).await.unwrap();
+                let mut observer = sqlx::PgConnection::connect_with(&options).await.unwrap();
+                let (database_oid, installation_id): (i64, uuid::Uuid) = sqlx::query_as(
+                    "SELECT d.oid::bigint, i.id FROM pg_database d CROSS JOIN df._installation i
+                     WHERE d.datname = current_database()",
+                ).fetch_one(&mut observer).await.unwrap();
+                let origin = Origin { database_oid: u32::try_from(database_oid).unwrap(), installation_id };
+                sqlx::raw_sql(&format!(
+                    "SET CONSTRAINTS ALL DEFERRED;
+                     INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
+                     VALUES ('00000001','00000001',current_user::regrole,'completed',now()-interval '60 days',now()-interval '60 days');
+                     INSERT INTO df.nodes(id,instance_id,node_type,query,status,submitted_by)
+                     VALUES ('00000001','00000001','SQL','SELECT 1','completed',current_user::regrole);
+                     INSERT INTO retention_engine.instances(instance_id,orchestration_name,created_at,updated_at)
+                     VALUES ('{engine_id}','retention-test',now(),now());
+                     INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at,completed_at)
+                     VALUES ('{engine_id}',1,'Completed',now(),now());
+                     CREATE TABLE public.autocommitted(polls bigint);",
+                    engine_id = origin.engine_id("00000001"),
+                )).execute(&mut observer).await.unwrap();
+
+                // A deadline can drop the slice at any await, so stop at each
+                // in turn. Both pools then have to reuse their only connection.
+                for polls in 1.. {
+                    let mut pools = Vec::new();
+                    for _ in 0..2 {
+                        pools.push(sqlx::postgres::PgPoolOptions::new().max_connections(1)
+                            .connect_with(options.clone()).await.unwrap());
+                    }
+                    let mut after_id = None;
+                    let deadline = Instant::now() + ORIGIN_OPERATION_TIMEOUT;
+                    let finished = drop_after_polls(polls, retire_origin_instances(
+                        &pools[0], &pools[1], "retention_engine", &origin, 30, &mut after_id, deadline,
+                    )).await;
+                    for pool in &pools {
+                        sqlx::query("INSERT INTO public.autocommitted VALUES ($1)")
+                            .bind(polls).execute(pool).await.unwrap();
+                    }
+                    let committed: i64 = sqlx::query_scalar("SELECT count(*) FROM public.autocommitted WHERE polls=$1")
+                        .bind(polls).fetch_one(&mut observer).await.unwrap();
+                    assert_eq!(committed,2,"a slice dropped after {polls} polls left a transaction open");
+                    for pool in pools {
+                        pool.close().await;
+                    }
+                    if let Some(result) = finished {
+                        assert_eq!(result.unwrap(),OriginStep::Advance);
+                        break;
+                    }
+                }
+                let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM df.instances")
+                    .fetch_one(&mut observer).await.unwrap();
+                assert_eq!(remaining,0,"the last slice must run to completion");
+                observer.close().await.unwrap();
+                store.cleanup_schema().await.unwrap();
             }).await;
         });
     }
