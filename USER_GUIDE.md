@@ -2682,10 +2682,10 @@ Notes:
   deletes the satellite's `df` rows. If the satellite delete fails, `df`
   rows can remain without engine history until a later pass succeeds.
 - History deletion uses the existing Duroxide pool. The engine delete keeps
-  its five-second statement timeout whenever the transaction locks multiple
-  candidates, even if only one is ready. With just one candidate locked, a
-  large history can take as long as needed without holding up signals to
-  other candidates. Lock waits remain limited to 1.5 seconds.
+  its five-second statement timeout whenever a control page has multiple
+  candidates, even if only one is ready. With just one candidate, a large
+  history can take as long as needed without holding up signals to other
+  candidates. Lock waits remain limited to 1.5 seconds.
 - A new engine message can arrive after the last check. Its acknowledgement
   may wait for the same instance's deletion to finish. If both dispatchers
   are waiting, other workflows can be delayed. A late acknowledgement
