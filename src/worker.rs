@@ -1416,23 +1416,29 @@ async fn retire_control_instances(
     retention_days: i32,
     next: &mut Option<ControlRetentionPage>,
 ) -> Result<ExpiredDeletion, sqlx::Error> {
-    let page = next.take();
-    let mut tx = begin_engine_retirement(pool).await?;
-    let mut page = match page {
+    let mut page = match next.take() {
         Some(page) => page,
-        None => ControlRetentionPage {
-            after_id: None,
-            limit: i64::from(RECLAIM_BATCH),
-            boundary: retention_boundary(
+        None => {
+            // Ranking can take 30 seconds. Like history deletion, it must not
+            // occupy the last management connection.
+            let mut tx = begin_engine_retirement(provider).await?;
+            let boundary = retention_boundary(
                 &mut tx,
                 retention_days,
                 RETENTION_PER_ROLE,
                 RETENTION_PER_DATABASE,
                 Some(ActiveRoots::Control(schema)),
             )
-            .await?,
-        },
+            .await?;
+            tx.rollback().await?;
+            ControlRetentionPage {
+                after_id: None,
+                limit: i64::from(RECLAIM_BATCH),
+                boundary,
+            }
+        }
     };
+    let mut tx = begin_engine_retirement(pool).await?;
     let (ids, versions): (Vec<_>, Vec<_>) = retention_candidates(
         &mut tx,
         &page.boundary,
@@ -3655,11 +3661,26 @@ mod tests {
                     store.pool(),"retention_engine",&origin,Instant::now()+Duration::from_secs(10)
                 ).await.unwrap();
                 assert!(active.is_none(),"a lock timeout must leave the satellite to check age");
-                gate.rollback().await.unwrap();
 
+                // The gate holds one of two management slots. The other must
+                // stay usable while the control ranking waits.
                 let mut cursor = None;
-                let first = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap();
-                assert!(first.deleted_ids.is_empty());
+                let ranking = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor);
+                let status_write = async {
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        while !sqlx::query_scalar::<_,bool>(
+                            "SELECT EXISTS (SELECT FROM pg_locks
+                             WHERE relation='retention_engine.executions'::regclass AND NOT granted)"
+                        ).fetch_one(&mut *gate).await.unwrap() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }).await.expect("the ranking must reach the gate");
+                    drop(tokio::time::timeout(Duration::from_millis(500),pool.acquire())
+                        .await.expect("the ranking occupied the last management slot").unwrap());
+                    gate.rollback().await.unwrap();
+                };
+                let (first, ()) = tokio::join!(ranking, status_write);
+                assert!(first.unwrap().deleted_ids.is_empty());
                 assert!(cursor.is_some(), "the blocked prefix must take several transactions");
 
                 let mut selected = begin_engine_retirement(&pool).await.unwrap();
