@@ -1398,6 +1398,7 @@ async fn begin_engine_retirement(
 
 async fn retire_control_instances(
     pool: &sqlx::PgPool,
+    provider: &sqlx::PgPool,
     schema: &str,
     retention_days: i32,
     next: &mut Option<ControlRetentionPage>,
@@ -1434,11 +1435,15 @@ async fn retire_control_instances(
         tx.rollback().await?;
         return Ok(ExpiredDeletion::default());
     }
+    let mut full_timer_batch = false;
     let result = async {
-        delete_unused_timers(&mut tx, schema, &ids).await?;
+        let removed = delete_unused_timers(&mut tx, schema, &ids).await?;
         tx.commit().await?;
+        full_timer_batch = removed == u64::from(TIMER_CLEANUP_BATCH);
 
-        let mut tx = begin_engine_retirement(pool).await?;
+        // History deletion must not occupy the last connection available
+        // to graph loading and status writes.
+        let mut tx = begin_engine_retirement(provider).await?;
         let locked = relock_expired_instances_tx(&mut tx, &ids, &versions).await?;
         let retired = retire_engine_records(&mut tx, schema, &locked).await?;
         if retired.is_empty() {
@@ -1459,6 +1464,9 @@ async fn retire_control_instances(
     // A single failing tree must not prevent progress through the rest.
     if result.is_err() && ids.len() > 1 {
         page.limit = ids.len() as i64 / 2;
+        *next = Some(page);
+    } else if full_timer_batch {
+        // A single tree can have more timers than fit in one transaction.
         *next = Some(page);
     } else if ids.len() == page.limit as usize {
         page.after_id = ids.last().cloned();
@@ -1564,6 +1572,7 @@ async fn run_until_extension_dropped_or_shutdown(
 
                 if pending.control { match retire_control_instances(
                     maintenance_pool,
+                    duroxide_store.pool(),
                     &schema,
                     retention_days,
                     &mut control_cursor,
@@ -1593,7 +1602,7 @@ async fn run_until_extension_dropped_or_shutdown(
                 pending.legacy = !legacy_cursor.is_empty(); }
 
                     if pending.origins { match sweep_registered_origins(
-                        maintenance_pool, &router, &schema, retention_days, &mut origin_cursor,
+                        maintenance_pool, duroxide_store.pool(), &router, &schema, retention_days, &mut origin_cursor,
                     ).await {
                         Ok(more) => pending.origins = more,
                         Err(error) => { pending.origins = false; origin_cursor = OriginRetentionCursor::default(); log!("pg_durable: origin retention failed: {error}"); },
@@ -1729,6 +1738,14 @@ impl OriginRetentionCursor {
         !self.finished.contains(&origin)
     }
 
+    fn resume_after_timer_batch(&mut self) {
+        // A full committed batch made progress without advancing the row.
+        // Keep its cutoff and give future preparations a fresh retry.
+        self.page.retry = None;
+        self.pending
+            .insert(self.origin, std::mem::take(&mut self.page));
+    }
+
     fn resume_after_pass(&mut self, previous_id: Option<String>, timed_out: bool) -> bool {
         let mut page = std::mem::take(&mut self.page);
         let retry = page.retry.take();
@@ -1773,15 +1790,21 @@ struct OriginRetentionCandidate {
     xmin: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum OriginStep {
+    Advance,
+    MoreTimers,
+}
+
 async fn retire_origin_candidates<Retire, Retired>(
     candidates: Vec<OriginRetentionCandidate>,
     page: &mut OriginRetentionPage,
     deadline: Instant,
     mut retire: Retire,
-) -> Result<(), sqlx::Error>
+) -> Result<OriginStep, sqlx::Error>
 where
     Retire: FnMut(OriginRetentionCandidate) -> Retired,
-    Retired: std::future::Future<Output = Result<(), sqlx::Error>>,
+    Retired: std::future::Future<Output = Result<OriginStep, sqlx::Error>>,
 {
     if candidates.is_empty() {
         page.after_id = None;
@@ -1793,6 +1816,9 @@ where
         }
         let id = candidate.id.clone();
         let result = retire(candidate).await;
+        if matches!(result, Ok(OriginStep::MoreTimers)) {
+            return result;
+        }
         if result.as_ref().is_err_and(retirement_interrupted) {
             page.interrupted = Some(id);
             return result;
@@ -1800,7 +1826,7 @@ where
         page.after_id = Some(id);
         result?;
     }
-    Ok(())
+    Ok(OriginStep::Advance)
 }
 
 fn retirement_interrupted(error: &sqlx::Error) -> bool {
@@ -1856,6 +1882,7 @@ async fn cap_short_transaction(
 
 async fn sweep_registered_origins(
     pool: &sqlx::PgPool,
+    provider: &sqlx::PgPool,
     router: &Router,
     schema: &str,
     retention_days: i32,
@@ -1895,7 +1922,7 @@ async fn sweep_registered_origins(
             Ok(Ok(route)) => {
                 let result = retire_origin_instances(
                     &route.pool,
-                    pool,
+                    provider,
                     schema,
                     &origin,
                     retention_days,
@@ -1904,6 +1931,10 @@ async fn sweep_registered_origins(
                 )
                 .await;
                 let _ = tokio::time::timeout_at(deadline, route.close()).await;
+                if matches!(result, Ok(OriginStep::MoreTimers)) {
+                    cursor.resume_after_timer_batch();
+                    continue;
+                }
                 if let Err(error) = &result {
                     log!("pg_durable: retention for origin {origin:?} deferred: {error}");
                 }
@@ -1925,18 +1956,20 @@ async fn sweep_registered_origins(
 
 async fn retire_origin_instances(
     pool: &sqlx::PgPool,
-    control: &sqlx::PgPool,
+    provider: &sqlx::PgPool,
     schema: &str,
     origin: &Origin,
     retention_days: i32,
     cursor: &mut OriginRetentionPage,
     deadline: Instant,
-) -> Result<(), sqlx::Error> {
+) -> Result<OriginStep, sqlx::Error> {
+    use std::ops::ControlFlow;
+
     let candidates = within_origin_slice(
         deadline,
         satellite_retention_candidates(
             pool,
-            control,
+            provider,
             schema,
             origin,
             retention_days,
@@ -1946,48 +1979,54 @@ async fn retire_origin_instances(
     )
     .await?;
     let full_page = candidates.len() == ORIGIN_RETENTION_PAGE as usize;
-    retire_origin_candidates(candidates, cursor, deadline, |candidate| async move {
+    let step = retire_origin_candidates(candidates, cursor, deadline, |candidate| async move {
         let engine_id = origin.engine_id(&candidate.id);
         if origin_local_id(origin, &engine_id).is_none() {
-            return Ok(());
+            return Ok(OriginStep::Advance);
         }
         let prepared = within_origin_slice(deadline, async {
             let mut tx = crate::origin::begin_metadata(pool, Some(origin)).await?;
             if !lock_origin_candidate(&mut tx, &candidate).await? {
                 tx.commit().await?;
-                return Ok(None);
+                return Ok(ControlFlow::Break(OriginStep::Advance));
             }
             let ids = [engine_id];
-            let mut timers = begin_engine_retirement(control).await?;
+            let mut timers = begin_engine_retirement(provider).await?;
             cap_short_transaction(&mut timers, deadline).await?;
-            delete_unused_timers(&mut timers, schema, &ids).await?;
+            let removed = delete_unused_timers(&mut timers, schema, &ids).await?;
             timers.commit().await?;
+            if removed == u64::from(TIMER_CLEANUP_BATCH) {
+                tx.rollback().await?;
+                return Ok(ControlFlow::Break(OriginStep::MoreTimers));
+            }
 
-            let mut engine = begin_engine_retirement(control).await?;
+            let mut engine = begin_engine_retirement(provider).await?;
             let (roots, tree) = select_ready_engine_records(&mut engine, schema, &ids).await?;
             if roots.is_empty() {
                 engine.rollback().await?;
                 tx.rollback().await?;
-                return Ok(None);
+                return Ok(ControlFlow::Break(OriginStep::Advance));
             }
-            Ok(Some((tx, engine, tree)))
+            Ok(ControlFlow::Continue((tx, engine, tree)))
         })
         .await?;
-        let Some((mut tx, mut engine, tree)) = prepared else {
-            return Ok(());
+        let (mut tx, mut engine, tree) = match prepared {
+            ControlFlow::Break(step) => return Ok(step),
+            ControlFlow::Continue(ready) => ready,
         };
         // Dropping a SQLx future would leave the server deleting history.
         // Finish this tree and both commits while holding the origin row.
         delete_engine_history(&mut engine, schema, &tree, true).await?;
         engine.commit().await?;
         delete_expired_instances_tx(&mut tx, &[candidate.id]).await?;
-        tx.commit().await
+        tx.commit().await?;
+        Ok(OriginStep::Advance)
     })
     .await?;
-    if !full_page {
+    if !full_page && step == OriginStep::Advance {
         cursor.after_id = None;
     }
-    Ok(())
+    Ok(step)
 }
 
 /// Selection and locking are separate satellite transactions. A replacement
@@ -2874,6 +2913,7 @@ async fn submissions_without_metadata(
 }
 
 const TIMER_FIRED: &str = r#"pg_catalog.starts_with(q.work_item, '{"TimerFired":')"#;
+const TIMER_CLEANUP_BATCH: u32 = 10_000;
 
 fn ready_engine_trees(schema: &str, ignore_timers: bool) -> String {
     // A queued child need not have an instance yet. Both child ID formats
@@ -2909,8 +2949,8 @@ fn ready_engine_trees(schema: &str, ignore_timers: bool) -> String {
     )
 }
 
-// Dispatch picks the oldest visible item before checking its row lock.
-// Commit this short delete before streaming tree members or deleting history.
+// A prefix can reveal busy work but cannot prove tree membership. A missing
+// parent can hide a running descendant from the recursive readiness check.
 async fn delete_unused_timers(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schema: &str,
@@ -2920,15 +2960,17 @@ async fn delete_unused_timers(
     let deleted = sqlx::query(&format!(
         "{trees}, timers AS (
              SELECT q.id FROM {schema}.orchestrator_queue q
-             JOIN trees t ON t.id OPERATOR(pg_catalog.=) pg_catalog.split_part(q.instance_id, '::', 1)
+             JOIN trees t ON t.id OPERATOR(pg_catalog.=) q.instance_id
              JOIN ready r ON r.root OPERATOR(pg_catalog.=) t.root
              WHERE q.lock_token IS NULL AND {TIMER_FIRED}
+             LIMIT $2
              FOR UPDATE OF q SKIP LOCKED
          )
          DELETE FROM {schema}.orchestrator_queue q USING timers t
          WHERE q.id OPERATOR(pg_catalog.=) t.id"
     ))
     .bind(ids)
+    .bind(i64::from(TIMER_CLEANUP_BATCH))
     .execute(&mut **tx)
     .await?;
     Ok(deleted.rows_affected())
@@ -2942,7 +2984,7 @@ async fn retire_engine_records(
     ids: &[String],
 ) -> Result<Vec<String>, sqlx::Error> {
     let (roots, tree) = select_ready_engine_records(tx, schema, ids).await?;
-    delete_engine_history(tx, schema, &tree, roots.len() == 1).await?;
+    delete_engine_history(tx, schema, &tree, ids.len() == 1).await?;
     Ok(roots)
 }
 
@@ -2995,16 +3037,16 @@ async fn delete_engine_history(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schema: &str,
     tree: &[String],
-    single_tree: bool,
+    single_candidate: bool,
 ) -> Result<(), sqlx::Error> {
     if !tree.is_empty() {
         // The provider's PL/pgSQL body has unqualified types and operators.
         sqlx::query("SET LOCAL search_path = pg_catalog, pg_temp")
             .execute(&mut **tx)
             .await?;
-        // A single history cannot be split further. Keep the lock timeout
-        // but let the engine delete finish even on slow storage.
-        if single_tree {
+        // Deferred neighbours are still locked. Keep the batch timeout
+        // until a retry has isolated the large tree in its own transaction.
+        if single_candidate {
             sqlx::query("SET LOCAL statement_timeout = 0")
                 .execute(&mut **tx)
                 .await?;
@@ -3020,7 +3062,7 @@ async fn delete_engine_history(
                 "incomplete control engine deletion".into(),
             ));
         }
-        if single_tree {
+        if single_candidate {
             crate::origin::configure_metadata_transaction(tx).await?;
         }
     }
@@ -3533,7 +3575,7 @@ mod tests {
                 late.rollback().await.unwrap();
 
                 let mut cursor = None;
-                let first = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
+                let first = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap();
                 assert!(first.deleted_ids.is_empty());
                 assert!(cursor.is_some(), "the blocked prefix must take several transactions");
 
@@ -3554,7 +3596,7 @@ mod tests {
                 recheck.rollback().await.unwrap();
                 while let Some(page) = &cursor {
                     let previous = page.after_id.clone();
-                    let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
+                    let stats = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap();
                     assert!(stats.deleted_ids.is_empty(),"locked, queued and running trees must all survive");
                     assert!(cursor.as_ref().is_none_or(|next|next.after_id>previous));
                 }
@@ -3593,39 +3635,79 @@ mod tests {
                 assert_eq!(held,0);
                 checks.rollback().await.unwrap();
 
-                // Stop a ready tree's delete after selection. Its unready
-                // neighbour must still be dispatchable if work arrives now.
-                sqlx::query("CREATE TABLE retention_engine.delete_gate(id int)")
-                    .execute(&pool).await.unwrap();
+                // A missing parent disconnects a live grandchild from the
+                // recursive tree even though its ID still names the root.
+                let mut checks = begin_engine_retirement(&pool).await.unwrap();
+                sqlx::raw_sql(
+                    "INSERT INTO retention_engine.instances(instance_id,orchestration_name,parent_instance_id,created_at,updated_at)
+                     VALUES ('000003eb::1::deadbeef::1::cafebabe','retention-test','000003eb::1::deadbeef',now(),now());
+                     INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at)
+                     VALUES ('000003eb::1::deadbeef::1::cafebabe',1,'Running',now());
+                     INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
+                     VALUES ('000003eb::1::deadbeef::1::cafebabe','{\"TimerFired\":{}}',now(),now());"
+                ).execute(&mut *checks).await.unwrap();
+                let deleted = delete_unused_timers(&mut checks,"retention_engine",&root).await.unwrap();
+                assert_eq!(deleted,0,"the disconnected grandchild needs its wake-up timer");
+                assert!(retire_engine_records(&mut checks,"retention_engine",&root).await.unwrap().is_empty(),
+                    "the remaining timer must still defer the root by prefix");
+                checks.rollback().await.unwrap();
+
+                // Leave one deferred row (e8) and one ready tree (eb) in
+                // the page. Only the isolated retry may run without a timeout.
+                sqlx::raw_sql(
+                    "CREATE TABLE retention_engine.delete_gate(id int);
+                     CREATE FUNCTION retention_engine.pause_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN
+                         IF current_setting('statement_timeout') <> '0' THEN RAISE EXCEPTION 'bounded batch'; END IF;
+                         PERFORM 1 FROM retention_engine.delete_gate;
+                         RAISE EXCEPTION 'isolated delete reached gate';
+                     END $$;
+                     CREATE TRIGGER pause_delete BEFORE DELETE ON retention_engine.history
+                     FOR EACH STATEMENT EXECUTE FUNCTION retention_engine.pause_delete();"
+                ).execute(&pool).await.unwrap();
                 sqlx::raw_sql(
                     "SAVEPOINT dispatch;
+                     SELECT id FROM df.instances WHERE id='000003ea' FOR UPDATE;
                      LOCK TABLE retention_engine.delete_gate IN ACCESS EXCLUSIVE MODE;
                      SET LOCAL lock_timeout = '250ms';"
                 ).execute(&mut *lock).await.unwrap();
-                let mut checks = pool.begin().await.unwrap();
-                sqlx::raw_sql(
-                    "CREATE FUNCTION retention_engine.pause_delete() RETURNS trigger LANGUAGE plpgsql AS $$
-                     BEGIN PERFORM 1 FROM retention_engine.delete_gate; RETURN NULL; END $$;
-                     CREATE TRIGGER pause_delete BEFORE DELETE ON retention_engine.history
-                     FOR EACH STATEMENT EXECUTE FUNCTION retention_engine.pause_delete();"
-                ).execute(&mut *checks).await.unwrap();
-                let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *checks).await.unwrap();
+                let mut tx = pool.begin().await.unwrap();
+                let boundary = retention_boundary(&mut tx,30,10000,100000,None).await.unwrap();
+                tx.rollback().await.unwrap();
+                cursor = Some(ControlRetentionPage { after_id: Some("000003e7".into()), limit: 2, boundary });
+                let error = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap_err();
+                assert!(error.to_string().contains("bounded batch"),"{error}");
+                let deferred = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap();
+                assert!(deferred.deleted_ids.is_empty());
                 let dispatch = async {
-                    tokio::time::timeout(Duration::from_secs(3), async {
-                        while !sqlx::query_scalar::<_,bool>("SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))")
-                            .bind(pid).fetch_one(&mut *lock).await.unwrap() {
+                    let pid = tokio::time::timeout(Duration::from_secs(3), async {
+                        loop {
+                            if let Some(pid) = sqlx::query_scalar::<_,i32>(
+                                "SELECT pid FROM pg_locks WHERE relation='retention_engine.delete_gate'::regclass
+                                 AND NOT granted"
+                            ).fetch_optional(&mut *lock).await.unwrap() {
+                                break pid;
+                            }
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                     }).await.expect("retention must reach the engine delete");
+                    // The gate holds one of two management slots. The other
+                    // must still be usable while the provider deletes history.
+                    let mut available = tokio::time::timeout(Duration::from_millis(500),pool.acquire())
+                        .await.expect("the delete occupied the last management slot").unwrap();
                     sqlx::query("INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
-                                 VALUES ('00000001','{}',now(),now())")
-                        .execute(store.pool()).await.unwrap();
-                    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('00000001'))")
+                                 VALUES ('000003e8','{}',now(),now())")
+                        .execute(&mut *available).await.unwrap();
+                    sqlx::query("SELECT id FROM df.instances WHERE id='000003e8' FOR KEY SHARE")
+                        .fetch_one(&mut *lock).await.expect("retention blocked a deferred neighbour's signal");
+                    assert!(sqlx::query("SELECT id FROM df.instances WHERE id='000003eb' FOR KEY SHARE SKIP LOCKED")
+                        .fetch_optional(&mut *lock).await.unwrap().is_none(),"the retiring root must stay locked");
+                    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('000003e8'))")
                         .execute(&mut *lock).await.expect("retention blocked unrelated dispatch");
                     let ack = sqlx::query(
                         "UPDATE retention_engine.instances
                          SET current_execution_id=GREATEST(current_execution_id,1), updated_at=now()
-                         WHERE instance_id='00000001'"
+                         WHERE instance_id='000003e8'"
                     ).execute(&mut *lock).await.expect("retention blocked an unrelated acknowledgement");
                     assert_eq!(ack.rows_affected(),1);
                     let locks: i64 = sqlx::query_scalar(
@@ -3634,12 +3716,14 @@ mod tests {
                     assert_eq!(locks,0,"no dispatch locks during the delete");
                     sqlx::query("ROLLBACK TO dispatch").execute(&mut *lock).await.unwrap();
                 };
-                let mixed = ["00000001".to_string(), root[0].clone()];
-                let (retired, ()) = tokio::join!(retire_engine_records(&mut checks,"retention_engine",&mixed), dispatch);
-                assert_eq!(retired.unwrap(),root);
-                checks.rollback().await.unwrap();
-                sqlx::query("DELETE FROM retention_engine.orchestrator_queue WHERE instance_id='00000001'")
-                    .execute(&pool).await.unwrap();
+                let (retired, ()) = tokio::join!(
+                    retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor), dispatch);
+                let error = retired.unwrap_err();
+                assert!(error.to_string().contains("isolated delete reached gate"),"{error}");
+                sqlx::raw_sql(
+                    "DROP FUNCTION retention_engine.pause_delete() CASCADE;
+                     DELETE FROM retention_engine.orchestrator_queue WHERE instance_id='000003e8';"
+                ).execute(&pool).await.unwrap();
 
                 sqlx::raw_sql(
                     "INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
@@ -3760,14 +3844,14 @@ mod tests {
                 let boundary = retention_boundary(&mut tx,30,10000,100000,Some(ActiveRoots::Control("retention_engine"))).await.unwrap();
                 tx.rollback().await.unwrap();
                 cursor = Some(ControlRetentionPage { after_id: Some("000003e8".into()), limit: 1000, boundary });
-                let error = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap_err();
+                let error = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap_err();
                 assert!(error.to_string().contains("batch too large"),"{error}");
                 let timers: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM retention_engine.orchestrator_queue WHERE instance_id='grandchild'"
                 ).fetch_one(&pool).await.unwrap();
                 assert_eq!(timers,0,"timer cleanup must commit before a failed history delete");
                 for expected in ["000003ea", "000003eb"] {
-                    let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
+                    let stats = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap();
                     assert_eq!(stats.deleted_ids, vec![expected]);
                     assert_eq!(stats.nodes_deleted,1);
                 }
@@ -3795,15 +3879,22 @@ mod tests {
                     "UPDATE retention_engine.executions SET status='Completed',completed_at=now()
                      WHERE instance_id='00000001'",
                 ).execute(&pool).await.unwrap();
-                let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
+                let stats = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap();
                 assert_eq!(stats.deleted_ids,vec!["00000001"]);
-                let mut deleted = Vec::new();
-                while cursor.is_some() {
-                    let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
-                    assert_eq!(stats.instances_deleted, stats.nodes_deleted);
-                    deleted.extend(stats.deleted_ids);
-                }
-                assert_eq!(deleted,vec!["000003e9"],"the next round must revisit skipped roots");
+                sqlx::query("INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
+                             SELECT '000003e9','{\"TimerFired\":{}}',now(),now() FROM generate_series(0,$1)")
+                    .bind(i64::from(TIMER_CLEANUP_BATCH)).execute(&pool).await.unwrap();
+                let stats = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap();
+                assert!(stats.deleted_ids.is_empty(),"one batch must leave a timer and defer the tree");
+                let remaining: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM retention_engine.orchestrator_queue WHERE instance_id='000003e9'"
+                ).fetch_one(&pool).await.unwrap();
+                assert_eq!(remaining,1,"the first timer batch must commit independently");
+                assert!(cursor.is_some(),"a full batch needs a prompt continuation");
+                let stats = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap();
+                assert_eq!(stats.deleted_ids,["000003e9"],"the next slice must finish the same root");
+                assert_eq!(stats.nodes_deleted,1);
+                assert!(cursor.is_none());
                 let protected: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM df.instances WHERE id IN ('00000000','ffffffff')",
                 ).fetch_one(&pool).await.unwrap();
@@ -3984,7 +4075,7 @@ mod tests {
                                     if id == target {
                                         deleted.push(id);
                                     }
-                                    Ok(())
+                                    Ok(OriginStep::Advance)
                                 };
                                 std::future::ready(result)
                             },
@@ -4032,6 +4123,56 @@ mod tests {
             assert!(!cursor.finish_round());
             assert!(!cursor.enter(origin));
         }
+    }
+
+    #[test]
+    fn origin_retention_resumes_full_timer_batches() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let origin = (42, uuid::Uuid::from_u128(7));
+                for previous in [None, Some("00000000".to_string())] {
+                    let mut cursor = OriginRetentionCursor::default();
+                    assert!(cursor.enter(origin));
+                    cursor.page.after_id = previous.clone();
+                    cursor.page.boundary = Some(RetentionBoundary {
+                        database_id: Some("00000004".into()),
+                        ..Default::default()
+                    });
+                    cursor.page.retry = Some(OriginRetry::Candidate("00000001".into()));
+                    for _ in 0..2 {
+                        let candidate = OriginRetentionCandidate {
+                            id: "00000001".into(),
+                            xmin: "1".into(),
+                        };
+                        let step = retire_origin_candidates(
+                            vec![candidate],
+                            &mut cursor.page,
+                            Instant::now() + ORIGIN_OPERATION_TIMEOUT,
+                            |_| std::future::ready(Ok(OriginStep::MoreTimers)),
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(step, OriginStep::MoreTimers);
+                        cursor.resume_after_timer_batch();
+                        assert!(cursor.finish_round());
+                        assert!(cursor.enter(origin));
+                        assert_eq!(cursor.page.after_id, previous);
+                        assert!(cursor.page.retry.is_none());
+                        assert_eq!(
+                            cursor
+                                .page
+                                .boundary
+                                .as_ref()
+                                .unwrap()
+                                .database_id
+                                .as_deref(),
+                            Some("00000004")
+                        );
+                    }
+                }
+            });
     }
 
     #[test]
@@ -4091,7 +4232,7 @@ mod tests {
                     deadline,
                     |row| {
                         retired.push(row.id);
-                        std::future::ready(Ok(()))
+                        std::future::ready(Ok(OriginStep::Advance))
                     },
                 )
                 .await
@@ -4103,7 +4244,7 @@ mod tests {
                     Instant::now(),
                     |row| {
                         retired.push(row.id);
-                        std::future::ready(Ok(()))
+                        std::future::ready(Ok(OriginStep::Advance))
                     },
                 )
                 .await
@@ -4150,7 +4291,7 @@ mod tests {
                     Vec::new(),
                     &mut cursor.page,
                     deadline,
-                    |_| -> std::future::Ready<Result<(), sqlx::Error>> {
+                    |_| -> std::future::Ready<Result<OriginStep, sqlx::Error>> {
                         panic!("an exhausted page cannot retire an instance");
                     },
                 )
@@ -4172,7 +4313,7 @@ mod tests {
                 let candidates = vec![candidate("00000002")];
                 retire_origin_candidates(candidates, &mut cursor.page, deadline, |candidate| {
                     retired.push(candidate.id);
-                    std::future::ready(Ok(()))
+                    std::future::ready(Ok(OriginStep::Advance))
                 })
                 .await
                 .unwrap();
@@ -4324,7 +4465,7 @@ mod tests {
                                         std::future::ready(if index == 1 {
                                             Err(sqlx::Error::Protocol("persistent failure".into()))
                                         } else {
-                                            Ok(())
+                                            Ok(OriginStep::Advance)
                                         })
                                     },
                                 )

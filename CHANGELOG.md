@@ -25,8 +25,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   deletes engine history and `df` rows in the same transaction. A failed
   metadata delete no longer leaves an instance without its engine history.
   The worker removes unused timers first. Queued work or a claimed timer
-  defers only the affected workflow tree. A single tree's history can
-  take longer than the batch timeout to delete without restarting each pass.
+  defers only the affected workflow tree. Large histories can finish deletion
+  on a provider connection without tying up a management connection or
+  locking other candidates for the duration.
 - **Satellite retention:** The worker skips locked instances before deleting
   engine history and preserves local metadata for queued starts and cancellations.
   It removes unused timers separately and lets a history delete finish even

@@ -2678,22 +2678,25 @@ Notes:
   queued work other than timers, or an outstanding dispatch token defers
   that tree, not its peers.
 - A finished workflow can leave unused timers, for example when a signal
-  arrives before its timeout. The worker removes unclaimed timers in a
-  short transaction, even if they are already due. It leaves claimed timers
-  alone and defers their trees. This cleanup stays committed even if the
-  subsequent history deletion fails.
-- The worker rechecks all queues and dispatch tokens before deleting history.
+  arrives before its timeout. The worker removes unclaimed timers only
+  from the tree it checked, even if they are already due. Each transaction
+  removes at most 10,000 timers. A full batch schedules another slice
+  without waiting for the next scan interval. Any remaining timer defers
+  its tree. Timer cleanup stays committed even if history deletion fails.
+- The worker rechecks queues and dispatch tokens before deleting history.
   In control it skips instances locked or changed since timer cleanup and
   deletes engine history and `df` rows in one transaction. A failed batch
   rolls back and is retried in smaller pages.
 - In a satellite, the worker locks the selected row only if it has not
-  changed. It holds that lock through timer cleanup and history deletion
-  in control, then deletes the satellite's `df` rows. The two databases
-  commit separately. If the satellite delete fails, `df` rows can remain
-  without engine history until a later pass succeeds.
-- Deleting a single tree's engine history has no statement timeout,
-  so a very large history can take a long time to remove without
-  starting over on each pass. Lock waits remain limited to 1.5 seconds.
+  changed. A full timer batch releases the row for a later slice. Otherwise
+  the worker holds the row through the engine delete in control, then
+  deletes the satellite's `df` rows. If the satellite delete fails, `df`
+  rows can remain without engine history until a later pass succeeds.
+- History deletion uses the existing Duroxide pool. The engine delete keeps
+  its five-second statement timeout whenever the transaction locks multiple
+  candidates, even if only one is ready. With just one candidate locked, a
+  large history can take as long as needed without holding up signals to
+  other candidates. Lock waits remain limited to 1.5 seconds.
 - A new engine message can arrive after the last check. Its acknowledgement
   may wait for the same instance's deletion to finish. If both dispatchers
   are waiting, other workflows can be delayed. A late acknowledgement
@@ -3263,7 +3266,7 @@ The main connection categories are:
 |----------|---------|-----|---------|
 | **Management pool** | Control metadata, origin lookup and registration | `pg_durable.max_management_connections` | 6 |
 | **Origin routes** | Satellite metadata connections, shared by activities and maintenance | `pg_durable.max_origin_connections` | 12 |
-| **Duroxide pool** | Orchestration state, LISTEN/NOTIFY for work dispatch | `pg_durable.max_duroxide_connections` | 10 |
+| **Duroxide pool** | Orchestration state, history deletion, LISTEN/NOTIFY for work dispatch | `pg_durable.max_duroxide_connections` | 10 |
 | **User-execution** | SQL execution and HTTP credential catalog reads, authenticated as the submitting user | `pg_durable.max_user_connections` | 10 |
 | **New-start loopback** | Extra launch sessions in the caller's database, capped per database | `pg_durable.max_new_transaction_starts` | 2 |
 
