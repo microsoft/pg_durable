@@ -1383,8 +1383,9 @@ async fn retire_control_instances(
 ) -> Result<ExpiredDeletion, sqlx::Error> {
     let page = next.take();
     let mut tx = begin_engine_retirement(pool).await?;
-    // A heartbeat can suspend polling this future between statements. Bound
-    // lock lifetime on the server, independently of the worker's event loop.
+    // Limit execution and idle gaps while holding timer rows. PostgreSQL
+    // cannot service this timeout while blocked sending results, so the
+    // heartbeat must also let maintenance resume reading promptly.
     sqlx::query(if cfg!(any(feature = "pg17", feature = "pg18")) {
         "SET LOCAL transaction_timeout = '90s'"
     } else {
@@ -3530,6 +3531,12 @@ mod tests {
                         .execute(store.pool()).await.unwrap();
                     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('00000001'))")
                         .execute(&mut *lock).await.expect("retention blocked unrelated dispatch");
+                    let ack = sqlx::query(
+                        "UPDATE retention_engine.instances
+                         SET current_execution_id=GREATEST(current_execution_id,1), updated_at=now()
+                         WHERE instance_id='00000001'"
+                    ).execute(&mut *lock).await.expect("retention blocked an unrelated acknowledgement");
+                    assert_eq!(ack.rows_affected(),1);
                     let locks: i64 = sqlx::query_scalar(
                         "SELECT count(*) FROM pg_locks WHERE pid=$1 AND locktype='advisory'"
                     ).bind(pid).fetch_one(&mut *lock).await.unwrap();
