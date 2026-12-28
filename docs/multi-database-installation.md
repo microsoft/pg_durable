@@ -288,12 +288,12 @@ Idle scans follow `pg_durable.reconcile_interval`; pending pages continue after 
 satellite-retention, satellite-engine and registration-cleanup scans so an
 exhausted scan is not restarted on every continuation. Satellite retention takes
 one bounded page per origin, rotates to peers, and resumes saved per-origin
-cursors on subsequent rounds. If a deadline expires before candidate processing,
-the worker gives age-only cleanup one more slice. If the deadline interrupts
-row locking, timer cleanup or readiness checks, the worker retries that
-candidate once with the saved cutoff before moving on. An exhausted origin
-waits for the next scheduled cycle; a replacement installation UUID has its
-own independent cursor state.
+cursors on subsequent rounds. If a deadline or lock timeout stops the slice
+before candidate processing, the worker gives age-only cleanup one more slice.
+If either interrupts row locking, timer cleanup or readiness checks, the worker
+retries that candidate once with the saved cutoff before moving on. An exhausted
+origin waits for the next scheduled cycle; a replacement installation UUID has
+its own independent cursor state.
 
 Once per scan, the worker finds the cutoff for each role's newest 10,000
 terminal instances, then the cutoff for the newest 100,000 survivors in
@@ -311,13 +311,14 @@ the saved cutoffs before limiting the result to 500 satellite candidates.
 The worker reads satellite pages without row locks, then locks and checks
 each row version separately. A concurrent change defers only that row.
 
-The worker falls back to age alone for this scan if ranking times out or
-more than 4,096 roles reach the per-role limit. Smaller roles need no
-cutoff key and do not count against that limit. The same fallback applies
-if the satellite activity lookup times out or more than 100,000 active
-roots need to be excluded. These limits bound the lists returned to the
-worker, not the rows or roles PostgreSQL examines. The log identifies the
-affected database. An unreachable origin is never proof of removal.
+The worker falls back to age alone for this scan if ranking times out,
+including while waiting for a lock, or more than 4,096 roles reach the
+per-role limit. Smaller roles need no cutoff key and do not count against that
+limit. The same fallback applies if the satellite activity lookup times out or
+more than 100,000 active roots need to be excluded. These limits bound the
+lists returned to the worker, not the rows or roles PostgreSQL examines. The
+log identifies the affected database. An unreachable origin is never proof of
+removal.
 
 The 15-second satellite slice covers routing, selection and preparation of
 each candidate. The worker locks the unchanged satellite row, then commits

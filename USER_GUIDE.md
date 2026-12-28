@@ -2664,8 +2664,9 @@ The worker saves a cutoff only for a role that reaches 10,000 eligible
 instances. If more than 4,096 roles reach that limit, or ranking times out,
 the worker checks only age for that database until the next scan. This
 also applies if a satellite's activity lookup times out or returns more
-than 100,000 active roots. An unused timer on a finished workflow does
-not count as active work when setting the cutoffs, even if it is due.
+than 100,000 active roots. Waiting too long for a lock counts as a timeout.
+An unused timer on a finished workflow does not count as active work when
+setting the cutoffs, even if it is due.
 
 Notes:
 

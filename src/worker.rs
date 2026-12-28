@@ -1151,14 +1151,13 @@ async fn satellite_active_roots(
     .bind(RETENTION_PER_DATABASE + 1)
     .fetch_all(&mut *tx)
     .await;
-    tx.rollback().await?;
+    // Read-only: a failed rollback cannot change the result.
+    let _ = tx.rollback().await;
     match result {
         Ok(ids) if ids.len() <= RETENTION_PER_DATABASE as usize => return Ok(Some(ids)),
         Ok(_) => log!("pg_durable: retention activity list for {origin:?} exceeded its limit; checking age only"),
-        Err(error)
-            if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("57014") =>
-        {
-            log!("pg_durable: retention activity lookup for {origin:?} cancelled; checking age only: {error}");
+        Err(error) if retirement_interrupted(&error) => {
+            log!("pg_durable: retention activity lookup for {origin:?} interrupted; checking age only: {error}");
         }
         Err(error) => return Err(error),
     }
@@ -1203,18 +1202,18 @@ async fn retention_boundary(
         )
         .await;
         // The query is read-only. Rollback also restores the page timeout.
-        savepoint.rollback().await?;
-        match result {
-            Ok(Some(boundary)) => return Ok(boundary),
-            Ok(None) => log!(
+        let rollback = savepoint.rollback().await;
+        match (result, rollback) {
+            (Ok(Some(boundary)), Ok(())) => return Ok(boundary),
+            (Ok(None), Ok(())) => log!(
                 "pg_durable: retention role key limit for {active} exceeded; checking age only"
             ),
-            Err(error)
-                if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("57014") =>
-            {
-                log!("pg_durable: retention ranking for {active} cancelled; checking age only: {error}");
+            (Err(error), Ok(())) if retirement_interrupted(&error) => {
+                log!("pg_durable: retention ranking for {active} interrupted; checking age only: {error}");
             }
-            Err(error) => return Err(error),
+            // Some timeouts also close the session. Report the timeout, not
+            // the failed rollback, so the caller knows the scan was interrupted.
+            (Err(error), _) | (Ok(_), Err(error)) => return Err(error),
         }
     }
     let expires_before = sqlx::query_scalar(
@@ -1845,12 +1844,20 @@ where
     Ok(OriginStep::Advance)
 }
 
+/// Whether a slice deadline or a PostgreSQL statement, lock, idle-in-transaction
+/// or transaction timeout stopped the work.
 fn retirement_interrupted(error: &sqlx::Error) -> bool {
-    matches!(error, sqlx::Error::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
-        || matches!(
+    use std::io::ErrorKind;
+
+    match error {
+        // Over a Unix socket, SQLx reports a session closed by an idle
+        // timeout as a broken pipe instead of reading PostgreSQL's error.
+        sqlx::Error::Io(e) => matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::BrokenPipe),
+        _ => matches!(
             error.as_database_error().and_then(|e| e.code()).as_deref(),
-            Some("57014" | "25P04")
-        )
+            Some("57014" | "55P03" | "25P03" | "25P04")
+        ),
+    }
 }
 
 fn slice_exhausted() -> sqlx::Error {
@@ -3590,20 +3597,65 @@ mod tests {
                 tokio::join!(fallback, release);
                 blocked.rollback().await.unwrap();
 
-                // Model a satellite whose setup and activity check consumed
-                // most of the ranking budget. A fresh ten-second timeout
-                // would hit the lock timeout instead of falling back to age.
-                let mut late = pool.begin().await.unwrap();
-                crate::origin::configure_metadata_transaction(&mut late).await.unwrap();
+                // A lock timeout must fall back to age like a ranking timeout.
+                // The first satellite's setup used most of its budget, so its
+                // ranking must stop well before the usual lock timeout.
+                for (budget, lock_timeout) in [(200, "1500ms"), (10_000, "200ms")] {
+                    let mut late = pool.begin().await.unwrap();
+                    crate::origin::configure_metadata_transaction(&mut late).await.unwrap();
+                    sqlx::query(&format!("SET LOCAL lock_timeout = '{lock_timeout}'"))
+                        .execute(&mut *late).await.unwrap();
+                    let mut gate = pool.begin().await.unwrap();
+                    sqlx::query("LOCK TABLE df.instances IN ACCESS EXCLUSIVE MODE")
+                        .execute(&mut *gate).await.unwrap();
+                    let started = Instant::now();
+                    let satellite = ActiveRoots::Satellite(42,&[],started+Duration::from_millis(budget));
+                    let fallback = retention_boundary(&mut late,30,1,1,Some(satellite)).await.unwrap();
+                    assert!(started.elapsed() < Duration::from_secs(1));
+                    gate.rollback().await.unwrap();
+                    let aged = retention_candidates(&mut late,&fallback,None,Some(1),false).await.unwrap();
+                    assert_eq!(aged[0].id,"00000001","the expired row is reachable within this slice");
+                    late.rollback().await.unwrap();
+                }
+
+                // These timeouts also close the session. Report them rather
+                // than the failed rollback, so the origin gets another slice.
+                let socket_dir: String = sqlx::query_scalar("SHOW unix_socket_directories")
+                    .fetch_one(&pool).await.unwrap();
+                let socket = sqlx::postgres::PgPoolOptions::new().max_connections(1)
+                    .connect_with(pool.connect_options().as_ref().clone().socket(socket_dir))
+                    .await.unwrap();
+                for (session, setting, pause) in [
+                    (&pool, "idle_in_transaction_session_timeout", Duration::from_millis(250)),
+                    (&socket, "idle_in_transaction_session_timeout", Duration::from_millis(250)),
+                    #[cfg(any(feature = "pg17", feature = "pg18"))]
+                    (&pool, "transaction_timeout", Duration::ZERO),
+                ] {
+                    let mut gate = pool.begin().await.unwrap();
+                    sqlx::query("LOCK TABLE df.instances IN ACCESS EXCLUSIVE MODE")
+                        .execute(&mut *gate).await.unwrap();
+                    let mut closed = session.begin().await.unwrap();
+                    sqlx::query(&format!("SET LOCAL {setting} = '100ms'"))
+                        .execute(&mut *closed).await.unwrap();
+                    tokio::time::sleep(pause).await;
+                    let satellite = ActiveRoots::Satellite(42,&[],Instant::now()+Duration::from_secs(10));
+                    let Err(error) = retention_boundary(&mut closed,30,1,1,Some(satellite)).await else {
+                        panic!("{setting} must close the session");
+                    };
+                    assert!(retirement_interrupted(&error),"{setting}: {error}");
+                    gate.rollback().await.unwrap();
+                }
+                socket.close().await;
+
                 let mut gate = pool.begin().await.unwrap();
-                sqlx::query("LOCK TABLE df.instances IN ACCESS EXCLUSIVE MODE")
+                sqlx::query("LOCK TABLE retention_engine.executions IN ACCESS EXCLUSIVE MODE")
                     .execute(&mut *gate).await.unwrap();
-                let satellite = ActiveRoots::Satellite(42,&[],Instant::now()+Duration::from_millis(200));
-                let fallback = retention_boundary(&mut late,30,1,1,Some(satellite)).await.unwrap();
+                let origin = Origin { database_oid: 42, installation_id: uuid::Uuid::from_u128(7) };
+                let active = satellite_active_roots(
+                    store.pool(),"retention_engine",&origin,Instant::now()+Duration::from_secs(10)
+                ).await.unwrap();
+                assert!(active.is_none(),"a lock timeout must leave the satellite to check age");
                 gate.rollback().await.unwrap();
-                let aged = retention_candidates(&mut late,&fallback,None,Some(1),false).await.unwrap();
-                assert_eq!(aged[0].id,"00000001","the expired row is reachable within this slice");
-                late.rollback().await.unwrap();
 
                 let mut cursor = None;
                 let first = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap();

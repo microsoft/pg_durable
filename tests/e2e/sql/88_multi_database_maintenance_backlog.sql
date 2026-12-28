@@ -120,27 +120,31 @@ BEGIN
 END $$;
 SELECT dblink_exec('_e88_busy', $sql$
     BEGIN;
-    -- The snapshot reads take ACCESS SHARE. Commit the new row while the
-    -- first candidate's separate row-version check waits for ROW SHARE.
+    -- The snapshot reads take ACCESS SHARE, but the first candidate's separate
+    -- row-version check waits for ROW SHARE. Outlast its lock timeout, then
+    -- commit the new row while the retry waits.
     LOCK TABLE df.instances IN EXCLUSIVE MODE;
     DO $submit$
-    DECLARE target text;
+    DECLARE target text; waiting bool; waited bool := false; waits int := 0;
     BEGIN
         FOR attempt IN 1..10000 LOOP
-            IF EXISTS (SELECT FROM pg_locks WHERE relation='df.instances'::regclass
+            waiting := EXISTS (SELECT FROM pg_locks WHERE relation='df.instances'::regclass
                 AND mode='RowShareLock' AND NOT granted
-                AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) THEN
+                AND pg_backend_pid()=ANY(pg_blocking_pids(pid)));
+            IF waiting AND NOT waited THEN waits := waits + 1; END IF;
+            waited := waiting;
+            IF waits = 2 THEN
                 target := df.start(df.wait_for_signal('e88-concurrent'), 'e88-concurrent');
                 PERFORM df.cancel(target);
                 UPDATE df.instances SET completed_at=now()+interval '3 days' WHERE id=target;
                 UPDATE df.instances SET status='completed',completed_at=now()+interval '2 days'
                     WHERE id='d0000002';
-                UPDATE df.instances SET updated_at=clock_timestamp() WHERE id='00000001';
+                UPDATE df.instances SET updated_at=clock_timestamp() WHERE id='00000002';
                 RETURN;
             END IF;
             PERFORM pg_sleep(0.01);
         END LOOP;
-        RAISE EXCEPTION 'TEST FAILED: satellite selection did not reach the metadata lock';
+        RAISE EXCEPTION 'TEST FAILED: satellite retention reached the row lock % time(s)', waits;
     END $submit$;
     COMMIT;
 $sql$);
@@ -163,13 +167,19 @@ BEGIN
         END IF;
         IF busy_count < 11015 THEN UPDATE _e88_progress SET first_progress=COALESCE(first_progress,clock_timestamp()); END IF;
         IF peer_count = 0 THEN UPDATE _e88_progress SET peer_done=COALESCE(peer_done,clock_timestamp()); END IF;
+        -- Candidates retire in ID order.
+        IF EXISTS (SELECT FROM dblink('_e88_busy',
+            'SELECT id FROM df.instances WHERE id=''00000001'' AND NOT EXISTS (
+                SELECT FROM df.instances WHERE id=''00000003'')') AS skipped(id text)) THEN
+            RAISE EXCEPTION 'TEST FAILED: a lock timeout skipped its candidate';
+        END IF;
         IF busy_count <= 10005 THEN
             IF NOT EXISTS (SELECT FROM dblink('_e88_busy',
                 'SELECT id FROM df.instances WHERE id=''d0000001''') AS protected(id text)) THEN
                 RAISE EXCEPTION 'TEST FAILED: excess completions displaced another role';
             END IF;
             IF NOT EXISTS (SELECT FROM dblink('_e88_busy',
-                'SELECT id FROM df.instances WHERE id=''00000001''') AS changed(id text)) THEN
+                'SELECT id FROM df.instances WHERE id=''00000002''') AS changed(id text)) THEN
                 RAISE EXCEPTION 'TEST FAILED: a changed candidate was not deferred';
             END IF;
             IF busy_count <> 10005 OR NOT EXISTS (SELECT FROM dblink('_e88_busy',
@@ -239,7 +249,7 @@ SELECT dblink_exec('_e88_busy', $sql$
     DO $wait$ BEGIN
         FOR attempt IN 1..300 LOOP
             EXIT WHEN NOT EXISTS (SELECT FROM df.instances
-                WHERE label IN ('e88-active','e88-concurrent') OR id IN ('00000001','000029ff'));
+                WHERE label IN ('e88-active','e88-concurrent') OR id IN ('00000002','000029ff'));
             PERFORM pg_sleep(0.1);
         END LOOP;
         IF EXISTS (SELECT FROM df.instances WHERE label IN ('e88-active','e88-concurrent')) THEN
@@ -248,7 +258,7 @@ SELECT dblink_exec('_e88_busy', $sql$
         IF EXISTS (SELECT FROM df.instances WHERE id='000029ff') THEN
             RAISE EXCEPTION 'TEST FAILED: the next scan did not count the new completion';
         END IF;
-        IF EXISTS (SELECT FROM df.instances WHERE id='00000001') THEN
+        IF EXISTS (SELECT FROM df.instances WHERE id='00000002') THEN
             RAISE EXCEPTION 'TEST FAILED: the next scan did not revisit the changed candidate';
         END IF;
     END $wait$;
