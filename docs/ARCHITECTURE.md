@@ -149,7 +149,7 @@ pg_durable executes durable SQL functions in two distinct phases:
 
 3. **Communication via Tables**: The two contexts communicate through PostgreSQL tables:
    - `df.nodes`, `df.instances`, `df.vars`: Application-level state (function graphs, instances, config)
-   - `duroxide.*`: Orchestration runtime state (work queues, checkpoints, history)
+   - `_duroxide.*` in the control database (`duroxide.*` on legacy installations): Work queues, checkpoints and history. The extension owns the schema, but the worker creates its tables outside the extension.
 
 4. **Background Worker Registration**:
 
@@ -175,7 +175,7 @@ pub extern "C-unwind" fn _PG_init() {
    - **Deployment**: Just install the extension. No separate services to manage.
    - **Durability**: State is stored in PostgreSQL tables with full ACID guarantees.
    - **Failover**: If PostgreSQL fails over, the new primary picks up where the old one left off.
-   - **Backup**: Regular PostgreSQL backups include all orchestration state.
+   - **Backup**: Physical cluster backups preserve both stores. A default `pg_dump` of the control database includes the engine tables but omits the rows in the extension's `df` tables. See [Backup and Restore](../USER_GUIDE.md#backup-and-restore).
    - **Security**: Uses PostgreSQL's authentication and authorization.
 
 ---

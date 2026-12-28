@@ -245,7 +245,7 @@ Regression coverage: `scripts/test-epoch-race.sh`.
 Key design choices vs. the original sketch:
 - **Installation identity**: Both the sentinel UUID and the fallback extension OID distinguish successive installations.
 - **Reusable polling pool**: A single `PgPool(max_connections=1)` is created once and shared across all polling calls, avoiding the overhead of opening/closing a TCP connection on every poll.
-- **Direct shutdown check**: `is_shutdown_requested()` reads a volatile atomic and does not need `spawn_blocking`; the check runs every 1 second rather than every 100ms.
+- **Direct shutdown check**: The idle worker checks for shutdown every second. During a heartbeat, `wait_for_shutdown()` checks every 100 ms so the worker can stop without waiting out the polling pool's 5-second connection timeout.
 - **Config helpers**: `worker_provider_config()`, `backend_provider_config()`, and `new_backend_provider()` in `src/types.rs` centralize provider construction and lifecycle policy choices.
 
 ### 4. Prevent df Functions from Triggering Schema Creation

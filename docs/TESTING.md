@@ -275,19 +275,27 @@ server you started with `--keep` first.
 
 ```bash
 # Graceful shutdown: SIGTERM latency, stale postmaster.pid (issue #308), and a
-# stop during worker initialization
+# stop during worker initialization or a heartbeat
 ./scripts/test-shutdown.sh
 
 # Extension epoch race: DROP/CREATE EXTENSION during worker init (issue #333)
 ./scripts/test-epoch-race.sh
 ```
 
-Both scripts build with the `test-hooks` cargo feature. `test-shutdown.sh` stops
-the server before the worker connects its first pool, constructs the provider
-or revalidates the extension epoch. It uses `PG_DURABLE_TEST_PAUSE_BEFORE_POOL_MS`,
-`PG_DURABLE_TEST_PAUSE_BEFORE_PROVIDER_MS` and `PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS`
-respectively. `test-epoch-race.sh` uses the last pause to make the epoch race
-reproducible. Never enable `test-hooks` in a shipped build.
+Both scripts build with the `test-hooks` cargo feature. Never enable it in a
+shipped build. `test-shutdown.sh` requests a fast stop at four points:
+
+| Pause | Environment variable |
+|---|---|
+| Before the first worker pool connection | `PG_DURABLE_TEST_PAUSE_BEFORE_POOL_MS` |
+| Before provider construction | `PG_DURABLE_TEST_PAUSE_BEFORE_PROVIDER_MS` |
+| Before epoch revalidation | `PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS` |
+| Before the heartbeat acquires its polling connection | `PG_DURABLE_TEST_PAUSE_BEFORE_HEARTBEAT_MS` |
+
+The pauses end on shutdown. The heartbeat case checks that the worker exits
+within the same three-second limit without logging a failed health check.
+`test-epoch-race.sh` uses the pause before epoch revalidation to make the
+drop/recreate race reproducible.
 
 Both scripts accept `--pg-version` and `--verbose`.
 
