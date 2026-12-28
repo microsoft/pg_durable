@@ -1255,9 +1255,11 @@ async fn retire_control_instances(
         tx.rollback().await?;
         return Ok(ExpiredDeletion::default());
     }
+    let mut full_timer_batch = false;
     let result = async {
-        delete_unused_timers(&mut tx, schema, &ids).await?;
+        let removed = delete_unused_timers(&mut tx, schema, &ids).await?;
         tx.commit().await?;
+        full_timer_batch = removed == u64::from(TIMER_CLEANUP_BATCH);
 
         let mut tx = begin_engine_retirement(pool).await?;
         let locked = relock_expired_instances_tx(&mut tx, &ids, &versions).await?;
@@ -1283,6 +1285,9 @@ async fn retire_control_instances(
             after_id: page.after_id,
             limit: ids.len() as i64 / 2,
         });
+    } else if full_timer_batch {
+        // A single tree can have more timers than fit in one transaction.
+        *next = Some(page);
     } else if ids.len() == page.limit as usize {
         *next = Some(ControlRetentionPage {
             after_id: ids.last().cloned(),
@@ -2433,6 +2438,7 @@ async fn submissions_without_metadata(
 }
 
 const TIMER_FIRED: &str = r#"pg_catalog.starts_with(q.work_item, '{"TimerFired":')"#;
+const TIMER_CLEANUP_BATCH: u32 = 10_000;
 
 fn ready_engine_trees(schema: &str, ignore_timers: bool) -> String {
     // A queued child need not have an instance yet. Both child ID formats
@@ -2468,8 +2474,8 @@ fn ready_engine_trees(schema: &str, ignore_timers: bool) -> String {
     )
 }
 
-// Dispatch picks the oldest visible item before checking its row lock.
-// Commit this short delete before streaming tree members or deleting history.
+// A prefix can reveal busy work but cannot prove tree membership. A missing
+// parent can hide a running descendant from the recursive readiness check.
 async fn delete_unused_timers(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schema: &str,
@@ -2479,15 +2485,17 @@ async fn delete_unused_timers(
     let deleted = sqlx::query(&format!(
         "{trees}, timers AS (
              SELECT q.id FROM {schema}.orchestrator_queue q
-             JOIN trees t ON t.id OPERATOR(pg_catalog.=) pg_catalog.split_part(q.instance_id, '::', 1)
+             JOIN trees t ON t.id OPERATOR(pg_catalog.=) q.instance_id
              JOIN ready r ON r.root OPERATOR(pg_catalog.=) t.root
              WHERE q.lock_token IS NULL AND {TIMER_FIRED}
+             LIMIT $2
              FOR UPDATE OF q SKIP LOCKED
          )
          DELETE FROM {schema}.orchestrator_queue q USING timers t
          WHERE q.id OPERATOR(pg_catalog.=) t.id"
     ))
     .bind(ids)
+    .bind(i64::from(TIMER_CLEANUP_BATCH))
     .execute(&mut **tx)
     .await?;
     Ok(deleted.rows_affected())
@@ -3030,6 +3038,23 @@ mod tests {
                 assert_eq!(held,0);
                 checks.rollback().await.unwrap();
 
+                // A missing parent disconnects a live grandchild from the
+                // recursive tree even though its ID still names the root.
+                let mut checks = begin_engine_retirement(&pool).await.unwrap();
+                sqlx::raw_sql(
+                    "INSERT INTO retention_engine.instances(instance_id,orchestration_name,parent_instance_id,created_at,updated_at)
+                     VALUES ('000003eb::1::deadbeef::1::cafebabe','retention-test','000003eb::1::deadbeef',now(),now());
+                     INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at)
+                     VALUES ('000003eb::1::deadbeef::1::cafebabe',1,'Running',now());
+                     INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
+                     VALUES ('000003eb::1::deadbeef::1::cafebabe','{\"TimerFired\":{}}',now(),now());"
+                ).execute(&mut *checks).await.unwrap();
+                let deleted = delete_unused_timers(&mut checks,"retention_engine",&root).await.unwrap();
+                assert_eq!(deleted,0,"the disconnected grandchild needs its wake-up timer");
+                assert!(retire_engine_records(&mut checks,"retention_engine",&root).await.unwrap().is_empty(),
+                    "the remaining timer must still defer the root by prefix");
+                checks.rollback().await.unwrap();
+
                 // Stop a ready tree's delete after selection. Its unready
                 // neighbour must still be dispatchable if work arrives now.
                 sqlx::query("CREATE TABLE retention_engine.delete_gate(id int)")
@@ -3231,13 +3256,20 @@ mod tests {
                 ).execute(&pool).await.unwrap();
                 let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
                 assert_eq!(stats.deleted_ids,vec!["00000001"]);
-                let mut deleted = Vec::new();
-                while cursor.is_some() {
-                    let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
-                    assert_eq!(stats.instances_deleted, stats.nodes_deleted);
-                    deleted.extend(stats.deleted_ids);
-                }
-                assert_eq!(deleted,vec!["000003e9"],"the next round must revisit skipped roots");
+                sqlx::query("INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
+                             SELECT '000003e9','{\"TimerFired\":{}}',now(),now() FROM generate_series(0,$1)")
+                    .bind(i64::from(TIMER_CLEANUP_BATCH)).execute(&pool).await.unwrap();
+                let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
+                assert!(stats.deleted_ids.is_empty(),"one batch must leave a timer and defer the tree");
+                let remaining: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM retention_engine.orchestrator_queue WHERE instance_id='000003e9'"
+                ).fetch_one(&pool).await.unwrap();
+                assert_eq!(remaining,1,"the first timer batch must commit independently");
+                assert!(cursor.is_some(),"a full batch needs a prompt continuation");
+                let stats = retire_control_instances(&pool,"retention_engine",30,&mut cursor).await.unwrap();
+                assert_eq!(stats.deleted_ids,["000003e9"],"the next slice must finish the same root");
+                assert_eq!(stats.nodes_deleted,1);
+                assert!(cursor.is_none());
                 let protected: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM df.instances WHERE id IN ('00000000','ffffffff')",
                 ).fetch_one(&pool).await.unwrap();

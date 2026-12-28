@@ -2659,10 +2659,11 @@ Notes:
   other than timers, or an outstanding dispatch token defers that tree,
   not its peers.
 - A finished workflow can leave unused timers, for example when a signal
-  arrives before its timeout. The worker removes unclaimed timers in a
-  short transaction, even if they are already due. It leaves claimed timers
-  alone and defers their trees. This cleanup stays committed even if the
-  subsequent history deletion fails.
+  arrives before its timeout. The worker removes unclaimed timers only
+  from the tree it checked, even if they are already due. Each transaction
+  removes at most 10,000 timers. A full batch schedules another slice
+  without waiting for the next scan interval. Any remaining timer defers
+  its tree. Timer cleanup stays committed even if history deletion fails.
 - The worker skips instances locked or changed since timer cleanup and
   rechecks all queues and dispatch tokens. It deletes engine history and
   `df` rows in one transaction. A failed batch rolls back and is retried
