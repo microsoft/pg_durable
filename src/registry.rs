@@ -91,7 +91,7 @@ pub fn create_activity_registry(
                 let pool = transaction_graph_pool.clone();
                 async move {
                     let route = match pool
-                        .route_typed(ctx.instance_id(), crate::origin::MetadataLock::GraphProbe)
+                        .route_typed(ctx.instance_id(), crate::origin::Admission::GraphProbe)
                         .await
                     {
                         Ok(route) => route,

@@ -136,9 +136,11 @@ CREATE EXTENSION pg_durable;
 CREATE EXTENSION pg_durable;
 ```
 
-Satellite creation verifies over SQLx that the control installation exists and its
-worker readiness schema version is at least `2`, which includes the `_origins`
-registry. It does not create the control extension automatically.
+Satellite creation verifies over SQLx that the control installation exists and
+its readiness record meets the binary's minimum
+[`WORKER_SCHEMA_VERSION`](../src/lib.rs), currently `3`. This includes both the
+`_origins` registry and the `_submissions` ledger. Satellite creation does
+not install the control extension automatically.
 An automatic remote `CREATE EXTENSION` would commit independently from the local
 installation transaction, so a local rollback could leave an unexpected control
 installation and provider schema behind.
@@ -296,8 +298,18 @@ guarantee of constant server work: catalog/metadata queries and origin operation
 still have deadlines. An unreachable origin is never proof of removal.
 
 Legacy Failed candidates exclude `pgdf-` roots and children in SQL and use keyset
-pages before materialization. Registration cleanup separately scans even origins
-with no remaining engine roots. After catalog-confirmed removal/replacement it
+pages before materialization. Registration cleanup scans even origins with no
+remaining engine roots. Satellite orphan reclamation uses the removal decisions
+from that scan only to select candidates for one cycle. It pages only age-expired
+failed roots for existing origins. For potential removals it checks all root
+statuses, defers starts whose submission transaction is still open,
+and reconfirms absence before cancelling or deleting work. A recorded
+transaction ID not yet assigned in this cluster or a recorded start with
+no submission input does not indicate an open transaction.
+Unreadable recorded history defers only its own root; an installation probe
+error defers the batch. The worker logs one summary of deferred roots per
+scan, not a separate message for each root.
+After catalog-confirmed removal/replacement, registration cleanup
 locks the registration and deletes only if a fresh query finds no engine instance,
 execution, history, queue or instance-lock rows for that origin prefix. Registration
 uses a conflict-row lock without a tuple update, so a simultaneous registrant
@@ -314,11 +326,15 @@ eventual cleanup, not an admission fence.
 
 ### Transient Graph Admission
 
-The transaction-aware graph activity limits lock waits on the satellite
-installation and graph to 150 ms. It logs the lock error (`55P03`) with the
-instance ID and lets the durable timer handle the wait, freeing the worker slot.
-Connection/resource waits, temporary disabled connections and retryable database
-errors feed the existing typed `retry` response and bounded orchestration backoff.
+The transaction-aware graph probe immediately returns `in_progress` if no
+shared origin connection permit is available. It limits lock waits on the
+satellite installation and graph to 150 ms, logging the lock error (`55P03`)
+with the instance ID and returning `in_progress` on timeout.
+In both cases, the orchestration's durable timer handles the wait
+without holding a worker slot or spending a failure retry. Other activities
+and maintenance retain their 30-second admission timeout.
+Once admitted, connection failures, temporarily disabled connections and
+retryable database errors still use `retry` and bounded orchestration backoff.
 Confirmed missing/replaced installations and malformed identities remain permanent
 errors. Other activities retain their existing error handling; no activity name,
 recorded input shape or SQL API changes are required.
@@ -373,7 +389,8 @@ Explicit SQL target names remain names and are not rename-tracked by this route.
 The shared object is cluster-wide, but `pg_extension.extversion` is per database.
 An older supported control schema works with the new binary without local
 `df._installation`; its IDs and replay path remain unchanged. Satellites require
-the new local identity/validator DDL and control worker readiness version `2`.
+the local identity/validator DDL and a control worker that has initialized the
+schema required by the installed binary.
 This readiness protocol, not equal extension version strings, gates installation.
 
 ## Security Considerations
@@ -496,7 +513,7 @@ runtime routing. It does not change recorded orchestration or activity payloads.
   by the upgrade. There is no engine-ID mapping column or provider DDL in this SQL.
   The shipped 0.2.7 to 0.2.8 migration remains unchanged.
 - **Runtime schema detection:** satellites resolve control schema/readiness over
-  SQLx. The worker creates `_origins` before publishing readiness version `2`;
+  SQLx. The worker creates `_origins` and `_submissions` before publishing readiness;
   worker-only `ApplyAll` manages provider migrations in control, never satellites.
 - **Upgrade order and gates:** deploy/restart the new binary and wait for a ready
   control installation before creating satellites. Equal extension schema versions

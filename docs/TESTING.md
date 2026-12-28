@@ -274,17 +274,28 @@ but both scripts share the PostgreSQL installation, port and log. Stop any
 server you started with `--keep` first.
 
 ```bash
-# Graceful shutdown: SIGTERM latency and stale postmaster.pid (issue #308)
+# Graceful shutdown: SIGTERM latency, stale postmaster.pid (issue #308), and a
+# stop during worker initialization or a heartbeat
 ./scripts/test-shutdown.sh
 
 # Extension epoch race: DROP/CREATE EXTENSION during worker init (issue #333)
 ./scripts/test-epoch-race.sh
 ```
 
-`test-epoch-race.sh` builds with the `test-hooks` cargo feature, which compiles in
-`PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS` — the pause that makes the race
-reproducible. That feature must never be enabled in a shipped build; the script
-enables it for its own install only.
+Both scripts build with the `test-hooks` cargo feature. Never enable it in a
+shipped build. `test-shutdown.sh` requests a fast stop at four points:
+
+| Pause | Environment variable |
+|---|---|
+| Before the first worker pool connection | `PG_DURABLE_TEST_PAUSE_BEFORE_POOL_MS` |
+| Before provider construction | `PG_DURABLE_TEST_PAUSE_BEFORE_PROVIDER_MS` |
+| Before epoch revalidation | `PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS` |
+| Before the heartbeat acquires its polling connection | `PG_DURABLE_TEST_PAUSE_BEFORE_HEARTBEAT_MS` |
+
+The pauses end on shutdown. The heartbeat case checks that the worker exits
+within the same three-second limit without logging a failed health check.
+`test-epoch-race.sh` uses the pause before epoch revalidation to make the
+drop/recreate race reproducible.
 
 Both scripts accept `--pg-version` and `--verbose`.
 
