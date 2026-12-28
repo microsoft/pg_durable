@@ -71,6 +71,14 @@ pub fn explain(input: &str) -> String {
     }
 }
 
+fn display_preview(value: &str, limit: usize) -> String {
+    if value.len() <= limit {
+        return value.to_owned();
+    }
+    let end = value.floor_char_boundary(limit - "...".len());
+    format!("{}...", &value[..end])
+}
+
 /// Explain an existing durable function instance
 fn explain_instance(instance_id: &str) -> String {
     // Get instance info from PostgreSQL
@@ -138,14 +146,8 @@ fn explain_instance(instance_id: &str) -> String {
     };
     result.push_str(&format!("Status:   {status_icon} {status}\n"));
 
-    // Output (truncated if too long)
     if let Some(out) = output {
-        let truncated = if out.len() > 60 {
-            format!("{}...", &out[..57])
-        } else {
-            out
-        };
-        result.push_str(&format!("Output:   {truncated}\n"));
+        result.push_str(&format!("Output:   {}\n", display_preview(&out, 60)));
     }
 
     result.push('\n');
@@ -651,12 +653,7 @@ fn format_node_display(node: &ExplainNode) -> String {
     match node.node_type.as_str() {
         "SQL" => {
             let query = node.query.as_deref().unwrap_or("?");
-            let truncated = if query.len() > 50 {
-                format!("{}...", &query[..47])
-            } else {
-                query.to_string()
-            };
-            format!("SQL: {truncated}{name_suffix}")
+            format!("SQL: {}{name_suffix}", display_preview(query, 50))
         }
         "SLEEP" => {
             let seconds = node.query.as_deref().unwrap_or("?");
@@ -685,13 +682,7 @@ fn format_node_display(node: &ExplainNode) -> String {
                     if let Some(server) = cfg["endpoint"].as_str() {
                         return (method.to_string(), format!("endpoint {server:?} {url}"));
                     }
-                    // Truncate long URLs
-                    let display_url = if url.len() > 40 {
-                        format!("{}...", &url[..37])
-                    } else {
-                        url.to_string()
-                    };
-                    (method.to_string(), display_url)
+                    (method.to_string(), display_preview(url, 40))
                 })
                 .unwrap_or_else(|| ("?".to_string(), "?".to_string()));
             format!("{} {method} {url}{name_suffix}", node.node_type)
@@ -733,8 +724,7 @@ fn format_node_display(node: &ExplainNode) -> String {
                 .and_then(|q| serde_json::from_str::<serde_json::Value>(q).ok())
                 .and_then(|cfg| cfg["break_value"].as_str().map(|s| s.to_string()));
             match value {
-                Some(v) if v.len() > 20 => format!("BREAK '{}...'{}", &v[..17], name_suffix),
-                Some(v) => format!("BREAK '{v}'{name_suffix}"),
+                Some(v) => format!("BREAK '{}'{name_suffix}", display_preview(&v, 20)),
                 None => format!("BREAK{name_suffix}"),
             }
         }
