@@ -4299,8 +4299,8 @@ mod tests {
                     assert_eq!(retired.deleted_ids,[expected]);
                 }
 
-                // A full timer batch repeats the page, but its ready trees
-                // need not wait for the rest of the timers.
+                // A full timer batch repeats the page with the same cutoffs and
+                // a fresh retry. Ready trees need not wait for the other timers.
                 sqlx::raw_sql(
                     "BEGIN;
                      SET CONSTRAINTS ALL DEFERRED;
@@ -4311,11 +4311,13 @@ mod tests {
                              SELECT $1,'{\"TimerFired\":{}}',now(),now() FROM generate_series(0,$2)")
                     .bind(origin.engine_id("00000009")).bind(i64::from(TIMER_CLEANUP_BATCH))
                     .execute(&mut observer).await.unwrap();
+                next = Some(RetentionPage { retry: Some(OriginRetry::Interrupted), ..Default::default() });
                 for expected in ["0000000a","00000009"] {
                     let retired = retire_origin_instances(&satellite,store.pool(),"retention_engine",&origin,30,&mut next,
                         Instant::now()+ORIGIN_OPERATION_TIMEOUT).await.unwrap();
                     assert_eq!(retired.deleted_ids,[expected]);
                     assert_eq!(next.is_some(),expected=="0000000a","only a full timer batch needs another slice");
+                    assert!(next.as_ref().is_none_or(|page| page.boundary.is_some() && page.retry.is_none()));
                 }
 
                 // An interrupted candidate gets one retry with the same cutoffs,
