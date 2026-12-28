@@ -267,6 +267,12 @@ pub fn sleep(seconds: i64) -> String {
     if seconds < 0 {
         pgrx::error!("Sleep duration must be non-negative");
     }
+    if seconds as u64 > crate::types::MAX_TIMER_SECONDS {
+        pgrx::error!(
+            "Sleep duration must not exceed {} seconds",
+            crate::types::MAX_TIMER_SECONDS
+        );
+    }
     Durofut {
         node_type: "SLEEP".to_string(),
         query: Some(seconds.to_string()),
@@ -1076,9 +1082,29 @@ fn acquire_instance_quota_lock(user_oid: pg_sys::Oid) {
         locktag_type: pg_sys::LockTagType::LOCKTAG_ADVISORY as u8,
         locktag_lockmethodid: pg_sys::USER_LOCKMETHOD as u8,
     };
-    let result = unsafe { pg_sys::LockAcquire(&tag, pg_sys::ExclusiveLock as i32, false, false) };
-    if result == pg_sys::LockAcquireResult::LOCKACQUIRE_NOT_AVAIL {
-        pgrx::error!("failed to acquire df.start() admission lock");
+    // A nested start needs a place in the lock queue, but cannot occupy an
+    // activity slot indefinitely. GUC_ACTION_SAVE scopes the cap to this wait;
+    // PostgreSQL also unwinds it on transaction or subtransaction abort.
+    let nested = is_in_workflow_context();
+    unsafe {
+        let saved = (nested && !matches!(pg_sys::LockTimeout, 1..=1500)).then(|| {
+            let level = pg_sys::NewGUCNestLevel();
+            pg_sys::set_config_option(
+                c"lock_timeout".as_ptr(),
+                c"1500ms".as_ptr(),
+                pg_sys::GucContext::PGC_USERSET,
+                pg_sys::GucSource::PGC_S_SESSION,
+                pg_sys::GucAction::GUC_ACTION_SAVE,
+                true,
+                PgLogLevel::ERROR as i32,
+                false,
+            );
+            level
+        });
+        pg_sys::LockAcquire(&tag, pg_sys::ExclusiveLock as i32, false, false);
+        if let Some(level) = saved {
+            pg_sys::AtEOXact_GUC(true, level);
+        }
     }
 }
 
@@ -1404,7 +1430,8 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
             "pg_durable: superuser instances are disabled. \
              current_user \"{}\" is a superuser, but \
              pg_durable.enable_superuser_instances is off. \
-             Set pg_durable.enable_superuser_instances = on to allow this.",
+             To allow this, set pg_durable.enable_superuser_instances = on \
+             and restart PostgreSQL.",
             current_user_name
         );
     }
@@ -1497,6 +1524,18 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
     };
 
     for node in &nodes {
+        if let ("SIGNAL", Some(query)) = (node.node_type.as_str(), node.query.as_deref()) {
+            let config: serde_json::Value = serde_json::from_str(query)
+                .unwrap_or_else(|e| pgrx::error!("Invalid SIGNAL configuration: {e}"));
+            if let Some(timeout) = config.get("timeout_seconds").filter(|t| !t.is_null()) {
+                if !matches!(timeout.as_u64(), Some(1..=crate::types::MAX_TIMER_SECONDS)) {
+                    pgrx::error!(
+                        "SIGNAL timeout_seconds must be an integer from 1 to {} or null",
+                        crate::types::MAX_TIMER_SECONDS
+                    );
+                }
+            }
+        }
         if matches!(node.node_type.as_str(), "HTTP" | "HTTP_MULTIPART") {
             if let Some(config) = node
                 .query
@@ -1655,6 +1694,7 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
         instance_id: instance_id.clone(),
         label: label.map(|s| s.to_string()),
         vars,
+        results: Default::default(),
         loop_iteration: 0,
         // Generation 0 loads the graph from df.nodes; only a root loop continuing as new
         // carries it inline.
@@ -1704,40 +1744,71 @@ fn start_in_caller_transaction(fut: &str, label: Option<&str>, database: Option<
 /// Cancels a running durable function.
 #[pg_extern(schema = "df")]
 pub fn cancel(instance_id: &str, reason: default!(&str, "'Cancelled by user'")) -> String {
-    use crate::client::cancel_durable_function;
+    use crate::client::{cancel_durable_function, CancelOutcome};
 
-    // Ownership check: SPI goes through RLS, so this returns false for
-    // non-owned instances (the row is invisible to the calling user).
-    let exists: bool = Spi::get_one_with_args(
-        "SELECT EXISTS(SELECT 1 FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1)",
-        &[instance_id.into()],
-    )
-    .ok()
-    .flatten()
-    .unwrap_or(false);
-    if !exists {
-        pgrx::error!("Instance not found or access denied: {}", instance_id);
-    }
+    // Preserve RLS and terminal no-ops without requiring a ready engine.
+    // Recheck under lock after client setup to serialize with finalization.
+    let terminal_status = |lock: &str| {
+        let status = Spi::get_one_with_args::<String>(
+            &format!(
+                "SELECT (SELECT COALESCE(status, '')
+                         FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1 {lock})"
+            ),
+            &[instance_id.into()],
+        )
+        .unwrap_or_else(|e| pgrx::error!("Failed to check instance for cancellation: {e}"))
+        .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {instance_id}"));
+        matches!(status.as_str(), "completed" | "failed" | "cancelled").then_some(status)
+    };
 
-    if let Err(e) = cancel_durable_function(instance_id, reason) {
-        return format!("Failed to cancel: {e}");
-    }
-
-    // Update the instance status to 'cancelled' via SPI only when the instance is not
-    // already in a terminal state.  This prevents two bugs:
-    // 1. Overwriting a 'completed' or 'failed' instance that finished before the cancel
-    //    signal was processed by duroxide.
-    // 2. Calling df.cancel twice in a row (idempotent by guard).
-    // User has column-level UPDATE on (status, updated_at) with RLS restricting to own rows.
-    Spi::run_with_args(
-        "UPDATE df.instances SET status = 'cancelled', updated_at = pg_catalog.now() \
-         WHERE id OPERATOR(pg_catalog.=) $1 \
-           AND status OPERATOR(pg_catalog.<>) ALL (ARRAY['completed', 'failed', 'cancelled'])",
-        &[instance_id.into()],
-    )
-    .unwrap_or_else(|e| warning!("Failed to update instance status: {e}"));
-
-    format!("Instance {instance_id} cancelled: {reason}")
+    Spi::connect_mut(|client| {
+        let mut update = None;
+        let outcome = if let Some(status) = terminal_status("") {
+            CancelOutcome::AlreadyTerminal(status)
+        } else {
+            cancel_durable_function(instance_id, reason, || {
+                // FOR NO KEY UPDATE only takes ROW SHARE. Preparing the write first
+                // acquires ROW EXCLUSIVE before the row lock and engine request,
+                // without requiring table-level privileges.
+                update = Some(
+                    client
+                        .prepare_mut(
+                            c"UPDATE df.instances SET status = $2, updated_at = pg_catalog.now()
+                          WHERE id OPERATOR(pg_catalog.=) $1
+                          RETURNING status OPERATOR(pg_catalog.=) $2",
+                            &[pg_sys::TEXTOID.into(), pg_sys::TEXTOID.into()],
+                        )
+                        .unwrap_or_else(|e| {
+                            pgrx::error!("Failed to prepare instance status update: {e}")
+                        }),
+                );
+                terminal_status("FOR NO KEY UPDATE")
+            })
+            .unwrap_or_else(|e| pgrx::error!("Failed to cancel: {e}"))
+        };
+        let (status, message) = match outcome {
+            CancelOutcome::AlreadyTerminal(status) => {
+                return format!("Instance {instance_id} is already {status}");
+            }
+            CancelOutcome::Completed => (
+                "completed",
+                format!("Instance {instance_id} had already completed"),
+            ),
+            CancelOutcome::Cancelled => (
+                "cancelled",
+                format!("Instance {instance_id} cancelled: {reason}"),
+            ),
+        };
+        let plan = update.expect("cancellation requires a prepared status update");
+        let updated = client
+            .update(plan, Some(1), &[instance_id.into(), status.into()])
+            .and_then(|rows| rows.first().get_one::<bool>())
+            .unwrap_or_else(|e| pgrx::error!("Failed to update instance status: {e}"));
+        if updated != Some(true) {
+            pgrx::error!("Failed to mark instance {instance_id} {status}");
+        }
+        message
+    })
 }
 
 /// Gets the status of a durable function instance.

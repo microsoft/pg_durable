@@ -1305,7 +1305,7 @@ mod tests {
                 for endpoint in [false, true] {
                     assert_eq!(crate::activities::execute_http::check_http_privilege(&pool, "endpoint_grant_raw", endpoint, multipart, None).await.is_ok(), !endpoint);
                     assert_eq!(crate::activities::execute_http::check_http_privilege(&pool, "endpoint_grant_typed", endpoint, multipart, None).await.is_ok(), endpoint);
-                    assert!(crate::activities::execute_http::check_http_privilege(&pool, "endpoint_grant_user", endpoint, multipart, None).await.is_err());
+                    assert!(matches!(crate::activities::execute_http::check_http_privilege(&pool, "endpoint_grant_user", endpoint, multipart, None).await, Err(crate::origin::RoutingError::Permanent(_))));
                 }
             }
             sqlx::raw_sql(r#"
