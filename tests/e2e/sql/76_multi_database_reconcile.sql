@@ -251,6 +251,18 @@ FROM _e2e73_ids WHERE origin = '_e2e73_origin' AND scenario = 'completed';
 COMMIT;
 
 SELECT dblink_exec('_e2e73_origin', 'DROP TRIGGER e2e73_hold_metadata ON df.instances');
+SELECT dblink_exec('_e2e73_origin', $remote$
+    CREATE FUNCTION public.e2e73_check_retirement_lock() RETURNS trigger LANGUAGE plpgsql AS $check$
+    BEGIN
+        IF clock_timestamp() - transaction_timestamp() < interval '15 seconds' THEN
+            RAISE EXCEPTION 'TEST FAILED: satellite row lock did not span the engine delete';
+        END IF;
+        RETURN OLD;
+    END $check$;
+    CREATE TRIGGER e2e73_check_retirement_lock BEFORE DELETE ON df.instances
+        FOR EACH ROW WHEN (OLD.label = 'e2e73-held-completed')
+        EXECUTE FUNCTION public.e2e73_check_retirement_lock();
+$remote$);
 SELECT dblink_connect('_e2e73_reader', format(
     'host=localhost port=%s dbname=_e2e73_origin user=postgres', current_setting('port')));
 SELECT dblink_exec('_e2e73_reader', 'BEGIN');
@@ -278,17 +290,18 @@ SELECT dblink_exec('_e2e73_origin', $remote$
 $remote$);
 SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids
 WHERE origin = '_e2e73_origin' AND scenario IN ('failed', 'cancelled');
--- Model an engine delete longer than the ordinary metadata deadline.
+-- The engine delete alone takes longer than the entire satellite slice.
 CREATE OR REPLACE FUNCTION public.e2e73_slow_retirement() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     statement_ms int := (SELECT setting::int FROM pg_settings WHERE name='statement_timeout');
     transaction_ms int := (SELECT setting::int FROM pg_settings WHERE name='transaction_timeout');
+    lock_ms int := (SELECT setting::int FROM pg_settings WHERE name='lock_timeout');
 BEGIN
-    IF statement_ms NOT BETWEEN 1 AND 14000
-        OR transaction_ms NOT BETWEEN statement_ms+1 AND 14500 THEN
-        RAISE EXCEPTION 'TEST FAILED: unexpected satellite deadlines: % ms, % ms', statement_ms, transaction_ms;
+    IF statement_ms <> 0 OR transaction_ms <> 0 OR lock_ms NOT BETWEEN 1 AND 1500 THEN
+        RAISE EXCEPTION 'TEST FAILED: unexpected satellite deadlines: statement %, transaction %, lock %',
+            statement_ms, transaction_ms, lock_ms;
     END IF;
-    PERFORM pg_sleep(5.2);
+    PERFORM pg_sleep(15.5);
     RETURN OLD;
 END $$;
 DO $$
@@ -316,6 +329,21 @@ BEGIN
 END $$;
 SELECT dblink_exec('_e2e73_reader', 'ROLLBACK');
 SELECT dblink_disconnect('_e2e73_reader');
+DO $$
+DECLARE
+    target text := (SELECT engine_id FROM _e2e73_ids WHERE scenario='completed');
+    queued boolean;
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        EXECUTE format('SELECT EXISTS (SELECT FROM %I.orchestrator_queue WHERE instance_id=$1)',
+            df.duroxide_schema()) INTO queued USING target;
+        EXIT WHEN NOT queued;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF queued OR pg_temp.engine_status(target) IS DISTINCT FROM 'Completed' THEN
+        RAISE EXCEPTION 'TEST FAILED: satellite timer cleanup did not commit before history deletion';
+    END IF;
+END $$;
 SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids
 WHERE origin = '_e2e73_origin' AND scenario IN ('completed', 'failed', 'cancelled');
 DROP FUNCTION public.e2e73_slow_retirement() CASCADE;

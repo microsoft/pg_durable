@@ -2053,10 +2053,11 @@ The default worker is the `postgres` superuser. Alternatively, provision a
 including HTTP access, are database-local. A satellite admin granted `with_grant => true` can read
 `df.metrics()` totals for **all** users and origins in the shared engine.
 
-Dropping a satellite removes its local metadata. Identity validation and metadata
-access share short transactions; **normal DROP does not wait for arbitrary
-SQL/HTTP activities**. Fresh OID/UUID checks after resource waits and immediately
-before dispatch reject stale queued work, including explicit remote SQL targets.
+Dropping a satellite removes its local metadata. **Normal DROP does not wait
+for arbitrary SQL/HTTP activities**, but can wait for retention to finish
+deleting a workflow's history. Fresh OID/UUID checks after resource waits
+and immediately before dispatch reject stale queued work, including explicit
+remote SQL targets.
 Admission is not atomic with DROP: a last-check-to-send race remains, and already
 dispatched effects can finish after normal or forced removal. Engine
 cleanup is eventual on reconciliation; an unreachable origin is not treated as
@@ -2617,9 +2618,12 @@ in SQL before their bounded page is loaded into memory.
 The worker also discovers satellite installations from their submissions,
 even when the first workflow is cancelled before an activity starts.
 
-Metadata queries have server-side deadlines and satellite operations have a
-15-second overall deadline. The candidate limit bounds materialized rows, not
-every row PostgreSQL might examine when determining the newest retained set.
+Metadata queries have server-side deadlines. A satellite retention slice
+allows 15 seconds for connection setup, candidate selection, timer cleanup
+and readiness checks. Once a history delete starts, the worker finishes that
+tree before rotating to the next origin, even if this takes longer. The
+candidate limit bounds materialized rows, not every row PostgreSQL might
+examine when determining the newest retained set.
 Satellite retention skips locked or changed rows and applies the same
 workflow and timer checks as control retention. Slow or unavailable
 origins are deferred without being presumed removed.
@@ -2660,8 +2664,8 @@ The worker saves a cutoff only for a role that reaches 10,000 eligible
 instances. If more than 4,096 roles reach that limit, or ranking times out,
 the worker checks only age for that database until the next scan. This
 also applies if a satellite's activity lookup times out or returns more
-than 100,000 active roots. When ranking finished workflows, the worker
-does not count a timer left behind by an early signal as active work.
+than 100,000 active roots. An unused timer on a finished workflow does
+not count as active work when setting the cutoffs, even if it is due.
 
 Notes:
 
@@ -2670,30 +2674,36 @@ Notes:
   used, because it is user-writable and would let a low-privilege user influence
   what is removed.
 - In control and satellite databases, retention skips locked instances and
-  checks each workflow and its descendants together. A running execution, queued
-  work or an outstanding dispatch token defers that tree, not its peers.
-  An unused timer more than three minutes from dispatch is an exception:
-  the worker can remove it with a finished tree if it can lock the timer
-  without waiting. It rechecks dispatch tokens before deletion and does
-  not take the dispatcher's advisory locks.
-- Control retention deletes engine records and `df` rows in one transaction.
-  A failed batch rolls back and is retried in smaller pages. The worker
-  allows up to a minute to delete a single tree's engine history without
-  extending lock waits. Each page has a 90-second transaction timeout.
-  A failure on an individual tree defers it until the next scan.
-- The checks do not prevent new messages after the last check. A late
-  acknowledgement for an already finished workflow can leave an engine
-  execution marked `Running` with no instance, history or `df` row. This
-  does not rerun the workflow's SQL. The orphan scan cannot find an
+  checks each workflow and its descendants together. A running execution,
+  queued work other than timers, or an outstanding dispatch token defers
+  that tree, not its peers.
+- A finished workflow can leave unused timers, for example when a signal
+  arrives before its timeout. The worker removes unclaimed timers in a
+  short transaction, even if they are already due. It leaves claimed timers
+  alone and defers their trees. This cleanup stays committed even if the
+  subsequent history deletion fails.
+- The worker rechecks all queues and dispatch tokens before deleting history.
+  In control it skips instances locked or changed since timer cleanup and
+  deletes engine history and `df` rows in one transaction. A failed batch
+  rolls back and is retried in smaller pages.
+- In a satellite, the worker locks the selected row only if it has not
+  changed. It holds that lock through timer cleanup and history deletion
+  in control, then deletes the satellite's `df` rows. The two databases
+  commit separately. If the satellite delete fails, `df` rows can remain
+  without engine history until a later pass succeeds.
+- Deleting a single tree's engine history has no statement timeout,
+  so a very large history can take a long time to remove without
+  starting over on each pass. Lock waits remain limited to 1.5 seconds.
+- A new engine message can arrive after the last check. Its acknowledgement
+  may wait for the same instance's deletion to finish. If both dispatchers
+  are waiting, other workflows can be delayed. A late acknowledgement
+  for a finished workflow can also leave an engine execution marked
+  `Running` with no instance, history or `df` row. This does not
+  rerun the workflow's SQL. The orphan scan cannot find an
   execution without an instance. If the root's submission record still
   exists, it can continue to count against the retained quota.
-- For satellites, the two stores are in different databases. The worker
-  sets timeouts for the engine delete and both transactions based on the
-  time left in the 15-second slice. It deletes engine records first; if the
-  satellite delete fails, `df` rows can remain without their engine records
-  until a later pass succeeds.
-- Reconciliation is best-effort: if a pass fails it is logged and retried on the
-  next interval; it never stops workflow execution.
+- Reconciliation is best-effort: the worker logs failures and retries on
+  later passes.
 - If you need to retain terminal history beyond these limits (e.g. for auditing),
   copy the rows you care about into your own table before they age out.
 

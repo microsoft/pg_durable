@@ -24,9 +24,13 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 - **Control database retention:** Reconciliation skips locked instances and
   deletes engine history and `df` rows in the same transaction. A failed
   metadata delete no longer leaves an instance without its engine history.
-  Queued work or a claimed timer defers only the affected workflow tree.
+  The worker removes unused timers first. Queued work or a claimed timer
+  defers only the affected workflow tree. A single tree's history can
+  take longer than the batch timeout to delete without restarting each pass.
 - **Satellite retention:** The worker skips locked instances before deleting
   engine history and preserves local metadata for queued starts and cancellations.
+  It removes unused timers separately and lets a history delete finish even
+  when it takes longer than the satellite's maintenance slice.
 - **Retention limits:** The worker keeps up to 10,000 terminal instances per
   submitting role, then the newest 100,000 survivors per database. It computes
   the cutoffs once per scan, excluding active and queued work, and can still

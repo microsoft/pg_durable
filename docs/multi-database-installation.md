@@ -204,7 +204,7 @@ role has the necessary PostgreSQL privileges. Preflight timeouts and isolation
 settings are transaction-local and do not alter business SQL settings.
 
 Graph visibility probes, graph loads, node/instance status writes, retention and
-reconciliation each validate identity and access metadata in the **same short
+reconciliation each validate identity and access metadata in the **same
 transaction on one connection**. Locks cover the actual metadata operation.
 Identity is read after any lock wait, using a fresh READ COMMITTED snapshot.
 Before reading satellite metadata, a catalog-only statement attests its ordinary,
@@ -214,9 +214,11 @@ are followed by a separate catalog recheck of the exact extension/namespace/tabl
 OIDs and owner before the UUID query is prepared. The identity read also uses
 `ONLY`, excluding inherited rows. A missing or counterfeit relation is never
 queried to decide whether it is trusted.
-No metadata transaction spans visibility-poll sleeps, engine RPCs, user SQL, or
-HTTP transfer. Ordinary PostgreSQL lock conflicts can still fail with a bounded
-metadata timeout; the separate idle-guard/client-side lock cycle is removed.
+No metadata transaction spans visibility-poll sleeps, user SQL, or HTTP
+transfer. Satellite retention holds the selected row and installation locks
+while deleting its history in control. Ordinary PostgreSQL lock conflicts
+can still fail with a bounded metadata timeout; the separate idle-guard/client-side
+lock cycle is removed.
 
 HTTP and multipart privilege checks, endpoint servers and secret mappings resolve
 in the trusted origin, never the SQL target or a database supplied in HTTP JSON.
@@ -287,10 +289,11 @@ satellite-retention, satellite-engine and registration-cleanup scans so an
 exhausted scan is not restarted on every continuation. Satellite retention takes
 one bounded page per origin, rotates to peers, and resumes saved per-origin
 cursors on subsequent rounds. If a deadline expires before candidate processing,
-the worker gives age-only cleanup one more slice. If it interrupts a deletion,
-the worker retries that candidate with the saved cutoff before skipping a
-persistently stalled row. An exhausted origin waits for the next scheduled
-cycle; a replacement installation UUID has its own independent cursor state.
+the worker gives age-only cleanup one more slice. If the deadline interrupts
+row locking, timer cleanup or readiness checks, the worker retries that
+candidate once with the saved cutoff before moving on. An exhausted origin
+waits for the next scheduled cycle; a replacement installation UUID has its
+own independent cursor state.
 
 Once per scan, the worker finds the cutoff for each role's newest 10,000
 terminal instances, then the cutoff for the newest 100,000 survivors in
@@ -316,12 +319,20 @@ roots need to be excluded. These limits bound the lists returned to the
 worker, not the rows or roles PostgreSQL examines. The log identifies the
 affected database. An unreachable origin is never proof of removal.
 
-The worker can remove an unused timer more than three minutes from dispatch
-with its finished workflow. The engine delete times out one second before
-the end of the satellite's 15-second slice. The origin and engine transactions
-both have timeouts half a second before that same slice ends. If too little
-time remains, the worker defers the delete. Transaction timeouts do not
-cover the final wait for a durable commit.
+The 15-second satellite slice covers routing, selection and preparation of
+each candidate. The worker locks the unchanged satellite row, then commits
+the removal of unused timers in a short control transaction. It rechecks
+the workflow tree in a fresh transaction. Any remaining queue entry,
+including a timer held by a dispatcher, defers that tree.
+
+Once deletion starts, the worker lets it finish even if the slice expires.
+It commits the engine delete first and then the satellite metadata delete,
+holding the satellite row lock across both. If that takes the rest of the
+slice, the next candidate starts in a fresh slice with its retry still
+available. A large history can delay the next maintenance slice or a
+conflicting `DROP`. The engine delete has no statement timeout, but lock
+waits remain bounded. If the satellite commit fails, a later pass can
+remove its remaining metadata.
 
 Legacy Failed candidates exclude `pgdf-` roots and children in SQL and use keyset
 pages before materialization. Registration cleanup separately scans even origins
