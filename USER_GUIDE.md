@@ -2611,7 +2611,7 @@ Those instances keep their engine records and `df` rows and are revisited on a
 later scan, without blocking cleanup of later eligible instances.
 Once a scan begins, unfinished pages continue after a 100 ms yield rather than
 waiting for another `reconcile_interval`. Each slice visits one registered origin
-for at most one 500-candidate page, then other origins get a turn before a busy
+for at most one 1,000-candidate page, then other origins get a turn before a busy
 origin resumes. Only age-expired or excess-over-10,000 rows consume the retention
 candidate budget. Legacy orphan candidates exclude satellite roots and children
 in SQL before their bounded page is loaded into memory.
@@ -2620,8 +2620,8 @@ even when the first workflow is cancelled before an activity starts.
 
 Metadata queries have server-side deadlines. A satellite retention slice
 allows 15 seconds for connection setup, candidate selection, timer cleanup
-and readiness checks. Once a history delete starts, the worker finishes that
-tree before rotating to the next origin, even if this takes longer. The
+and readiness checks. Once a history delete starts, the worker finishes it
+before rotating to the next origin, even if this takes longer. The
 candidate limit bounds materialized rows, not every row PostgreSQL might
 examine when determining the newest retained set.
 Satellite retention skips locked or changed rows and applies the same
@@ -2676,13 +2676,14 @@ Notes:
   In control it skips instances locked or changed since timer cleanup and
   deletes engine history and `df` rows in one transaction. A failed batch
   rolls back and is retried in smaller pages.
-- In a satellite, the worker locks the selected row only if it has not
-  changed. A full timer batch releases the row for a later slice. Otherwise
-  the worker holds the row through the engine delete in control, then
-  deletes the satellite's `df` rows. If the satellite delete fails, `df`
-  rows can remain without engine history until a later pass succeeds.
+- In a satellite, the worker locks the rows in a page that have not changed
+  and holds them through the engine delete in control. It then deletes the
+  satellite's `df` rows. A failed page is retried in smaller pages here too.
+  If the satellite delete fails after the engine delete, that page's `df`
+  rows can remain without engine history until a later slice or scan
+  removes them.
 - History deletion uses the existing Duroxide pool. The engine delete keeps
-  its five-second statement timeout whenever a control page has multiple
+  its five-second statement timeout whenever a page has multiple
   candidates, even if only one is ready. With just one candidate, a large
   history can take as long as needed without holding up signals to other
   candidates. Lock waits remain limited to 1.5 seconds.

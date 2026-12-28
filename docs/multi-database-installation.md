@@ -215,8 +215,8 @@ OIDs and owner before the UUID query is prepared. The identity read also uses
 `ONLY`, excluding inherited rows. A missing or counterfeit relation is never
 queried to decide whether it is trusted.
 No metadata transaction spans visibility-poll sleeps, user SQL, or HTTP
-transfer. Satellite retention holds the selected row and installation locks
-while deleting its history in control. Ordinary PostgreSQL lock conflicts
+transfer. Satellite retention holds the page's row and installation locks
+while deleting history in control. Ordinary PostgreSQL lock conflicts
 can still fail with a bounded metadata timeout; the separate idle-guard/client-side
 lock cycle is removed.
 
@@ -292,27 +292,30 @@ cursors on subsequent rounds. Origins that finish or cannot make progress stay e
 for the entire maintenance cycle, including while other scans continue. They are
 eligible again at the next scheduled cycle; a replacement installation UUID has
 its own independent cursor state. Satellite queries filter age/max-keep eligibility before
-the 500-row candidate limit and retain at most the newest 10,000 IDs instead
+the 1,000-row candidate limit and retain at most the newest 10,000 IDs instead
 of ranking the entire terminal population. This bounds result size, not
 the number of rows PostgreSQL examines. An unreachable origin is never
 proof of removal.
 
 The 15-second satellite slice covers routing, selection and preparation of
-each candidate. The worker locks the unchanged satellite row, then commits
-the removal of up to 10,000 unused timers in a short control transaction.
-A full batch releases the row and schedules another slice at that candidate,
-even if it was the first one. Before deleting history, the worker rechecks
-the tree in a fresh provider transaction. Any remaining queue entry,
-including a timer held by a dispatcher, defers that tree.
+one page of up to 1,000 candidates. The worker locks the page's unchanged
+satellite rows, then commits the removal of up to 10,000 unused timers in a
+short control transaction. A full batch schedules another slice for the same
+page. Before deleting history, the worker rechecks every tree in the page in
+a fresh provider transaction. Any remaining queue entry, including a timer
+held by a dispatcher, defers that tree but not the others.
 
 Once deletion starts, the worker lets it finish even if the slice expires.
 It commits the engine delete first and then the satellite metadata delete,
-holding the satellite row lock across both. A large history can therefore
-delay the next maintenance slice or a conflicting `DROP`. The engine delete
-uses the existing provider pool, leaving management connections available
-for graph admission and status writes. It has no statement timeout, but
-lock waits remain bounded. If the satellite commit fails, a later pass
-can remove its remaining metadata.
+holding the satellite row locks across both. The engine delete uses the
+existing provider pool, leaving management connections available for graph
+admission and status writes. As in control, a page with several candidates
+keeps the five-second statement timeout. If the page fails, the next slice
+retries it with half as many, until a large or failing tree is on its own.
+The delete of a single candidate has no statement timeout, but lock waits
+remain bounded. A large history can therefore delay the next maintenance
+slice or a conflicting `DROP`. If the satellite commit fails, that page's
+rows remain without engine history until a later slice or scan removes them.
 
 Legacy Failed candidates exclude `pgdf-` roots and children in SQL and use keyset
 pages before materialization. Registration cleanup separately scans even origins
@@ -346,8 +349,8 @@ Dropping a satellite removes its local metadata, leaving control and peer
 installations intact. **pg_durable's own DROP protection covers its metadata
 transactions, not arbitrary SQL/HTTP activities.** Most of them are short.
 Retention is the exception: it keeps its satellite transaction open while it
-deletes a workflow's history in control. That has no time limit, so a large
-history can delay a conflicting `DROP`. Ordinary PostgreSQL locks held by
+deletes history in control. Deleting a single workflow has no time limit, so
+a large history can delay a conflicting `DROP`. Ordinary PostgreSQL locks held by
 caller transactions or user SQL can also delay DDL. This deliberately replaces
 the initial multi-database patch's activity-long guards. There is no DDL hook,
 automatic drain, or new administrative quiesce API.
