@@ -33,6 +33,11 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   message no longer describe a reserved listener connection. The guide
   distinguishes connection limits from shared activity slots and notes
   that the worker refuses to start with a provider pool of one.
+- **Shutdown during worker startup:** A fast shutdown that arrived while the
+  background worker was starting up could wait up to 30 seconds for the
+  provider's connection attempts, or 5 seconds for each of the worker's own
+  queries, before the server finished stopping. The worker now abandons that
+  work as soon as shutdown is requested.
 
 ### Security
 
