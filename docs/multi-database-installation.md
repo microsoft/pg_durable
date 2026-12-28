@@ -295,6 +295,13 @@ of ranking the entire terminal population. This bounds result size, not a
 guarantee of constant server work: catalog/metadata queries and origin operations
 still have deadlines. An unreachable origin is never proof of removal.
 
+The worker can remove an unused timer more than three minutes from dispatch
+with its finished workflow. The engine delete times out one second before
+the end of the satellite's 15-second slice. The origin and engine transactions
+both have timeouts half a second before that same slice ends. If too little
+time remains, the worker defers the delete. Transaction timeouts do not
+cover the final wait for a durable commit.
+
 Legacy Failed candidates exclude `pgdf-` roots and children in SQL and use keyset
 pages before materialization. Registration cleanup separately scans even origins
 with no remaining engine roots. After catalog-confirmed removal/replacement it
