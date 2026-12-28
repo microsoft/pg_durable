@@ -2636,7 +2636,8 @@ const TIMER_CLEANUP_BATCH: u32 = 10_000;
 
 fn ready_engine_trees(schema: &str, ignore_timers: bool) -> String {
     // A queued child need not have an instance yet. Both child ID formats
-    // carry the root before the first `::`.
+    // carry the root before the first `::`. Join the busy IDs: PostgreSQL can
+    // rescan long queues for every tree member to check a correlated EXISTS.
     format!(
         "WITH RECURSIVE trees(root, id) AS (
              SELECT d.id, d.id FROM pg_catalog.unnest($1::pg_catalog.text[]) AS d(id)
@@ -2658,9 +2659,10 @@ fn ready_engine_trees(schema: &str, ignore_timers: bool) -> String {
              LEFT JOIN {schema}.instances i ON i.instance_id OPERATOR(pg_catalog.=) t.id
              LEFT JOIN {schema}.executions e ON e.instance_id OPERATOR(pg_catalog.=) t.id
                   AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+             LEFT JOIN (SELECT DISTINCT id FROM busy) b ON b.id OPERATOR(pg_catalog.=) t.id
              GROUP BY t.root
              HAVING pg_catalog.bool_and(
-                 NOT EXISTS (SELECT FROM busy b WHERE b.id OPERATOR(pg_catalog.=) t.id)
+                 b.id IS NULL
                  AND (t.id OPERATOR(pg_catalog.<>) t.root OR i.parent_instance_id IS NULL)
                  AND (i.instance_id IS NULL OR COALESCE(
                      e.status OPERATOR(pg_catalog.=) ANY(ARRAY['Completed', 'Failed']), false)))
@@ -2670,6 +2672,8 @@ fn ready_engine_trees(schema: &str, ignore_timers: bool) -> String {
 
 // A prefix can reveal busy work but cannot prove tree membership. A missing
 // parent can hide a running descendant from the recursive readiness check.
+// Look up the members by index. If the queue has no statistics, a join can
+// compare every queued row with every member.
 async fn delete_unused_timers(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schema: &str,
@@ -2679,9 +2683,9 @@ async fn delete_unused_timers(
     let deleted = sqlx::query(&format!(
         "{trees}, timers AS (
              SELECT q.id FROM {schema}.orchestrator_queue q
-             JOIN trees t ON t.id OPERATOR(pg_catalog.=) q.instance_id
-             JOIN ready r ON r.root OPERATOR(pg_catalog.=) t.root
-             WHERE q.lock_token IS NULL AND {TIMER_FIRED}
+             WHERE q.instance_id OPERATOR(pg_catalog.=) ANY(ARRAY(
+                 SELECT t.id FROM trees t JOIN ready r ON r.root OPERATOR(pg_catalog.=) t.root))
+               AND q.lock_token IS NULL AND {TIMER_FIRED}
              LIMIT $2
              FOR UPDATE OF q SKIP LOCKED
          )
@@ -3694,6 +3698,63 @@ mod tests {
                 assert_eq!(remaining,0,"the last slice must run to completion");
                 observer.close().await.unwrap();
                 store.cleanup_schema().await.unwrap();
+            }).await;
+        });
+    }
+
+    #[pg_test]
+    fn control_retention_retires_large_trees_beside_long_queues() {
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let database = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        let test_admin = admin.clone();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            crate::origin::with_metadata_test_database(&admin, &database, move |database| async move {
+                let options = sqlx::postgres::PgConnectOptions::from_str(&postgres_connection_string())
+                    .unwrap().username(&test_admin).database(&database);
+                let url = sqlx::ConnectOptions::to_url_lossy(&options);
+                let mut config = crate::types::backend_provider_config(url.as_str(), "retention_engine");
+                config.migration_policy = duroxide_pg::MigrationPolicy::ApplyAll;
+                let store = PostgresProvider::new_with_config(config).await.unwrap();
+                let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2)
+                    .connect_with(options).await.unwrap();
+                // Comparing every timer with every member takes well over the
+                // five-second statement limit. Skip ANALYZE: after a burst of
+                // starts, PostgreSQL plans these queries without statistics
+                // and goes by row sizes. With these, PostgreSQL 17 does compare
+                // them all given a correlated EXISTS or a plain timer join.
+                sqlx::raw_sql(
+                    "SET CONSTRAINTS ALL DEFERRED;
+                     INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
+                     VALUES ('00000001','00000001',current_user::regrole,'completed',now()-interval '60 days',now()-interval '60 days');
+                     INSERT INTO df.nodes(id,instance_id,node_type,query,status,submitted_by)
+                     VALUES ('00000001','00000001','SQL','SELECT 1','completed',current_user::regrole);
+                     INSERT INTO retention_engine.instances(instance_id,orchestration_name,parent_instance_id,created_at,updated_at)
+                     SELECT lpad(to_hex(n),8,'0'),'retention-test',NULL,now(),now() FROM generate_series(1,50001) n
+                     UNION ALL
+                     SELECT '00000001::1::' || lpad(to_hex(n),8,'0'),'retention-test','00000001',now(),now()
+                     FROM generate_series(1,2000) n;
+                     INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at)
+                     SELECT instance_id,1,CASE WHEN instance_id LIKE '00000001%' THEN 'Completed' ELSE 'Running' END,now()
+                     FROM retention_engine.instances;
+                     INSERT INTO retention_engine.orchestrator_queue(instance_id,work_item,visible_at,created_at)
+                     SELECT instance_id,'{\"TimerFired\":{\"instance\":\"' || instance_id || '\",\"execution_id\":1,\"id\":2,\"fire_at_ms\":4102444800000}}',
+                         now()+interval '1 day',now()
+                     FROM retention_engine.executions WHERE status='Running';"
+                ).execute(&pool).await.unwrap();
+                let mut cursor = None;
+                let stats = retire_control_instances(&pool,store.pool(),"retention_engine",30,&mut cursor).await.unwrap();
+                assert_eq!(stats.deleted_ids,["00000001"]);
+                let remaining: (i64, i64) = sqlx::query_as(
+                    "SELECT (SELECT count(*) FROM retention_engine.instances),
+                            (SELECT count(*) FROM retention_engine.orchestrator_queue)"
+                ).fetch_one(&pool).await.unwrap();
+                assert_eq!(remaining,(50_000,50_000),"only the finished tree must go");
+                store.cleanup_schema().await.unwrap();
+                pool.close().await;
             }).await;
         });
     }
