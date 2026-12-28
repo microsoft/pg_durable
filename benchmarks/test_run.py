@@ -169,12 +169,12 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(json.loads((self.output / "results.json").read_text())["status"], "failed")
 
     def test_cancellation_failure_still_removes_schema(self):
-        with patch("run.psql", side_effect=["{}", "", RuntimeError("cancel failed"), ""]) as database:
+        with patch("run.psql", side_effect=["{}", "", '["id"]', RuntimeError("cancel failed"), "[]", ""]) as database:
             with patch("run.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "version", "")):
                 with patch("run.run_pgbench", side_effect=RuntimeError("workload failed")), redirect_stdout(io.StringIO()):
                     with self.assertRaisesRegex(RuntimeError, "cancel failed"):
                         benchmark(self.args)
-            self.assertIn("df.cancel", database.call_args_list[-2].args[0])
+            self.assertIn("df.cancel", database.call_args_list[-3].args[0])
             self.assertIn("DROP SCHEMA", database.call_args.args[0])
         report = json.loads((self.output / "results.json").read_text())
         self.assertEqual(report["status"], "failed")
@@ -197,21 +197,21 @@ class CleanupTests(unittest.TestCase):
                 benchmark(self.args)
         self.assertIn("could not connect to server", json.loads((self.output / "results.json").read_text())["error"])
 
-    def test_cancel_checks_returned_failures_and_remaining_instances(self):
-        for responses, remaining in (
-            ([{"id": "failed", "result": "Failed to cancel: unavailable"}], []),
-            ([{"id": "active", "result": "Instance active cancelled: Benchmark stopped"}], ["active"]),
-        ):
-            with self.subTest(responses=responses), patch("run.psql", side_effect=[json.dumps(responses), json.dumps(remaining)]):
-                with self.assertRaisesRegex(RuntimeError, "cancellation failed"):
-                    cancel_instances({"run_label": "this-run"})
+    def test_cancel_continues_after_sql_errors_and_reports_legacy_failures(self):
+        responses = ['["failed", "legacy", "done"]', RuntimeError("lock timeout"),
+                     "Failed to cancel: unavailable", "cancelled", '["still-active"]']
+        with patch("run.psql", side_effect=responses) as database:
+            with self.assertRaisesRegex(RuntimeError, "lock timeout.*unavailable.*still-active"):
+                cancel_instances({"run_label": "this-run"})
+        self.assertEqual([c.args[1]["cancel_id"] for c in database.call_args_list[1:-1]],
+                         ["failed", "legacy", "done"])
 
     def test_successful_cancellation_checks_only_this_runs_instances(self):
-        with patch("run.psql", side_effect=['[{"id":"done","result":"Instance done cancelled: Benchmark stopped"}]', "[]"]) as database:
+        with patch("run.psql", side_effect=['["done"]', "Instance done cancelled: Benchmark stopped", "[]"]) as database:
             cancel_instances({"run_label": "this-run"})
         for call in database.call_args_list:
             self.assertIn("WHERE label = :'run_label'", call.args[0])
-            self.assertEqual(call.args[1], {"run_label": "this-run"})
+            self.assertEqual(call.args[1]["run_label"], "this-run")
 
     def test_sigterm_records_run_identity_and_runs_cleanup(self):
         probe = """
@@ -229,12 +229,13 @@ def interrupt(args, *unused):
     print('run_id=' + report['run_id'], flush=True)
     os.kill(os.getpid(), signal.SIGTERM)
 
+active = iter(['["id"]', '[]'])
 def database(query, variables):
     if 'df.cancel' in query:
         print('cancelled', flush=True)
         return '[]'
     if 'json_agg(id)' in query:
-        return '[]'
+        return next(active)
     if 'DROP SCHEMA' in query:
         print('dropped', flush=True)
     return '{}'
