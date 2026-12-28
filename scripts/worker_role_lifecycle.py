@@ -170,11 +170,16 @@ def exercise_worker_lock_waits(cluster: Cluster) -> None:
                  "WHERE locktype='advisory' AND classid=8231 AND objid=1 AND granted);")
         with table_lock(cluster, relation):
             # Keep the SQL activity running throughout a blocked heartbeat.
-            if relation != "df._worker_epoch":
+            if relation == "df._worker_epoch":
+                last_beat = cluster.sql("SELECT last_seen_at FROM df._worker_epoch;")
+                wait_for_log(cluster, "heartbeat failed; keeping runtime", cluster.log.stat().st_size)
+            else:
                 cluster.sql("UPDATE public.worker_lock_gate SET release_sql=true;")
-            assert_write_blocked(cluster, relation, application)
+                assert_write_blocked(cluster, relation, application)
         cluster.sql("UPDATE public.worker_lock_gate SET release_sql=true;")
         wait_for(cluster, f"SELECT df.status({literal(instance)})='completed';")
+        if relation == "df._worker_epoch":
+            wait_for(cluster, f"SELECT last_seen_at > {literal(last_beat)} FROM df._worker_epoch;")
         require_equal(epoch(cluster), previous_epoch)
         require_equal(cluster.sql(
             "SELECT count(*) > 0 AND bool_and(status='completed') FROM df.nodes "
@@ -338,6 +343,42 @@ def exercise(cluster, pg_major):
         cluster.sql(f"ALTER ROLE {WORKER_ROLE} IN DATABASE postgres RESET ALL;")
         cluster.sql(f"REVOKE worker_role_decoy FROM {WORKER_ROLE}; DROP ROLE worker_role_decoy;")
         print("PASS: worker startup options override hostile role/database defaults", flush=True)
+
+        previous = epoch(cluster)
+        mark = cluster.log.stat().st_size
+        cluster.sql(f"REVOKE USAGE ON SCHEMA df FROM {WORKER_ROLE};")
+        try:
+            wait_for_log(cluster, "epoch sentinel unavailable", mark)
+            wait_for_log(cluster, "requires USAGE on schema df", mark)
+            instance = cluster.sql("SELECT df.start('SELECT 1');", role="df_e2e_user")
+            require_equal(cluster.sql(f"SELECT df.status({literal(instance)})"), "pending")
+        finally:
+            cluster.sql(f"GRANT USAGE ON SCHEMA df TO {WORKER_ROLE};")
+        cluster.wait_for_new_epoch(previous)
+        wait_for(cluster, f"SELECT df.status({literal(instance)})='completed'")
+        print("PASS: a lost schema grant stops dispatch until the grant is restored", flush=True)
+
+        for fallback in (False, True):
+            previous = epoch(cluster)
+            if fallback:
+                cluster.sql("""
+                    CREATE FUNCTION public.reject_test_epoch() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'test sentinel insert failure'; END $$;
+                    CREATE TRIGGER reject_test_epoch BEFORE INSERT ON df._worker_epoch
+                        FOR EACH ROW EXECUTE FUNCTION public.reject_test_epoch();
+                """)
+                cluster.stop()
+                mark = cluster.log.stat().st_size
+                cluster.start()
+                wait_for_log(cluster, "monitoring extension OID", mark)
+                cluster.sql("DROP TRIGGER reject_test_epoch ON df._worker_epoch; "
+                            "DROP FUNCTION public.reject_test_epoch()")
+            mark = cluster.log.stat().st_size
+            cluster.sql(f"ALTER ROLE {WORKER_ROLE} NOBYPASSRLS;")
+            wait_for_log(cluster, "worker identity is no longer usable", mark)
+            cluster.sql(f"ALTER ROLE {WORKER_ROLE} BYPASSRLS;")
+            cluster.wait_for_new_epoch(previous)
+            print(f"PASS: heartbeat detects lost worker identity (OID fallback: {fallback})", flush=True)
 
         for setup, repair, message in (
             (f"ALTER ROLE {WORKER_ROLE} NOLOGIN;",
