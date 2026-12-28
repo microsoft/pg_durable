@@ -2620,9 +2620,9 @@ even when the first workflow is cancelled before an activity starts.
 Metadata queries have server-side deadlines and satellite operations have a
 15-second overall deadline. The candidate limit bounds materialized rows, not
 every row PostgreSQL might examine when determining the newest retained set.
-Satellite retention skips locked or changed rows and, like control retention,
-waits for the engine tree and queues to drain. Slow or unavailable origins
-are deferred without being presumed removed.
+Satellite retention skips locked or changed rows and applies the same
+workflow and timer checks as control retention. Slow or unavailable
+origins are deferred without being presumed removed.
 Confirmed removed/replaced registrations are eventually deleted only when no
 matching engine instances, executions, history, queues or locks remain. Concurrent
 activity registration is serialized with that deletion.
@@ -2660,8 +2660,8 @@ The worker saves a cutoff only for a role that reaches 10,000 eligible
 instances. If more than 4,096 roles reach that limit, or ranking times out,
 the worker checks only age for that database until the next scan. This
 also applies if a satellite's activity lookup times out or returns more
-than 100,000 active roots. A timer left behind when a signal arrives
-before its timeout does not count as active work on a finished workflow.
+than 100,000 active roots. When ranking finished workflows, the worker
+does not count a timer left behind by an early signal as active work.
 
 Notes:
 
@@ -2669,17 +2669,27 @@ Notes:
   `completed`), otherwise from `created_at`. `updated_at` is intentionally **not**
   used, because it is user-writable and would let a low-privilege user influence
   what is removed.
-- In the control database, retention skips locked instances until a later pass.
-  It waits for every known execution in the tree to finish and for queued
-  work and dispatch locks to clear. A delayed timer can therefore postpone
-  removal. Each transaction takes at most 64 dispatch advisory locks, or
-  `max_locks_per_transaction` if lower. A tree larger than that budget is
-  checked on its own without those advisory locks, so the checks cannot
-  exclude a simultaneous dispatch. The worker deletes engine records and
-  `df` rows in one transaction.
-  A failed batch rolls back and is retried in smaller pages; an individual
-  failure is deferred until the next scan. For satellites, the two stores are in
-  different databases. The worker deletes engine records first; if the
+- In control and satellite databases, retention skips locked instances and
+  checks each workflow and its descendants together. A running execution, queued
+  work or an outstanding dispatch token defers that tree, not its peers.
+  An unused timer more than three minutes from dispatch is an exception:
+  the worker can remove it with a finished tree if it can lock the timer
+  without waiting. It rechecks dispatch tokens before deletion and does
+  not take the dispatcher's advisory locks.
+- Control retention deletes engine records and `df` rows in one transaction.
+  A failed batch rolls back and is retried in smaller pages. The worker
+  allows up to a minute to delete a single tree's engine history without
+  extending lock waits. Each page has a 90-second transaction timeout.
+  A failure on an individual tree defers it until the next scan.
+- The checks do not prevent new messages after the last check. A late
+  acknowledgement for an already finished workflow can leave an engine
+  execution marked `Running` with no instance, history or `df` row. This
+  does not rerun the workflow's SQL. The orphan scan cannot find an
+  execution without an instance. If the root's submission record still
+  exists, it can continue to count against the retained quota.
+- For satellites, the two stores are in different databases. The worker
+  sets timeouts for the engine delete and both transactions based on the
+  time left in the 15-second slice. It deletes engine records first; if the
   satellite delete fails, `df` rows can remain without their engine records
   until a later pass succeeds.
 - Reconciliation is best-effort: if a pass fails it is logged and retried on the
