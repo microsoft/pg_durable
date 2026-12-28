@@ -692,7 +692,12 @@ FROM df.list_instances(NULL, 100, 'nightly-report');
 SELECT * FROM df.list_instances(NULL, 50, NULL, '323032362d...');
 ```
 
-> **Pagination note:** `next_cursor` is computed over `df.instances` (the authoritative, RLS-filtered set) independently of the per-row execution-metadata lookup, so it normally advances correctly. In a brief start-up window an instance can exist in `df.instances` before its execution metadata is queryable; such a row is omitted from the current page. Edge case: if *every* row of a non-final page is omitted this way, that page returns zero rows and you cannot read `next_cursor` (it is carried on each row) — retry shortly. A malformed `after_cursor` raises an error; always pass a `next_cursor` value back verbatim.
+Both overloads return `NULL` for `function_name`, `execution_count`, and
+`output` before first dispatch. If the monitoring connection or the engine
+metadata query fails, PostgreSQL emits a warning and returns these fields
+as `NULL` for the whole page, including completed instances. Missing engine
+metadata does not affect the cursor.
+Pass `next_cursor` back verbatim: a malformed `after_cursor` raises an error.
 
 ---
 
@@ -764,14 +769,16 @@ time** and are not stored in `df.nodes.status_details`.
 **Derived statuses.** `skipped` is never written to `df.nodes.status` (it is not a
 member of the `nodes_status_chk` constraint) — it exists only in `inferred_status`:
 
-- `skipped` — a non-terminal node whose nearest terminal ancestor already decided
-  the branch will not run: the untaken arm of a completed `df.if()`, the right side
-  of a failed `df.then()`/`~>`, or the abandoned (still-running) loser of a resolved
-  `df.race()`. A loser that already reached `completed`/`failed` keeps its physical
-  status.
-- `pending` (derived) — a node from an older loop generation that a newer ancestor
-  generation has superseded; it will re-run, so it reads back as `pending` rather
-  than showing the previous iteration's terminal status.
+- `skipped` — the workflow no longer expects work from this node in the
+  current generation. An untaken branch may never have started, while a
+  cancelled step or a race loser may have been interrupted after committing
+  SQL. Current-generation `completed` and `failed` outcomes are preserved.
+  If the instance was cancelled or failed without a final node update, the
+  unfinished node reads `skipped` even without an ancestor decision. For
+  a skip inferred from the instance alone, the ancestor ID is `NULL`.
+- `pending` (derived) — a newer loop generation superseded the stored
+  outcome. If the instance is cancelled or fails before the new iteration
+  reaches this node, it reads `skipped` instead.
 
 `df.explain()` renders the same derived status for each node, so the two views
 always agree.
