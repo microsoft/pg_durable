@@ -137,19 +137,7 @@ where
     if !has_client {
         // Need to create a new client
         let schema = control.schema;
-        let provider = rt.block_on(async {
-            // Limit backend provider to 1 connection — backends need minimal
-            // duroxide access (start/cancel/signal and quota checks).
-            //
-            // SAFETY: Each PostgreSQL backend is a separate process (fork model).
-            // This code runs in a single-threaded tokio runtime with no worker
-            // threads. No concurrent thread can be reading env simultaneously.
-            unsafe {
-                std::env::set_var("DUROXIDE_PG_POOL_MAX", "1");
-            }
-
-            new_backend_provider(&pg_conn_str, schema).await
-        })?;
+        let provider = rt.block_on(new_backend_provider(&pg_conn_str, schema))?;
 
         DUROXIDE_CLIENT.with(|cell| {
             *cell.borrow_mut() = Some(BackendClient {
@@ -415,6 +403,28 @@ pub(crate) fn reserve_submission_id(
     })
 }
 
+/// Admission and accounting cleanup must agree about when a submission's
+/// engine ID is free. Dispatch replaces queued work with state atomically.
+pub(crate) fn no_engine_work_for_submission(schema: &str) -> String {
+    [
+        "instances",
+        "executions",
+        "history",
+        "orchestrator_queue",
+        "worker_queue",
+        "instance_locks",
+    ]
+    .iter()
+    .map(|table| {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM {schema}.{table} AS work
+             WHERE work.instance_id OPERATOR(pg_catalog.=) submission.instance_id)"
+        )
+    })
+    .collect::<Vec<_>>()
+    .join(" AND ")
+}
+
 async fn reserve_submission_transaction(
     pool: &sqlx::PgPool,
     schema: &str,
@@ -430,9 +440,14 @@ async fn reserve_submission_transaction(
         crate::origin::configure_metadata_transaction(&mut tx)
             .await
             .map_err(|e| format!("Failed to configure durable submission: {e}"))?;
+        // A workflow that predates the ledger can still own this ID even
+        // after its submitting transaction rolled back.
+        let no_work = no_engine_work_for_submission(schema);
         sqlx::query_scalar::<_, String>(&format!(
             "INSERT INTO {schema}._submissions (instance_id, origin, submitted_by)
-             VALUES ($1, $2, $3::pg_catalog.int8::pg_catalog.oid)
+             SELECT submission.instance_id, $2, $3::pg_catalog.int8::pg_catalog.oid
+             FROM (VALUES ($1::pg_catalog.text)) AS submission(instance_id)
+             WHERE {no_work}
              ON CONFLICT (instance_id) DO NOTHING RETURNING instance_id"
         ))
         .bind(instance_id)
@@ -635,19 +650,103 @@ pub fn start_in_new_transaction(
     })
 }
 
-/// Cancel a durable function.
-pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<(), String> {
+pub enum CancelOutcome {
+    AlreadyTerminal(String),
+    Completed,
+    Cancelled,
+}
+
+/// Prepare the client before locking the local row. A terminal status
+/// observed under that lock wins even if the row was active at first.
+pub fn cancel_durable_function(
+    instance_id: &str,
+    reason: &str,
+    lock_and_check: impl FnOnce() -> Option<String>,
+) -> Result<CancelOutcome, String> {
     let inst_id = crate::origin::backend_engine_id(instance_id)?;
-    let rsn = reason.to_string();
+    let work_item = serde_json::to_string(&WorkItem::CancelInstance {
+        instance: inst_id.clone(),
+        reason: reason.to_string(),
+    })
+    .map_err(|e| format!("Cannot serialize cancellation: {e}"))?;
 
     with_backend_client(|backend, rt| {
+        if let Some(status) = lock_and_check() {
+            return Ok(CancelOutcome::AlreadyTerminal(status));
+        }
         rt.block_on(async {
-            backend
-                .client
-                .cancel_instance(&inst_id, &rsn)
+            let schema = backend.control.schema;
+            // Limit only the wait for a connection. SQLx cannot roll back a
+            // `BEGIN` dropped before its reply, so the connection would return
+            // to the pool with a transaction open.
+            let mut connection =
+                tokio::time::timeout(CONTROL_LOOKUP_TIMEOUT, backend.provider.pool().acquire())
+                    .await
+                    .map_err(|_| "Cancellation connection timed out".to_string())?
+                    .map_err(|e| format!("Cannot start cancellation: {e}"))?;
+            let mut tx = connection
+                .begin()
                 .await
-                .map_err(|e| format!("Failed to cancel durable function: {e:?}"))?;
-            Ok(())
+                .map_err(|e| format!("Cannot start cancellation: {e}"))?;
+            let result = async {
+                crate::origin::configure_metadata_transaction(&mut tx).await?;
+                // The first dispatch replaces queued work with engine state.
+                // Inspect both in one snapshot, locking a materialized execution
+                // against its final acknowledgement until the enqueue commits.
+                let (status, queued, known): (Option<String>, bool, bool) =
+                    sqlx::query_as(&format!(
+                        "SELECT
+                         (SELECT e.status
+                          FROM {schema}.instances i JOIN {schema}.executions e
+                            ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
+                           AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+                          WHERE i.instance_id OPERATOR(pg_catalog.=) $1
+                          FOR UPDATE OF i, e),
+                         EXISTS (SELECT FROM {schema}.orchestrator_queue q
+                                 WHERE q.instance_id OPERATOR(pg_catalog.=) $1),
+                         EXISTS (SELECT FROM {schema}.instances i
+                                 WHERE i.instance_id OPERATOR(pg_catalog.=) $1)"
+                    ))
+                    .bind(&inst_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                match status.as_deref() {
+                    Some("Completed") => return Ok(CancelOutcome::Completed),
+                    // A cancellation can commit in the engine while the local
+                    // transaction rolls back. A missing engine and queue also
+                    // leave nothing to cancel except the stale local row.
+                    Some("Failed") => return Ok(CancelOutcome::Cancelled),
+                    None if !queued && !known => return Ok(CancelOutcome::Cancelled),
+                    None if !queued => return Err(sqlx::Error::RowNotFound),
+                    _ => {}
+                }
+                // Same provider call as Client::cancel_instance, on the
+                // connection with the transaction-local server deadlines.
+                sqlx::query(&format!(
+                    "SELECT {schema}.enqueue_orchestrator_work(
+                         $1, $2, pg_catalog.clock_timestamp(), NULL, NULL, NULL)"
+                ))
+                .bind(&inst_id)
+                .bind(&work_item)
+                .execute(&mut *tx)
+                .await?;
+                Ok::<_, sqlx::Error>(CancelOutcome::Cancelled)
+            }
+            .await;
+            match result {
+                Ok(outcome) => {
+                    tx.commit()
+                        .await
+                        .map_err(|e| format!("Cannot commit cancellation: {e}"))?;
+                    Ok(outcome)
+                }
+                Err(error) => {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("{error}; cancellation rollback failed: {e}"))?;
+                    Err(error.to_string())
+                }
+            }
         })
     })
 }
@@ -697,6 +796,8 @@ mod tests {
         const ROLLED_BACK: &str = "c4270001";
         const LOCAL_COLLISION: &str = "c4270002";
         const AVAILABLE: &str = "c4270003";
+        const LEGACY_ROOT: &str = "c4270005";
+        const LEGACY_QUEUE: &str = "c4270006";
         let admin = Spi::get_one::<String>("SELECT current_user::text")
             .unwrap()
             .unwrap();
@@ -765,7 +866,26 @@ mod tests {
                 .execute(&mut *caller_tx),
         )
         .unwrap();
-        let mut candidates = [ROLLED_BACK, LOCAL_COLLISION, AVAILABLE].into_iter();
+        rt.block_on(
+            sqlx::query(
+                "INSERT INTO quota_reservation_test.instances(instance_id,orchestration_name,created_at,updated_at)
+                 VALUES ($1,'legacy',now(),now())",
+            ).bind(LEGACY_ROOT).execute(pool),
+        ).unwrap();
+        rt.block_on(
+            sqlx::query(
+                "INSERT INTO quota_reservation_test.orchestrator_queue(instance_id,work_item,created_at,visible_at)
+                 VALUES ($1,'{}',now(),now())",
+            ).bind(LEGACY_QUEUE).execute(pool),
+        ).unwrap();
+        let draws = [
+            ROLLED_BACK,
+            LOCAL_COLLISION,
+            LEGACY_ROOT,
+            LEGACY_QUEUE,
+            AVAILABLE,
+        ];
+        let mut candidates = draws.into_iter();
         let mut reservation = None;
         let mut attempted = Vec::new();
         let id = crate::dsl::pick_id_with_retry(
@@ -799,11 +919,11 @@ mod tests {
                     Ok(false)
                 }
             },
-            3,
+            draws.len(),
         )
         .unwrap();
         assert_eq!(id, AVAILABLE);
-        assert_eq!(attempted, [ROLLED_BACK, LOCAL_COLLISION, AVAILABLE]);
+        assert_eq!(attempted, draws);
         reservation
             .unwrap()
             .enqueue("quota-test", "replacement")
@@ -833,7 +953,7 @@ mod tests {
             let queue_count: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM quota_reservation_test.orchestrator_queue",
             ).fetch_one(pool).await.unwrap();
-            assert_eq!(queue_count, 2);
+            assert_eq!(queue_count, 3);
             let local_count: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM df.instances WHERE id = ANY($1)",
             ).bind(&[ROLLED_BACK, LOCAL_COLLISION, AVAILABLE]).fetch_one(&mut caller).await.unwrap();

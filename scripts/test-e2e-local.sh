@@ -966,7 +966,6 @@ run_http_origin_test() (
         if [ -s "$work_dir/port" ]; then
             export PGDURABLE_TEST_HTTP_PORT
             PGDURABLE_TEST_HTTP_PORT=$(cat "$work_dir/port")
-            export PGDURABLE_TEST_SERVER_LOG="$LOG_FILE"
             export PGDURABLE_TEST_HTTP_COUNTS="$work_dir/requests.json"
             export SSL_CERT_FILE="$work_dir/cert.pem"
             restart_server
@@ -989,6 +988,7 @@ run_test_file() {
     local test_file="$1"
     local test_name
     local output
+    local -x PGDURABLE_TEST_SERVER_LOG="$LOG_FILE"
 
     test_name=$(basename "$test_file" .sql)
 

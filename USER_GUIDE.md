@@ -28,9 +28,10 @@ pg_durable is a PostgreSQL extension that brings durable, fault-tolerant functio
 18. [HTTP Allowed Domains](#http-allowed-domains)
 19. [Instance Limits](#instance-limits)
 20. [Connection Limits](#connection-limits)
-21. [Troubleshooting](#troubleshooting)
-22. [Quick Reference Card](#quick-reference-card)
-23. [Appendix: Test Data Setup](#appendix-test-data-setup)
+21. [Backup and Restore](#backup-and-restore)
+22. [Troubleshooting](#troubleshooting)
+23. [Quick Reference Card](#quick-reference-card)
+24. [Appendix: Test Data Setup](#appendix-test-data-setup)
 
 ---
 
@@ -1879,6 +1880,18 @@ SELECT df.cancel('found_id', 'Stopping cron job');
 
 Cancellation cascades from the parent instance to active loop children. A loop cancelled because it lost a `df.race()` is shown as a terminal `failed` node with a cancellation reason in `df.instance_nodes()` / `df.explain()`; the parent instance can still complete through the winning branch. Cancelling the whole workflow with `df.cancel()` reports the parent instance as `cancelled`.
 
+`df.cancel()` waits for a concurrent status write before deciding whether to
+send the request. If the instance is already `completed`, `failed` or
+`cancelled`, the call reports that status and leaves it unchanged. If the
+engine finished successfully but the instance still looks active, the call
+restores `completed` and returns `Instance <id> had already completed`.
+If `completed_at` was missing, retention starts at the time of the repair,
+not the original completion. Existing installations need
+`ALTER EXTENSION pg_durable UPDATE` to record this timestamp.
+If a cancellation reaches the engine but your transaction rolls back,
+retrying can repair the local status. A failed request raises an SQL error
+instead of returning a failure message.
+
 ---
 
 ## Signals
@@ -1902,7 +1915,7 @@ df.wait_for_signal('signal_name', 3600)  -- 1 hour timeout
 
 ### Sending a Signal
 
-Use `df.signal()` to send a signal to a running instance:
+Use `df.signal()` with the ID returned by `df.start()`:
 
 ```sql
 SELECT df.signal('instance_id', 'signal_name', '{"data": "value"}');
@@ -1912,6 +1925,26 @@ SELECT df.signal('instance_id', 'signal_name', '{"data": "value"}');
 - `instance_id` - The durable function instance ID (required)
 - `signal_name` - Name of the signal (must match what the instance is waiting for)
 - `signal_data` - Optional signal payload text (defaults to `'{}'`). Valid JSON is preserved as JSON; other text is delivered as a JSON string.
+
+### Signal Delivery
+
+**`OK` means the engine accepted the signal, not that a wait received it.**
+If the engine processes a signal before the workflow has subscribed to that
+name, it drops the signal. The event can remain in history, but the engine
+does not buffer it for the next wait. Even a
+[signal node marked `running`](#waiting-on-signals) may not be subscribed yet.
+You can also get `OK` for a completed, failed or cancelled instance.
+
+One signal can satisfy **every subscribed parallel branch** waiting for that
+name. Use different names for independent decisions. Delivery to child
+workflows is best effort. After sending to the root, pg_durable forwards
+the signal only to branches it finds running.
+
+If a missed signal matters, use a timeout and check `timed_out`. For a
+decision that must survive an early callback, store it in a table and check
+the table on timeout. If you resend, limit the number of attempts and
+stop when the workflow moves past the wait. Use a unique name for that
+wait: a duplicate can reach a later wait that reuses the name.
 
 ### Signal Result Format
 
@@ -1936,26 +1969,35 @@ If the signal times out:
 
 ### Example: Order Approval Workflow
 
+An expired wait is not a rejection. Check `timed_out` before reading the
+approver's decision.
+
 ```sql
 SELECT df.start(
-    'SELECT id, total FROM orders WHERE id = 1' |=> 'order'
-    ~> df.wait_for_signal('approval', 86400) |=> 'sig'  -- 24h timeout
+    'SELECT id FROM orders WHERE id = 1' |=> 'order'
+    ~> (df.wait_for_signal('approval', 86400) |=> 'sig')  -- 24h timeout
     ~> df.if(
-        'SELECT NOT ($sig::jsonb->>''timed_out'')::boolean 
-            AND ($sig::jsonb->''data''->>''approved'')::boolean',
-        'UPDATE orders SET status = ''approved'' WHERE id = $order.id',
-        'UPDATE orders SET status = ''rejected'' WHERE id = $order.id'
+        'SELECT ($sig::jsonb->>''timed_out'')::boolean',
+        'UPDATE orders SET status = ''expired'' WHERE id = $order.id',
+        df.if(
+            'SELECT ($sig::jsonb->''data''->>''approved'')::boolean',
+            'UPDATE orders SET status = ''approved'' WHERE id = $order.id',
+            'UPDATE orders SET status = ''rejected'' WHERE id = $order.id'
+        )
     ),
     'order-approval'
 );
 
--- Later, approve the order (using the instance ID returned by df.start)
+-- Once the workflow is waiting, use the ID returned by df.start().
 SELECT df.signal('a1b2c3d4', 'approval', '{"approved": true, "approver": "jane@acme.com"}');
 ```
 
 ### Example: Multi-Party Approval
 
-Wait for multiple approvals using `df.join3()`:
+Use distinct signal names so one approval cannot satisfy all three branches.
+This example treats receipt as approval; send a signal only for a positive
+decision. The waits have no timeout, so a missed signal can block the join
+indefinitely.
 
 ```sql
 SELECT df.start(
@@ -1969,15 +2011,18 @@ SELECT df.start(
     'multi-approval'
 );
 
--- Each approver sends their signal independently
-SELECT df.signal('abc123', 'legal_approval', '{"approved": true}');
-SELECT df.signal('abc123', 'tech_approval', '{"approved": true}');
-SELECT df.signal('abc123', 'mgmt_approval', '{"approved": true}');
+-- Send each approval after its branch has subscribed, using the same instance ID.
+SELECT df.signal('a1b2c3d4', 'legal_approval', '{"approved": true}');
+SELECT df.signal('a1b2c3d4', 'tech_approval', '{"approved": true}');
+SELECT df.signal('a1b2c3d4', 'mgmt_approval', '{"approved": true}');
 ```
 
 ### Example: Webhook Callback Pattern
 
-Start a job and wait for external callback:
+A timeout means the wait received no matching signal before its timer fired.
+The callback may have arrived early, with `df.signal()` returning `OK`
+even though the engine dropped the signal before subscription. Record a
+callback timeout rather than marking the external job as failed.
 
 ```sql
 SELECT df.start(
@@ -1986,7 +2031,7 @@ SELECT df.start(
     ~> df.if(
         'SELECT NOT ($result::jsonb->>''timed_out'')::boolean',
         'INSERT INTO completed_jobs VALUES ($job, $result)',
-        'INSERT INTO failed_jobs VALUES ($job, ''timeout'')'
+        'INSERT INTO callback_timeouts VALUES ($job, $result)'
     ),
     'webhook-job'
 );
@@ -2309,7 +2354,10 @@ SELECT * FROM df.list_instances(NULL, 100, 'nightly-report');
 
 **Paginated overload columns:** the six above plus `created_at`, `completed_at`, `next_cursor`
 
-`created_at` and `completed_at` are the submit/completion timestamps from `df.instances`. `completed_at` is `NULL` until the run reaches `completed` (it stays `NULL` for `failed`/`cancelled`). Rows are returned newest-first (`created_at DESC`, then `id` as a stable tiebreaker).
+`created_at` and `completed_at` are the submission and termination timestamps
+from `df.instances`. `completed_at` covers success, failure and cancellation.
+Older failures or cancellations can have a `NULL` timestamp. Rows are returned
+newest-first (`created_at DESC`, then `id` as a stable tiebreaker).
 
 #### Paginating large result sets (issue #146)
 
@@ -2327,7 +2375,15 @@ FROM df.list_instances(NULL, 50, NULL, '323032362d...');
 
 Filters (`status_filter`, `label_filter`) are sticky across pages — keep passing the same filter values along with the cursor. The cursor is opaque; pass it back verbatim. A malformed cursor raises an error rather than silently restarting from page 1.
 
-> **Note:** `next_cursor` advances over `df.instances` independently of the per-row execution-metadata lookup. In a brief start-up window a freshly-submitted instance can appear in `df.instances` before its execution metadata is queryable and is omitted from that page; in the rare case where *every* row of a non-final page is omitted, the page returns zero rows (so `next_cursor` can't be read) — retry shortly.
+Both overloads include instances waiting for their first dispatch. The engine
+registers an instance at dispatch, not at `df.start()`. Until then,
+`function_name`, `execution_count`, and `output` are `NULL`.
+
+If the monitoring connection or the engine metadata query fails, PostgreSQL
+emits a warning and these three fields are `NULL` for every row on the page.
+Even for a completed instance, `NULL` output in that case means the result
+could not be read. The paginated form still returns `next_cursor` when
+another page exists.
 
 > **Page-size limit:** `limit_count` is capped by the `pg_durable.list_instances_max_limit` GUC (default `1000`). A request for more rows than the cap raises an error instead of being silently truncated — lower `limit_count` or use the paginated overload (`after_cursor`/`next_cursor`) for larger result sets. A superuser can raise the cap at runtime (`ALTER SYSTEM SET pg_durable.list_instances_max_limit = …; SELECT pg_reload_conf();`); by default ordinary callers cannot change it. See [docs/api-reference.md](docs/api-reference.md#pg_durablelist_instances_max_limit).
 
@@ -2374,12 +2430,16 @@ SELECT * FROM df.instance_nodes('a1b2c3d4');
     this directly; it is what `inferred_status` is derived from.
 - **`inferred_status`** — the stored status reinterpreted top-down from the root
   node. It adds one derived value, **`skipped`**, and reconciles loop re-entry:
-  - `skipped` — a node on a branch that was decided against and will not (further)
-    run: the untaken arm of a completed `df.if()`, the right side of a failed
-    `df.then()`, or the abandoned arm of a resolved `df.race()`.
-  - a node from a previous loop iteration reads back as `pending` (it will re-run),
-    rather than showing the old iteration's terminal status.
-  - a node that physically ran keeps its stored `completed`/`failed`/`running`.
+  - `skipped` means the workflow no longer expects work from this node in
+    the current generation. An untaken `df.if()` arm may never have started;
+    a losing `df.race()` arm or a cancelled step may have been interrupted.
+    **This is not proof that nothing ran.** SQL may already have committed.
+  - A node from an earlier loop iteration can read `pending` when a new
+    iteration supersedes its stored outcome.
+  - If `df.cancel()` cancels the instance or the instance fails, nodes that
+    would otherwise read `running` or `pending` read `skipped`. Only
+    `completed` and `failed` outcomes from the current generation keep
+    those inferred statuses.
 - **`inferred_status_from_ancestor_id`** — when `inferred_status` was *derived*
   from an ancestor (a `skipped` branch, or a superseded loop node), this names the
   ancestor node that drove the inference; otherwise `NULL`.
@@ -2398,10 +2458,12 @@ stateDiagram-v2
     running --> completed: success (written)
     running --> failed: error (written)
 
-    pending --> skipped: ancestor failed / not taken / race lost (derived)
-    running --> skipped: ancestor failed / not taken / race lost (derived)
+    pending --> skipped: abandoned branch / df.cancel() / instance failure (derived)
+    running --> skipped: abandoned branch / df.cancel() / instance failure (derived)
     completed --> pending: superseded by newer execution (derived)
     failed --> pending: superseded by newer execution (derived)
+    completed --> skipped: earlier iteration, instance cancelled or failed (derived)
+    failed --> skipped: earlier iteration, instance cancelled or failed (derived)
 
     classDef physical fill:#dfd,stroke:#080;
     classDef derived stroke-dasharray: 5 5,fill:#eee;
@@ -2411,16 +2473,21 @@ stateDiagram-v2
     class pending hybrid
 ```
 
-Solid edges are **physical**: the worker writes them and they persist in
-`df.nodes.status` (the `status` column). Dashed edges are **derived**: nothing
-writes them — they are how `df.instance_nodes()` *reinterprets* a stored status
-(via `inferred_status`) when a node's `execution_id` no longer matches its live
-lineage. `pending` (drawn with a dashed border) is **both**: it is written once by
-`df.start()`, and it is *also* what the read path reports for a node superseded by a
-newer loop iteration. That terminal → `pending` edge is therefore not a write — it
-is what a previous iteration's stored `completed`/`failed` (or an in-flight
-`running`) *looks like* once a newer iteration supersedes it and has not yet
-re-reached the node.
+**Written** transitions change `df.nodes.status`. **Derived** transitions
+change only what `df.instance_nodes()` and `df.explain()` display.
+`df.start()` writes `pending`, but `pending` can also mean that a later loop
+iteration has not yet reached a node whose stored outcome belongs to an
+earlier iteration.
+
+An ancestor failure, an untaken branch or a lost race can leave a node
+`skipped`. After `df.cancel()` or instance failure, even an earlier loop
+outcome reads `skipped` instead of `pending`.
+
+The instance can also end without a final node update.
+In that case, even without a deciding ancestor or a change to `execution_id`,
+an unfinished node reads `skipped`. A stored `running` step may have been
+interrupted after its SQL committed; a stored `pending` step may never have
+started.
 
 ### Detecting What an Instance is Waiting On
 
@@ -2428,7 +2495,7 @@ An instance with status `'running'` may be actively processing or blocked waitin
 
 #### Waiting on Signals
 
-To check if an instance has active signal waits:
+To find signal nodes reported as running:
 
 ```sql
 SELECT n.node_id,
@@ -2439,11 +2506,10 @@ WHERE n.node_type = 'SIGNAL'
   AND n.inferred_status = 'running';
 ```
 
-**Key points:**
-- An instance can wait on **multiple signals simultaneously** (e.g., in parallel branches via `&` or `|`)
-- Each row represents one active signal wait
-- `inferred_status = 'running'` means the node is currently waiting (not completed or failed)
-- No rows means the instance is not currently blocked on any signals (it may still be `running` if other nodes are executing)
+Parallel branches can wait for several signals at once. This query is useful
+for diagnosis, **not as a readiness check**. The worker marks a node `running`
+before the engine registers the wait. Sending a signal as soon as the row
+appears can still miss the wait. See [Signal Delivery](#signal-delivery).
 
 #### Waiting on Schedules and Timers
 
@@ -2552,11 +2618,18 @@ SELECT started_at, last_seen_at,
 ```
 
 - `time_since_last_heartbeat` under three heartbeat intervals (15 seconds by default) → worker is alive
-- No rows in `df._worker_epoch` → worker hasn't initialized yet
+- No rows in `df._worker_epoch` → the worker hasn't published a heartbeat yet
 
 The background worker updates `last_seen_at` in control every
 `pg_durable.heartbeat_interval` seconds (5 by default). An empty satellite
 `df._worker_epoch` is normal; satellites do not have separate workers.
+
+A stale timestamp can also mean the heartbeat could not update the row.
+Check the PostgreSQL log for heartbeat errors. A timeout or connection error
+does not stop the runtime; the worker tries again at the next heartbeat.
+If the initial write fails, the worker still checks its identity and detects
+extension replacement, but the timestamp can remain missing or stale until
+the next initialization.
 
 Each heartbeat commits a small write, even when no workflows are running. To
 reduce that load on an idle server, raise the interval and scale your liveness
@@ -2650,10 +2723,12 @@ it is eligible for removal.
 
 Notes:
 
-- "Age" is measured from `completed_at` when set (instances that reached
-  `completed`), otherwise from `created_at`. `updated_at` is intentionally **not**
-  used, because it is user-writable and would let a low-privilege user influence
-  what is removed.
+- Age is measured from `completed_at` when set, otherwise from `created_at`.
+  If a status update repairs a completion without supplying a timestamp,
+  retention starts at repair time. Run `ALTER EXTENSION pg_durable UPDATE`
+  in each existing installation to record future cancellations and repairs.
+  `updated_at` is not used because callers can change it and would otherwise
+  be able to influence what is removed.
 - A pass retires an instance's engine record **before** deleting its `df` rows, so
   an interrupted pass can only leave the harmless direction — an engine record with
   no `df` row (which the next pass reclaims) — never a `df` row without its engine
@@ -3178,6 +3253,18 @@ until the engine records their failure and retained capacity until reconciliatio
 removes their engine state and accounting. Quota counts can therefore exceed the
 number of visible `df.instances` rows.
 
+When workflow SQL calls `df.start()`, the nested call waits in PostgreSQL's
+lock queue for up to 1.5 seconds, or less if `lock_timeout` is shorter and
+nonzero. If another transaction by the same role in the same database holds
+the quota lock longer, `df.start()` raises `55P03` (`lock_not_available`)
+before submitting the child. An uncaught timeout fails the SQL step, and
+pg_durable does not retry it. The 1.5-second cap does not apply to ordinary
+client sessions.
+
+Keep transactions that call `df.start()` short. Avoid starting many children
+from parallel branches in one long SQL statement: the first branch to acquire
+the lock keeps it until its transaction ends.
+
 Perform business-table updates before starting workflows when possible, and
 avoid leaving submitting transactions idle. Consider PostgreSQL
 `idle_in_transaction_session_timeout` as well as `lock_timeout`. Applications
@@ -3389,6 +3476,94 @@ pg_durable.execution_acquire_timeout = 60
 
 ---
 
+## Backup and Restore
+
+Use a **physical backup of the PostgreSQL cluster** to preserve workflows,
+including their execution history and pending work. If the original server
+stays online, both it and a clone can continue the same workflows that were
+unfinished at the recovery point. Both can send HTTP requests or run SQL
+that writes to other systems through `postgres_fdw` or `dblink`.
+
+**Before starting a clone for inspection**, remove `pg_durable` from the
+clone's effective `shared_preload_libraries` setting. Leave other libraries
+in place. If it was the only entry, set `shared_preload_libraries = ''`.
+Check for overrides in `postgresql.auto.conf` and the startup command.
+The worker starts as soon as recovery finishes, so waiting until the server
+is up to cancel work is too late. Without preloading, you can inspect the
+tables directly, but functions that load the extension library are unavailable.
+Only re-enable preloading and restart the clone when it is safe to resume work.
+
+**Do not use a logical dump to resume workflows.** `pg_dump` normally omits
+the rows of extension-owned tables, including `df.instances`, `df.nodes` and
+`df.vars`. In the control database, it does include the engine tables that
+the worker created separately. Restoring those queues and histories can
+restart work that has no corresponding `df.instances` row. Restoring a
+satellite also creates a new installation identity.
+
+### Migrate application data without workflow history
+
+1. Stop new submissions in the control database and all satellites. Let
+   workflows finish or stop them, including scheduled loops. Check that
+   their work has stopped before dumping. Save any variables or workflow
+   records you need separately. Protect those records and the dump as
+   [sensitive data](#variables-and-secrets).
+2. Use the same pg_durable release on the source and destination. Before
+   dumping, run the following as the extension owner in the source control
+   database and then in each source satellite:
+
+   ```sql
+   ALTER EXTENSION pg_durable UPDATE;
+   ```
+
+   Installing the new binary alone does not update the SQL schema.
+   `pg_dump` records function grants but does not pin the extension version.
+   If the source still grants access to functions that the destination's
+   default version no longer provides, those grants can abort the restore.
+
+   Before dumping, run `SELECT df.grant_usage('app_role');` for each role
+   that relies on legacy `PUBLIC` grants on `df` objects from v0.1.1, since
+   `pg_dump` omits those grants.
+3. In the source control database, run `SELECT df.duroxide_schema();` to
+   identify the engine schema. Exclude it from the dump. The example uses
+   `_duroxide`; substitute `duroxide` if the function returns that name.
+
+   ```sh
+   pg_dump --format=custom --exclude-schema=_duroxide --file=control.dump --dbname=postgres
+   pg_restore --list control.dump > control.list
+   ```
+
+4. Inspect `control.list` before restoring. `pg_dump` can retain privileges
+   on the extension-owned schema even when you exclude its contents. If
+   the source used `duroxide` and the destination will create `_duroxide`,
+   comment out the obsolete `ACL - SCHEMA duroxide` entry by putting `;`
+   at the start of that line. Otherwise the restore can fail when it tries
+   to grant privileges on a schema that no longer exists. Keep other grants.
+5. Copy `control.dump` and `control.list` to the destination. Install
+   pg_durable and provision the required roles before
+   [preloading the extension and restarting PostgreSQL](#prerequisites).
+   Restore into an empty control database **without** pre-creating the
+   extension. The example assumes `postgres` is the control database on
+   each server.
+
+   ```sh
+   pg_restore --single-transaction --use-list=control.list --dbname=postgres control.dump
+   ```
+
+   The single transaction keeps `CREATE EXTENSION` invisible to the worker
+   until the restore commits. Otherwise the worker can start migrations
+   while `pg_restore` is still creating objects.
+6. If you use a [dedicated worker role](#dedicated-worker-role), restore its
+   metadata grants, `CONNECT` and `CREATE` on the control database, and
+   ownership of the destination provider schema (`_duroxide` on a fresh
+   install). The worker needs these privileges to initialize. Do not repeat
+   `CREATE EXTENSION`.
+7. [Check that the control worker is running](#worker-liveness). Restore
+   each satellite from its own dump using `--single-transaction`; satellites
+   have no engine schema to exclude. Check grants, reapply variables as their
+   owners, and start new workflows as needed. The old instances are not restored.
+
+---
+
 ## Troubleshooting
 
 ### Extension Exists But Workflows Don't Start
@@ -3580,9 +3755,9 @@ SELECT df.explain('a1b2c3d4');
 This shows the graph structure with status markers on each node:
 - `✓ Completed` — node finished successfully
 - `✗ Failed` — node encountered an error
-- `⏳ Running` — node was in progress when the instance failed or was inspected
-- `⊘ Skipped` — branch was decided away (untaken `if` arm, right side of a failed `then`, or race loser) so the node will never run
-- `○ Pending` — node never started
+- `⏳ Running` — node is in progress
+- `⊘ Skipped` — no further work is expected in this generation; the node may have been bypassed or interrupted
+- `○ Pending` — the current generation has no recorded outcome yet
 
 The markers reflect the same derived status as the `inferred_status` column of `df.instance_nodes()`, so the tree view and the node table always agree.
 
@@ -3603,10 +3778,10 @@ This shows every node in the graph with its status and result. Key things to loo
 |---------------|---------------|
 | A node with `status = 'failed'` | This is the node that caused the failure |
 | A node with `result = NULL` and `status = 'completed'` | The SQL returned no rows |
-| A node with `inferred_status = 'skipped'` | The node was on a branch that was decided against (untaken `df.if()` arm, right side of a failed `df.then()`, or losing `df.race()` arm) and never (further) ran |
-| `inferred_status = 'pending'` on a node that previously completed | The node belongs to an earlier loop iteration and will re-run |
+| A node with `inferred_status = 'skipped'` | Check the stored `status` and generation. A `pending` node may never have started; a `running` node may have been interrupted after its SQL committed. Check the target data before retrying. |
+| `inferred_status = 'pending'` on a node that previously completed | The stored completion belongs to an earlier loop iteration. |
 | Result contains `{"jsonb": null}` | Possible type extraction issue — see "Known Limitations" below |
-| A `running` node with no result | Execution was interrupted at this node |
+| A stored `running` node with no result | If the instance has ended, the node may have been interrupted. |
 
 #### Step 5: Trace Variable Flow
 
@@ -3646,7 +3821,7 @@ WHERE result_name = 'total';
 
 1. **Status is `Failed`?** → Check `df.result()` for the error, then `df.instance_nodes()` to find which node failed
 2. **Status is `Completed` but wrong results?** → Trace variable flow through `df.instance_nodes()`, check each named result
-3. **Status stuck on `Pending` or `Running`?** → Check that the background worker is alive (see "Extension Exists But Workflows Don't Start")
+3. **Status stuck on `Pending` or `Running`?** → Check [worker liveness](#worker-liveness). For a [signal wait](#waiting-on-signals), check the signal name and timing: an early signal can be dropped even if `df.signal()` returned `OK`.
 4. **Variable has unexpected value?** → Check the producing node's `result` column; remember results are JSON objects, not bare values
 5. **Still stuck?** → Check PostgreSQL server logs for lines starting with `pg_durable:` (see below)
 
