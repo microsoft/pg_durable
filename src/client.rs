@@ -661,11 +661,18 @@ pub fn cancel_durable_function(
         }
         rt.block_on(async {
             let schema = backend.control.schema;
-            let mut tx =
-                tokio::time::timeout(CONTROL_LOOKUP_TIMEOUT, backend.provider.pool().begin())
+            // Limit only the wait for a connection. SQLx cannot roll back a
+            // `BEGIN` dropped before its reply, so the connection would return
+            // to the pool with a transaction open.
+            let mut connection =
+                tokio::time::timeout(CONTROL_LOOKUP_TIMEOUT, backend.provider.pool().acquire())
                     .await
                     .map_err(|_| "Cancellation connection timed out".to_string())?
                     .map_err(|e| format!("Cannot start cancellation: {e}"))?;
+            let mut tx = connection
+                .begin()
+                .await
+                .map_err(|e| format!("Cannot start cancellation: {e}"))?;
             let result = async {
                 crate::origin::configure_metadata_transaction(&mut tx).await?;
                 // The first dispatch replaces queued work with engine state.
