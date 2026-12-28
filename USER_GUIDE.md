@@ -2667,9 +2667,11 @@ Notes:
 - The worker skips instances locked or changed since timer cleanup and
   rechecks all queues and dispatch tokens. It deletes engine history and
   `df` rows in one transaction. A failed batch rolls back and is retried
-  in smaller pages. Deleting one tree's engine history has no statement
-  timeout, so a very large history can take a long time to remove without
-  starting over on each pass. Lock waits remain limited to 1.5 seconds.
+  in smaller pages. The engine delete keeps its five-second statement
+  timeout whenever the transaction locks multiple candidates, even if
+  only one is ready. With just one candidate locked, a large history can
+  take as long as needed without holding up signals to other candidates.
+  Lock waits remain limited to 1.5 seconds.
 - A new engine message can arrive after the last check. Its acknowledgement
   may wait for the same instance's deletion to finish. If both dispatchers
   are waiting, other workflows can be delayed. A late acknowledgement
@@ -3242,7 +3244,7 @@ The main connection categories are:
 |----------|---------|-----|---------|
 | **Management pool** | Control metadata, origin lookup and registration | `pg_durable.max_management_connections` | 6 |
 | **Origin routes** | Satellite metadata connections, shared by activities and maintenance | `pg_durable.max_origin_connections` | 12 |
-| **Duroxide pool** | Orchestration state, LISTEN/NOTIFY for work dispatch | `pg_durable.max_duroxide_connections` | 10 |
+| **Duroxide pool** | Orchestration state, history deletion, LISTEN/NOTIFY for work dispatch | `pg_durable.max_duroxide_connections` | 10 |
 | **User-execution** | SQL execution and HTTP credential catalog reads, authenticated as the submitting user | `pg_durable.max_user_connections` | 10 |
 | **New-start loopback** | Extra launch sessions in the caller's database, capped per database | `pg_durable.max_new_transaction_starts` | 2 |
 
