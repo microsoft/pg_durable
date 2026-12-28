@@ -68,14 +68,14 @@ The connection authenticates directly as `submitted_by`. `RESET ROLE` reverts to
 
 **Protected:**
 - **Table access**: User A cannot access User B's tables through durable functions.
-- **Privilege alignment**: SQL runs with the exact privileges the submitter had at `df.start()` time.
+- **Privilege alignment**: SQL uses the submitting role's privileges when the step runs, not a snapshot of its privileges at `df.start()`.
 - **No escalation**: Non-superusers cannot gain elevated privileges.
 - **RESET ROLE safety**: No-op since connection authenticates directly as `submitted_by`.
 
 **Not protected:**
-- **Superusers**: By default (`pg_durable.enable_superuser_instances = off`), superuser submissions are **blocked** — `df.start()` raises an error if `current_user` is a superuser, and the background worker rejects any instance whose `submitted_by` resolves to a superuser at execution time. Set `enable_superuser_instances = on` to opt in for administrative use cases. See [superuser_guc.md](superuser_guc.md).
+- **Superusers**: By default, `df.start()` rejects superuser callers and the worker rejects a superuser `submitted_by` role when it first loads the graph. The worker does not repeat this check before each step. Changing [pg_durable.enable_superuser_instances](superuser_guc.md) requires a PostgreSQL restart.
 - **SECURITY DEFINER**: Runs as definer, not caller (expected; documented above).
-- **DoS**: No rate limiting on durable function submissions.
+- **Submission rate**: [Instance quotas](../USER_GUIDE.md#instance-limits) limit active and retained instances per submitting role in each origin database, not starts per second. Superuser identities are exempt.
 
 **Trust model:**
 - Extension installation requires superuser.

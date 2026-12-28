@@ -5,18 +5,14 @@ function instances to run with a superuser execution identity.
 
 ## Summary
 
-Add a new boolean GUC:
+`pg_durable.enable_superuser_instances` defaults to `off`. It is a
+`POSTMASTER` setting: enabling or disabling superuser submissions requires a
+PostgreSQL restart. A configuration reload is not enough.
 
-- `pg_durable.enable_superuser_instances`
-
-Recommended behavior:
-
-- Default: `off`
-- Context: `SUSET`
-- Effect when `off`: pg_durable rejects any instance whose `submitted_by` role
-  is a PostgreSQL superuser.
-- Effect when `on`: pg_durable preserves the current behavior and allows
-  superuser-submitted instances.
+With the setting off, pg_durable checks the submitting role at `df.start()`
+and again when the worker first loads the graph. It does not recheck the
+policy before each step, so disabling the setting does not stop workflows
+whose graphs have already loaded.
 
 The design reference is pg_cron's `cron.enable_superuser_jobs`: privileged job
 submission should be behind an explicit operator-controlled switch, not enabled
@@ -83,17 +79,15 @@ must be controlled by a dedicated GUC.
 Future work may revisit how to support both superusers and roles with RLS
 bypass while preventing privilege-escalation attacks by the latter.
 
-## Proposed Semantics
+## Semantics
 
 ### GUC definition
-
-Add:
 
 ```rust
 GucRegistry::define_bool_guc(
     c"pg_durable.enable_superuser_instances",
     c"Allow pg_durable instances whose submitted_by role is a PostgreSQL superuser",
-    c"Disabled by default to prevent superuser execution-identity forgery via RLS-bypassing roles.",
+    c"Disabled by default to prevent superuser execution-identity forgery via RLS-bypassing roles. Requires server restart to change.",
     &ENABLE_SUPERUSER_INSTANCES,
     GucContext::Postmaster,
     GucFlags::SUPERUSER_ONLY,
@@ -105,8 +99,8 @@ Note: in pgrx 0.16.1, `GucFlags::NO_SHOW_ALL` is a combined constant that sets b
 (hides from the sample `postgresql.conf`). However, `GUC_NO_SHOW_ALL` also hides the
 GUC from `pg_settings`, which breaks any unit tests that query that view to verify
 `boot_val` or `context`. Therefore **do not use `GucFlags::NO_SHOW_ALL`** for this GUC.
-`GucFlags::SUPERUSER_ONLY` already ensures non-superusers cannot see the GUC in
-`pg_settings`; that is the meaningful security property here.
+`GucFlags::SUPERUSER_ONLY` limits visibility to superusers and roles with
+`pg_read_all_settings` privileges.
 
 Recommended default:
 
@@ -120,13 +114,10 @@ Recommended operational guidance:
 
 ### Enforcement rule
 
-When `pg_durable.enable_superuser_instances = off`, pg_durable must reject any
-instance whose effective execution identity is a superuser.
-
-The checked identity is:
-
-- `df.instances.submitted_by` for the instance as a whole
-- `df.nodes.submitted_by` as defense in depth while loading the graph
+When `pg_durable.enable_superuser_instances = off`, the worker rejects a
+superuser identity in `df.instances.submitted_by`. The composite foreign key
+on `df.nodes` ties each node to the same submitting role, so the worker does
+not perform a separate superuser check for each node.
 
 This is intentionally about the persisted execution identity, not only the SQL
 caller that invoked `df.start()`. That distinction matters because the threat
@@ -148,8 +139,8 @@ Purpose:
 
 #### 2. Worker-side guard on persisted metadata
 
-When the background worker loads a graph, it must reject any instance or node
-whose `submitted_by` resolves to a superuser while the GUC is `off`.
+When the background worker loads a graph, it rejects an instance whose
+`submitted_by` resolves to a superuser while the GUC is `off`.
 
 Purpose:
 
@@ -194,8 +185,8 @@ validation closes gaps left by DSL-time validation.
 - Define a new static `GucSetting<bool>` with default `false`.
 - Register `pg_durable.enable_superuser_instances` in `_PG_init()`.
 - Use `GucContext::Postmaster` so the GUC requires a server restart to change.
-- Use `GucFlags::SUPERUSER_ONLY`: restricts `pg_settings` visibility to
-  superusers. Do **not** use `GucFlags::NO_SHOW_ALL`; that flag maps to
+- Use `GucFlags::SUPERUSER_ONLY` to restrict visibility as described above.
+  Do **not** use `GucFlags::NO_SHOW_ALL`; that flag maps to
   `GUC_NO_SHOW_ALL` which hides the GUC from `pg_settings` entirely, breaking
   unit tests that verify `boot_val` and `context`.
 
@@ -239,8 +230,6 @@ Recommended behavior:
 
 - load `df.instances.submitted_by` alongside `root_node`
 - reject the instance immediately if that role is superuser and the GUC is off
-- while iterating nodes, reject if any node `submitted_by` is superuser and the
-  GUC is off
 
 Reasons to enforce here:
 
@@ -272,8 +261,8 @@ Operational consequence when the default is `off`:
 
 - existing queued or future forged superuser instances will fail instead of
   running
-- legitimate superuser-submitted instances will also fail until the operator
-  explicitly sets the GUC to `on`
+- legitimate superuser submissions also fail until the operator sets the
+  GUC to `on` and restarts PostgreSQL
 
 That behavior is intentional. This is a security posture change, not a schema
 evolution.
@@ -380,19 +369,6 @@ If implemented, update these docs:
   - document the new GUC and its default
 
 ## Open Questions
-
-### Should the GUC be `SUSET` or `POSTMASTER`?
-
-Recommendation: `SUSET`.
-
-Reasoning:
-
-- the check runs at submission/load time, not worker initialization time
-- changing it does not require rebuilding pools or restarting the BGW
-- it remains operator-controlled because only superusers can set it
-
-If the team wants stricter operational change control, `POSTMASTER` is also
-defensible, but it is not technically required.
 
 ### Should pg_durable also block `BYPASSRLS` execution identities?
 

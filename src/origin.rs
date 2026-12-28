@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use uuid::Uuid;
 
 use crate::types;
@@ -15,6 +15,8 @@ pub(crate) const REPLACED: &str = "Origin installation removed or replaced";
 
 #[derive(Debug)]
 pub(crate) enum RoutingError {
+    AdmissionTimeout,
+    Locked(String),
     Retryable(String),
     Permanent(String),
 }
@@ -24,7 +26,10 @@ impl RoutingError {
         let message = format!("{operation}: {error}");
         // Only worker metadata routing uses this classification. Missing
         // CONNECT/USAGE can be repaired during the graph probe's retry window.
-        if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501")
+        let code = error.as_database_error().and_then(|e| e.code());
+        if code.as_deref() == Some("55P03") {
+            Self::Locked(message)
+        } else if code.as_deref() == Some("42501")
             || crate::activities::load_function_graph::is_retryable_database_error(&error)
         {
             Self::Retryable(message)
@@ -37,7 +42,10 @@ impl RoutingError {
 impl From<RoutingError> for String {
     fn from(error: RoutingError) -> Self {
         match error {
-            RoutingError::Retryable(message) | RoutingError::Permanent(message) => message,
+            RoutingError::AdmissionTimeout => "Origin connection admission timed out".into(),
+            RoutingError::Locked(message)
+            | RoutingError::Retryable(message)
+            | RoutingError::Permanent(message) => message,
         }
     }
 }
@@ -162,13 +170,30 @@ pub(crate) async fn check_identity(
 pub(crate) async fn configure_metadata_transaction(
     connection: &mut PgConnection,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("SET LOCAL lock_timeout = '1500ms'")
+    MetadataLock::Standard.configure(connection).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetadataLock {
+    Standard,
+    GraphProbe,
+}
+
+impl MetadataLock {
+    async fn configure(self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+        // Graph probes have a durable wait timer. Don't spend that wait
+        // occupying a worker slot, including during satellite admission.
+        sqlx::query(match self {
+            Self::Standard => "SET LOCAL lock_timeout = '1500ms'",
+            Self::GraphProbe => "SET LOCAL lock_timeout = '150ms'",
+        })
         .execute(&mut *connection)
         .await?;
-    sqlx::query("SET LOCAL statement_timeout = '5s'")
-        .execute(connection)
-        .await?;
-    Ok(())
+        sqlx::query("SET LOCAL statement_timeout = '5s'")
+            .execute(connection)
+            .await?;
+        Ok(())
+    }
 }
 
 /// The caller owns a READ COMMITTED transaction and its lifetime.
@@ -185,12 +210,24 @@ pub(crate) async fn begin_metadata(
     pool: &PgPool,
     origin: Option<&Origin>,
 ) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    begin_metadata_with_lock(pool, origin, MetadataLock::Standard).await
+}
+
+pub(crate) async fn begin_metadata_with_lock(
+    pool: &PgPool,
+    origin: Option<&Origin>,
+    lock: MetadataLock,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    if let Some(origin) = origin {
+    if origin.is_some() {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
-        configure_metadata_transaction(&mut tx).await?;
+    }
+    if origin.is_some() || lock == MetadataLock::GraphProbe {
+        lock.configure(&mut tx).await?;
+    }
+    if let Some(origin) = origin {
         let before = attest_metadata(&mut tx, origin, MetadataScope::Graph).await?;
         lock_attested_metadata(&mut tx, origin, &before).await?;
         check_identity(&mut tx, origin).await?;
@@ -228,16 +265,25 @@ pub(crate) async fn validate_execution_connection(
         .map_err(|error| format!("Origin execution fence commit failed: {error}"))
 }
 
-pub(crate) async fn acquire_connections(count: u32) -> Result<OwnedSemaphorePermit, String> {
-    let slots = ORIGIN_CONNECTION_SLOTS
-        .get_or_init(|| Arc::new(Semaphore::new(crate::MAX_ORIGIN_CONNECTIONS.get() as usize)));
+pub(crate) enum Admission {
+    GraphProbe,
+    Wait,
+}
+
+fn origin_slots() -> Arc<Semaphore> {
+    ORIGIN_CONNECTION_SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(crate::MAX_ORIGIN_CONNECTIONS.get() as usize)))
+        .clone()
+}
+
+pub(crate) async fn acquire_connections(count: u32) -> Result<OwnedSemaphorePermit, RoutingError> {
     tokio::time::timeout(
         Duration::from_secs(30),
-        slots.clone().acquire_many_owned(count),
+        origin_slots().acquire_many_owned(count),
     )
     .await
-    .map_err(|_| "Origin connection admission timed out")?
-    .map_err(|_| "Origin connection admission closed".to_string())
+    .map_err(|_| RoutingError::AdmissionTimeout)?
+    .map_err(|_| RoutingError::Retryable("Origin connection admission closed".into()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,10 +380,16 @@ pub(crate) struct Route {
 
 impl Route {
     pub async fn validate(&self) -> Result<(), String> {
-        self.validate_typed(false).await.map_err(String::from)
+        self.validate_typed(false, MetadataLock::Standard)
+            .await
+            .map_err(String::from)
     }
 
-    async fn validate_typed(&self, check_worker_grants: bool) -> Result<(), RoutingError> {
+    async fn validate_typed(
+        &self,
+        check_worker_grants: bool,
+        lock: MetadataLock,
+    ) -> Result<(), RoutingError> {
         if let Some(origin) = self.origin.as_ref() {
             let mut tx =
                 self.pool.begin().await.map_err(|error| {
@@ -347,7 +399,7 @@ impl Route {
                 .execute(&mut *tx)
                 .await
                 .map_err(|error| RoutingError::database("Origin admission isolation", error))?;
-            configure_metadata_transaction(&mut tx)
+            lock.configure(&mut tx)
                 .await
                 .map_err(|error| RoutingError::database("Origin admission timeouts", error))?;
             lock_and_validate(&mut tx, origin)
@@ -398,10 +450,16 @@ impl Router {
     }
 
     pub async fn route(&self, engine_id: &str) -> Result<Route, String> {
-        self.route_typed(engine_id).await.map_err(String::from)
+        self.route_typed(engine_id, Admission::Wait)
+            .await
+            .map_err(String::from)
     }
 
-    pub async fn route_typed(&self, engine_id: &str) -> Result<Route, RoutingError> {
+    pub async fn route_typed(
+        &self,
+        engine_id: &str,
+        admission: Admission,
+    ) -> Result<Route, RoutingError> {
         let Some(origin) = Origin::from_engine_id(engine_id).map_err(RoutingError::Permanent)?
         else {
             return Ok(Route {
@@ -414,17 +472,35 @@ impl Router {
         crate::worker::register_origin(&self.control, &origin)
             .await
             .map_err(|error| RoutingError::database("Register origin", error))?;
-        self.connect_typed(&origin).await
+        self.connect_typed(&origin, admission).await
     }
 
     pub async fn connect(&self, origin: &Origin) -> Result<Route, String> {
-        self.connect_typed(origin).await.map_err(String::from)
+        self.connect_typed(origin, Admission::Wait)
+            .await
+            .map_err(String::from)
     }
 
-    async fn connect_typed(&self, origin: &Origin) -> Result<Route, RoutingError> {
-        let permit = acquire_connections(1)
-            .await
-            .map_err(RoutingError::Retryable)?;
+    async fn connect_typed(
+        &self,
+        origin: &Origin,
+        admission: Admission,
+    ) -> Result<Route, RoutingError> {
+        let (permit, lock) = match admission {
+            // The orchestration's durable timer waits without occupying a worker slot.
+            Admission::GraphProbe => (
+                origin_slots()
+                    .try_acquire_owned()
+                    .map_err(|error| match error {
+                        TryAcquireError::NoPermits => RoutingError::AdmissionTimeout,
+                        TryAcquireError::Closed => {
+                            RoutingError::Retryable("Origin connection admission closed".into())
+                        }
+                    })?,
+                MetadataLock::GraphProbe,
+            ),
+            Admission::Wait => (acquire_connections(1).await?, MetadataLock::Standard),
+        };
         let (database, allowed): (String, bool) = sqlx::query_as(
             "SELECT datname, datallowconn FROM pg_catalog.pg_database
              WHERE oid OPERATOR(pg_catalog.=) $1::pg_catalog.int8::pg_catalog.oid",
@@ -460,7 +536,7 @@ impl Router {
             origin: Some(origin.clone()),
             permit: Some(permit),
         };
-        route.validate_typed(true).await?;
+        route.validate_typed(true, lock).await?;
         Ok(route)
     }
 }
@@ -570,6 +646,41 @@ pub(crate) async fn assert_shared_metadata_usable(admin: &str, database: &str) {
 #[pg_schema]
 mod tests {
     use super::*;
+
+    #[pg_test]
+    fn graph_probe_yields_when_origin_slots_are_full() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let pool = PgPool::connect_lazy(&types::postgres_connection_string()).unwrap();
+                let router = Router::new(Arc::new(pool));
+                let origin = Origin {
+                    database_oid: 1,
+                    installation_id: Uuid::nil(),
+                };
+                let held = acquire_connections(crate::MAX_ORIGIN_CONNECTIONS.get() as u32)
+                    .await
+                    .unwrap();
+                let probe = router.connect_typed(&origin, Admission::GraphProbe);
+                let ordinary = router.connect_typed(&origin, Admission::Wait);
+                tokio::pin!(probe, ordinary);
+                poll_fn(|cx| {
+                    assert!(matches!(
+                        probe.as_mut().poll(cx),
+                        Poll::Ready(Err(RoutingError::AdmissionTimeout))
+                    ));
+                    assert!(ordinary.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                drop(held);
+            });
+    }
 
     #[pg_test]
     fn metadata_test_database_cleanup_preserves_panics() {
