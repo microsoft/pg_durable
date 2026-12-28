@@ -1856,7 +1856,12 @@ These tests validate behavior when `execute_sql` fails due to expected errors an
 - Higher risk if function graph is compromised
 - BYPASSRLS roles can forge `submitted_by` to a superuser OID, making this a privilege escalation vector in multi-tenant environments
 
-**Resolution**: Gated behind `pg_durable.enable_superuser_instances` (default `off`). When `off`, `df.start()` immediately rejects any submission whose `current_user` is a superuser, and the background worker rejects any instance whose `submitted_by` resolves to a superuser at execution time (closing the BYPASSRLS forgery path). When `on`, superuser submissions are allowed as before. The GUC is `SUSET` / `SUPERUSER_ONLY` and hidden from `SHOW ALL`. See [superuser_guc.md](superuser_guc.md) for full design rationale.
+**Resolution**: `pg_durable.enable_superuser_instances` defaults to `off`.
+`df.start()` rejects superuser callers, and the worker checks the stored
+`submitted_by` role when it first loads the graph. The worker does not repeat
+this check at each step. Allowing superuser submissions or disabling them again
+requires a PostgreSQL restart (`POSTMASTER`). See [superuser_guc.md](superuser_guc.md)
+for the rationale.
 
 ---
 
