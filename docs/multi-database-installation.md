@@ -287,13 +287,17 @@ an exact transactional reference count.
 
 Idle scans follow `pg_durable.reconcile_interval`; pending pages continue after a
 100 ms yield. Maintenance tracks independent control-retention, legacy-orphan,
-satellite-retention, satellite-engine and registration-cleanup scans so an
-exhausted scan is not restarted on every continuation. Satellite retention takes
+satellite-retention, satellite-engine, registration-cleanup and status-repair
+scans so an exhausted scan is not restarted on every continuation. Satellite retention takes
 one bounded page per origin, rotates to peers, and resumes saved per-origin
 cursors on subsequent rounds. Origins that finish or cannot make progress stay exhausted
 for the entire maintenance cycle, including while other scans continue. They are
 eligible again at the next scheduled cycle; a replacement installation UUID has
 its own independent cursor state. An unreachable origin is never proof of removal.
+
+Each visit to a satellite first checks up to 100 active rows for a missed final
+status, then retires one page. The two have separate cursors and 15 seconds each,
+so a slow retention page cannot use up the time for repairs.
 
 Once per scan, the worker finds the cutoff for each role's newest 10,000
 terminal instances, then the cutoff for the newest 100,000 survivors in that
@@ -304,14 +308,14 @@ candidates.
 
 The ranking statement gets up to 30 seconds in control. It runs on the provider
 pool, so graph admission and status writes keep their management connections. In
-a satellite, connection setup and ranking share the first 10 seconds of the
-15-second slice. That leaves time to check age alone if ranking times out or
+a satellite, connection setup and ranking share the first 10 seconds of
+retention's 15-second slice. That leaves time to check age alone if ranking times out or
 fails, or if more than 4,096 roles reach the per-role limit. Smaller roles need
 no cutoff and do not count against that limit. The log identifies the affected
 database. These limits bound the lists returned to the worker, not the rows or
 roles PostgreSQL examines.
 
-The 15-second satellite slice covers routing, selection and preparation of
+Retention's 15-second slice covers routing, selection and preparation of
 one page of up to 1,000 candidates. The worker locks the page's unchanged
 satellite rows, then commits the removal of up to 10,000 unused timers in a
 short control transaction. A full batch schedules another slice for the same
