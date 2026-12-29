@@ -215,6 +215,9 @@ SET SESSION AUTHORIZATION df_e2e_user;
 SELECT df.signal(id, 'resume-child', '7') FROM _child;
 RESET SESSION AUTHORIZATION;
 DROP TRIGGER hold_child_dispatch ON :"engine_schema".orchestrator_queue;
+-- Make both visible at once, so the engine fetches them together. duroxide
+-- 0.1.30 discards a signal fetched without the continuation, so a signal sent
+-- during a restart can still be lost. This does not test that case.
 UPDATE :"engine_schema".orchestrator_queue
 SET visible_at = statement_timestamp()
 WHERE instance_id IN (SELECT instance_id FROM _continuing) AND visible_at = 'infinity';

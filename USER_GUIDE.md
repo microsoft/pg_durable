@@ -1936,6 +1936,8 @@ a matching wait in place when a signal arrives.
 At a loop restart, each recipient keeps its **oldest 100 unmatched messages
 across all signal names combined**. It discards newer unmatched messages
 beyond that limit, even if `df.signal()` returned `OK` for each one.
+In rare cases, a signal sent while a loop is restarting is also lost after
+`OK`. If the workflow is still waiting for it, send it again.
 
 If two active parallel branches can wait on `approval`, each gets one copy.
 Their parent does not also get a copy for a later `approval` wait. All
