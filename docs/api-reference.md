@@ -613,8 +613,9 @@ still active but the engine execution has failed, or both the engine instance
 and its queue entry are gone, `df.cancel()` marks the row `cancelled` without
 sending a request.
 This lets a caller retry a cancellation after rolling back its local update.
-Engine lookup and enqueue have server-side deadlines; a timeout or failed
-hand-off raises an SQL error.
+The engine lookup has server-side deadlines, but the request itself waits
+for as long as another session locks the engine's queue table. A lookup
+timeout or failed hand-off raises an SQL error.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|

@@ -139,14 +139,14 @@ BEGIN
         PERFORM dblink_exec('quota_trust_user', format(
             'UPDATE df.instances SET status = ''running'' WHERE id = %L', instance));
 
-        -- An enqueue timeout must roll back both the provider transaction and
-        -- the caller's row lock, so the next cancellation can still succeed.
+        -- A timed-out engine check must roll back both the provider transaction
+        -- and the caller's row lock, so the next cancellation can still succeed.
         PERFORM dblink_exec('quota_trust_fence', format(
-            'BEGIN; LOCK TABLE %I.orchestrator_queue IN SHARE MODE', df.duroxide_schema()));
+            'BEGIN; LOCK TABLE %I.executions IN ACCESS EXCLUSIVE MODE', df.duroxide_schema()));
         BEGIN
             PERFORM * FROM dblink('quota_trust_user',
                 format('SELECT df.cancel(%L)', instance)) AS cancelled(message TEXT);
-            RAISE EXCEPTION 'TEST FAILED: cancellation ignored the enqueue lock';
+            RAISE EXCEPTION 'TEST FAILED: cancellation ignored the engine lock';
         EXCEPTION WHEN OTHERS THEN
             IF SQLERRM NOT LIKE 'Failed to cancel:%lock timeout%' THEN RAISE; END IF;
         END;
@@ -184,8 +184,10 @@ BEGIN
             RAISE EXCEPTION 'TEST FAILED: cancellation rollback did not leave a stale running row';
         END IF;
         -- A retry repairs the local status without sending a second cancellation.
+        -- A request would wait for this fence, which gives up to fail the test.
         PERFORM dblink_exec('quota_trust_fence', format(
-            'BEGIN; LOCK TABLE %I.orchestrator_queue IN SHARE MODE', df.duroxide_schema()));
+            'BEGIN; SET LOCAL idle_in_transaction_session_timeout = ''30s'';
+             LOCK TABLE %I.orchestrator_queue IN SHARE MODE', df.duroxide_schema()));
         PERFORM * FROM dblink('quota_trust_user',
             format('SELECT df.cancel(%L)', instance)) AS cancelled(message TEXT);
         PERFORM dblink_exec('quota_trust_fence', 'COMMIT');

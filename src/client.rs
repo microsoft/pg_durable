@@ -656,6 +656,39 @@ pub enum CancelOutcome {
     Cancelled,
 }
 
+/// Returns the current execution's status, whether any work is queued and
+/// whether the engine has the instance. The first dispatch replaces queued work
+/// with engine state, so read them in one snapshot. Locks a materialized
+/// execution against its final acknowledgement until the transaction ends.
+async fn lock_engine_state(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    instance: &str,
+) -> Result<(Option<String>, bool, bool), sqlx::Error> {
+    crate::origin::configure_metadata_transaction(connection).await?;
+    let state = sqlx::query_as(&format!(
+        "SELECT
+         (SELECT e.status
+          FROM {schema}.instances i JOIN {schema}.executions e
+            ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
+           AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+          WHERE i.instance_id OPERATOR(pg_catalog.=) $1
+          FOR UPDATE OF i, e),
+         EXISTS (SELECT FROM {schema}.orchestrator_queue q
+                 WHERE q.instance_id OPERATOR(pg_catalog.=) $1),
+         EXISTS (SELECT FROM {schema}.instances i
+                 WHERE i.instance_id OPERATOR(pg_catalog.=) $1)"
+    ))
+    .bind(instance)
+    .fetch_one(&mut *connection)
+    .await?;
+    // Only this check has deadlines. Provider writes wait for their locks.
+    sqlx::raw_sql("SET LOCAL lock_timeout TO DEFAULT; SET LOCAL statement_timeout TO DEFAULT")
+        .execute(connection)
+        .await?;
+    Ok(state)
+}
+
 /// Prepare the client before locking the local row. A terminal status
 /// observed under that lock wins even if the row was active at first.
 pub fn cancel_durable_function(
@@ -689,27 +722,7 @@ pub fn cancel_durable_function(
                 .await
                 .map_err(|e| format!("Cannot start cancellation: {e}"))?;
             let result = async {
-                crate::origin::configure_metadata_transaction(&mut tx).await?;
-                // The first dispatch replaces queued work with engine state.
-                // Inspect both in one snapshot, locking a materialized execution
-                // against its final acknowledgement until the enqueue commits.
-                let (status, queued, known): (Option<String>, bool, bool) =
-                    sqlx::query_as(&format!(
-                        "SELECT
-                         (SELECT e.status
-                          FROM {schema}.instances i JOIN {schema}.executions e
-                            ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
-                           AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
-                          WHERE i.instance_id OPERATOR(pg_catalog.=) $1
-                          FOR UPDATE OF i, e),
-                         EXISTS (SELECT FROM {schema}.orchestrator_queue q
-                                 WHERE q.instance_id OPERATOR(pg_catalog.=) $1),
-                         EXISTS (SELECT FROM {schema}.instances i
-                                 WHERE i.instance_id OPERATOR(pg_catalog.=) $1)"
-                    ))
-                    .bind(&inst_id)
-                    .fetch_one(&mut *tx)
-                    .await?;
+                let (status, queued, known) = lock_engine_state(&mut tx, schema, &inst_id).await?;
                 match status.as_deref() {
                     Some("Completed") => return Ok(CancelOutcome::Completed),
                     // A cancellation can commit in the engine while the local
@@ -720,8 +733,7 @@ pub fn cancel_durable_function(
                     None if !queued => return Err(sqlx::Error::RowNotFound),
                     _ => {}
                 }
-                // Same provider call as Client::cancel_instance, on the
-                // connection with the transaction-local server deadlines.
+                // Same provider call as Client::cancel_instance, in the locking transaction.
                 sqlx::query(&format!(
                     "SELECT {schema}.enqueue_orchestrator_work(
                          $1, $2, pg_catalog.clock_timestamp(), NULL, NULL, NULL)"
@@ -961,6 +973,49 @@ mod tests {
             sqlx::query("DROP SCHEMA quota_reservation_test CASCADE").execute(&mut caller).await.unwrap();
             pool.close().await;
             caller.close().await.unwrap();
+        });
+    }
+
+    #[pg_test]
+    fn cancellation_deadlines_end_with_the_engine_check() {
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let database = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        get_client_runtime().block_on(async {
+            let mut connection = crate::origin::metadata_test_connection(&admin, &database).await;
+            let mut tx = connection.begin().await.unwrap();
+            // The rollback below removes this schema.
+            sqlx::raw_sql(
+                "CREATE SCHEMA cancel_check_test;
+                 CREATE TABLE cancel_check_test.instances AS
+                     SELECT 'a' AS instance_id, 1 AS current_execution_id;
+                 CREATE TABLE cancel_check_test.executions AS
+                     SELECT 'a' AS instance_id, 1 AS execution_id, 'Running' AS status;
+                 CREATE TABLE cancel_check_test.orchestrator_queue (instance_id text);",
+            )
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            let state = lock_engine_state(&mut tx, "cancel_check_test", "a")
+                .await
+                .unwrap();
+            assert_eq!(state, (Some("Running".into()), false, true));
+            let deadlines: (String, String) = sqlx::query_as(
+                "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(
+                deadlines,
+                ("0".into(), "0".into()),
+                "the enqueue must not inherit them"
+            );
+            tx.rollback().await.unwrap();
+            connection.close().await.unwrap();
         });
     }
 }
