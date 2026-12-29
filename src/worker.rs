@@ -1507,6 +1507,20 @@ impl TerminalExecution {
     }
 }
 
+/// `begin_metadata`, safe to drop on the shared control pool. A satellite's
+/// pool closes with its route, so an open transaction cannot outlive it.
+async fn begin_status_repair(
+    pool: &sqlx::PgPool,
+    origin: Option<&Origin>,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    if origin.is_some() {
+        return crate::origin::begin_metadata(pool, origin).await;
+    }
+    let mut tx = begin_cancel_safe(pool, "BEGIN").await?;
+    crate::origin::configure_metadata_transaction(&mut tx).await?;
+    Ok(tx)
+}
+
 /// The engine can finish without running the orchestration's final status
 /// activity. Page only active df rows, and never hold their locks across an
 /// engine lookup (which may be in a different database).
@@ -1517,10 +1531,7 @@ async fn reconcile_terminal_instances(
     origin: Option<&Origin>,
     after_id: &mut Option<String>,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = crate::origin::begin_metadata(pool, origin).await?;
-    if origin.is_none() {
-        crate::origin::configure_metadata_transaction(&mut tx).await?;
-    }
+    let mut tx = begin_status_repair(pool, origin).await?;
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM df.instances
          WHERE status OPERATOR(pg_catalog.=) ANY (ARRAY['pending', 'running'])
@@ -1541,9 +1552,7 @@ async fn reconcile_terminal_instances(
     }
 
     let prefix = crate::origin::engine_id_for_origin(origin, "");
-    // A satellite's deadline can drop this start on the shared pool.
-    let mut tx = begin_cancel_safe(control, "BEGIN").await?;
-    crate::origin::configure_metadata_transaction(&mut tx).await?;
+    let mut tx = begin_status_repair(control, None).await?;
     let rows = sqlx::query_as::<_, TerminalExecution>(
         &format!(
             "SELECT requested.id, e.status, i.created_at, e.completed_at,
@@ -1615,10 +1624,7 @@ async fn reconcile_terminal_instances(
     if local_ids.is_empty() {
         return Ok(());
     }
-    let mut tx = crate::origin::begin_metadata(pool, origin).await?;
-    if origin.is_none() {
-        crate::origin::configure_metadata_transaction(&mut tx).await?;
-    }
+    let mut tx = begin_status_repair(pool, origin).await?;
     // created_at is transaction start, not proof of identity. Require the
     // recorded graph root or, before a graph load, the submitting transaction
     // on the untouched row. An old or ambiguous match must stay untouched.
@@ -4262,8 +4268,30 @@ mod tests {
         .await
     }
 
+    /// A connection left in a transaction would not commit this insert.
+    async fn assert_autocommits(
+        pool: &sqlx::PgPool,
+        observer: &mut sqlx::PgConnection,
+        polls: i64,
+    ) {
+        sqlx::query("INSERT INTO public.autocommitted VALUES ($1)")
+            .bind(polls)
+            .execute(pool)
+            .await
+            .unwrap();
+        let committed = sqlx::query("DELETE FROM public.autocommitted")
+            .execute(observer)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(
+            committed, 1,
+            "a scan dropped after {polls} polls left a transaction open"
+        );
+    }
+
     #[pg_test]
-    fn dropped_satellite_slices_leave_no_transaction_open() {
+    fn dropped_maintenance_leaves_no_transaction_open() {
         let admin = Spi::get_one::<String>("SELECT current_user::text")
             .unwrap()
             .unwrap();
@@ -4295,30 +4323,35 @@ mod tests {
                      VALUES ('{engine_id}','retention-test',now(),now());
                      INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at,completed_at)
                      VALUES ('{engine_id}',1,'Completed',now(),now());
+                     INSERT INTO df.instances(id,root_node,submitted_by)
+                     VALUES ('00000002','00000002',current_user::regrole);
+                     INSERT INTO df.nodes(id,instance_id,node_type,query,submitted_by)
+                     VALUES ('00000002','00000002','SQL','SELECT 1',current_user::regrole);
+                     INSERT INTO retention_engine.instances(instance_id,orchestration_name,created_at,updated_at)
+                     VALUES ('00000002','repair-test',now(),now());
+                     INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at,completed_at)
+                     VALUES ('00000002',1,'Completed',now(),now()-interval '2 minutes');
+                     INSERT INTO retention_engine.history(instance_id,execution_id,event_id,event_type,created_at,event_data)
+                     VALUES ('00000002',1,1,'Event',now(),json_build_object('type','OrchestrationStarted','name','test','version','1',
+                         'input',json_build_object('instance_id','00000002','origin_xid',pg_current_xact_id()::text)::text)::text);
                      CREATE TABLE public.autocommitted(polls bigint);",
                     engine_id = origin.engine_id("00000001"),
                 )).execute(&mut observer).await.unwrap();
 
                 // A deadline can drop the slice at any await, so stop at each
                 // in turn. Both pools then have to reuse their only connection.
+                let one_connection = sqlx::postgres::PgPoolOptions::new().max_connections(1);
                 for polls in 1.. {
                     let mut pools = Vec::new();
                     for _ in 0..2 {
-                        pools.push(sqlx::postgres::PgPoolOptions::new().max_connections(1)
-                            .connect_with(options.clone()).await.unwrap());
+                        pools.push(one_connection.clone().connect_with(options.clone()).await.unwrap());
                     }
                     let mut next = None;
                     let finished = drop_after_polls(polls, retire_origin_instances(
                         async || Ok(Route::for_test(&pools[0], None)), &pools[1], "retention_engine", &origin, 30, &mut next,
                     )).await;
-                    for pool in &pools {
-                        sqlx::query("INSERT INTO public.autocommitted VALUES ($1)")
-                            .bind(polls).execute(pool).await.unwrap();
-                    }
-                    let committed: i64 = sqlx::query_scalar("SELECT count(*) FROM public.autocommitted WHERE polls=$1")
-                        .bind(polls).fetch_one(&mut observer).await.unwrap();
-                    assert_eq!(committed,2,"a slice dropped after {polls} polls left a transaction open");
                     for pool in pools {
+                        assert_autocommits(&pool,&mut observer,polls).await;
                         pool.close().await;
                     }
                     if let Some(result) = finished {
@@ -4326,9 +4359,24 @@ mod tests {
                         break;
                     }
                 }
-                let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM df.instances")
-                    .fetch_one(&mut observer).await.unwrap();
-                assert_eq!(remaining,0,"the last slice must run to completion");
+
+                // Shutdown or a lost epoch drops control repair the same way,
+                // and its pool goes on to serve the next runtime.
+                for polls in 1.. {
+                    let pool = one_connection.clone().connect_with(options.clone()).await.unwrap();
+                    let finished = drop_after_polls(polls, reconcile_terminal_instances(
+                        &pool, &pool, "retention_engine", None, &mut None,
+                    )).await;
+                    assert_autocommits(&pool,&mut observer,polls).await;
+                    pool.close().await;
+                    if let Some(result) = finished {
+                        result.unwrap();
+                        break;
+                    }
+                }
+                let remaining: Vec<(String, String)> = sqlx::query_as("SELECT id, status FROM df.instances")
+                    .fetch_all(&mut observer).await.unwrap();
+                assert_eq!(remaining,[("00000002".into(),"completed".into())],"the last scans must run to completion");
                 observer.close().await.unwrap();
                 store.cleanup_schema().await.unwrap();
             }).await;
