@@ -2054,7 +2054,7 @@ If the engine processes a signal before the workflow has subscribed to that
 name, it drops the signal. The event can remain in history, but the engine
 does not buffer it for the next wait. Even a
 [signal node marked `running`](#waiting-on-signals) may not be subscribed yet.
-You can also get `OK` for a completed, failed or cancelled instance.
+A signal is also lost if the workflow finishes before the engine delivers it.
 
 One signal can satisfy **every subscribed parallel branch** waiting for that
 name. Use different names for independent decisions. Delivery to child

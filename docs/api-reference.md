@@ -594,19 +594,18 @@ transaction after the start commits. See [Waiting for Completion](../USER_GUIDE.
 
 Sends a signal to an instance visible to the caller. A missing or inaccessible
 instance raises an error. `OK` confirms acceptance, not delivery: the engine
-can drop an early or unmatched signal or ignore one for a terminal instance.
-One signal can satisfy all parallel waits already subscribed to the same
-name. During fan-out, pg_durable tries to send a copy only to branches
-it finds running. See
-[Signal Delivery](../USER_GUIDE.md#signal-delivery).
+can drop an early or unmatched signal, or ignore one if the workflow finishes
+first. One signal can satisfy all parallel waits already subscribed to the
+same name. During fan-out, pg_durable tries to send a copy only to branches
+it finds running. See [Signal Delivery](../USER_GUIDE.md#signal-delivery).
 
 Requires a read-write transaction and `UPDATE` on at least one column of
 `df.instances` for the `FOR KEY SHARE` lock. Standard grants include this;
 `SELECT` alone yields SQLSTATE `42501`. Signalling a finished workflow needs
 neither and raises `55000` first. A caller whose snapshot still shows it as
-`running` needs both and gets `55000` too.
-Completion can still race delivery, and a caller rollback does not retract an
-enqueued signal. See [Sending a Signal](../USER_GUIDE.md#sending-a-signal).
+`running` needs both and gets `55000` too. Rolling back the caller does not
+retract an enqueued signal. See
+[Sending a Signal](../USER_GUIDE.md#sending-a-signal).
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|

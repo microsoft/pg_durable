@@ -807,7 +807,8 @@ async fn lock_unfinished_instance(
     .bind(instance)
     .fetch_one(&mut *connection)
     .await?;
-    // Only this check has deadlines. Provider writes wait for their locks.
+    // Only this check has deadlines. The enqueue waits for its locks like other
+    // provider writes. Unlike a cancellation, it holds up no status write.
     sqlx::raw_sql("SET LOCAL lock_timeout TO DEFAULT; SET LOCAL statement_timeout TO DEFAULT")
         .execute(connection)
         .await?;
