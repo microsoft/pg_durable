@@ -318,16 +318,23 @@ a fresh provider transaction. Any remaining queue entry, including a timer
 held by a dispatcher, defers that tree but not the others.
 
 Once deletion starts, the worker lets it finish even if the slice expires.
-It commits the engine delete first and then the satellite metadata delete,
-holding the satellite row locks across both. The engine delete uses the
-existing provider pool, leaving management connections available for graph
-admission and status writes. As in control, a page with several candidates
-keeps the five-second statement timeout. If the page fails, the next slice
-retries it with half as many, until a large or failing tree is on its own.
+It commits the engine delete first and then the satellite metadata delete.
+The engine delete uses the existing provider pool, leaving management
+connections available for graph admission and status writes. As in control,
+a page with several candidates keeps the five-second statement timeout. The
+worker holds that page's satellite rows locked across both commits. If the
+page fails, the next slice retries it with half as many, until a large or
+failing tree is on its own.
+
 The delete of a single candidate has no statement timeout, but lock waits
-remain bounded. A large history can therefore delay the next maintenance
-slice or a conflicting `DROP`. If the satellite commit fails, that page's
-rows remain without engine history until a later slice or scan removes them.
+remain bounded. A large history can therefore delay the next maintenance slice.
+The worker first unlocks the satellite row and closes its satellite connection,
+so a long delete neither occupies an origin connection slot that status writes
+need nor delays a conflicting `DROP`. The row still reserves its ID. After the
+engine commit, the worker reconnects and deletes the row if it has not changed.
+
+If a row has changed, or the satellite delete fails after the engine commit,
+the rows remain without engine history until a later slice or scan removes them.
 
 Legacy Failed candidates exclude `pgdf-` roots and children in SQL and use keyset
 pages before materialization. Registration cleanup separately scans even origins
@@ -358,11 +365,10 @@ recorded input shape or SQL API changes are required.
 ### Satellite Drop
 
 Dropping a satellite removes its local metadata, leaving control and peer
-installations intact. **pg_durable's own DROP protection covers its metadata
-transactions, not arbitrary SQL/HTTP activities.** Most of them are short.
-Retention is the exception: it keeps its satellite transaction open while it
-deletes history in control. Deleting a single workflow has no time limit, so
-a large history can delay a conflicting `DROP`. Ordinary PostgreSQL locks held by
+installations intact. **pg_durable's own DROP protection covers its short metadata
+transactions, not arbitrary SQL/HTTP activities.** The longest are retention's:
+they stay open while the worker deletes a page of workflows from control, which
+a statement timeout limits to five seconds. Ordinary PostgreSQL locks held by
 caller transactions or user SQL can also delay DDL. This deliberately replaces
 the initial multi-database patch's activity-long guards. There is no DDL hook,
 automatic drain, or new administrative quiesce API.
