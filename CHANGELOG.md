@@ -31,9 +31,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 - **Satellite retention:** The worker skips locked instances before deleting
   engine history and preserves local metadata for queued starts and cancellations.
   It removes unused timers separately and lets a history delete finish even
-  when it takes longer than the satellite's maintenance slice. It handles up
-  to 1,000 finished workflows at a time instead of one, so large backlogs
-  clear faster.
+  when it takes longer than the satellite's maintenance slice, without keeping
+  the satellite row locked or its connection open. It handles up to 1,000
+  finished workflows at a time instead of one, so large backlogs clear faster.
 - **Signals (#456):** `df.signal` now raises SQLSTATE `55000` instead of
   returning `OK` when the workflow has completed, failed or been cancelled. It
   also checks the engine, so a caller whose snapshot still shows the instance

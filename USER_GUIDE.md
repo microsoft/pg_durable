@@ -2699,9 +2699,11 @@ Notes:
 - In a satellite, the worker locks the rows in a page that have not changed
   and holds them through the engine delete in control. It then deletes the
   satellite's `df` rows. A failed page is retried in smaller pages here too.
-  If the satellite delete fails after the engine delete, that page's `df`
-  rows can remain without engine history until a later slice or scan
-  removes them.
+  With just one candidate, the worker unlocks the row and disconnects from
+  the satellite while the engine delete runs. It then reconnects and deletes
+  the row if it has not changed. If the satellite delete fails or is skipped
+  after the engine delete, the page's `df` rows remain without engine history
+  until a later slice or scan removes them.
 - History deletion uses the existing Duroxide pool. The engine delete keeps
   its five-second statement timeout whenever a page has multiple
   candidates, even if only one is ready. With just one candidate, a large

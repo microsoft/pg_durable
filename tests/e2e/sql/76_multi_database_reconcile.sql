@@ -254,8 +254,8 @@ SELECT dblink_exec('_e2e73_origin', 'DROP TRIGGER e2e73_hold_metadata ON df.inst
 SELECT dblink_exec('_e2e73_origin', $remote$
     CREATE FUNCTION public.e2e73_check_retirement_lock() RETURNS trigger LANGUAGE plpgsql AS $check$
     BEGIN
-        IF clock_timestamp() - transaction_timestamp() < interval '15 seconds' THEN
-            RAISE EXCEPTION 'TEST FAILED: satellite row lock did not span the engine delete';
+        IF clock_timestamp() - transaction_timestamp() >= interval '15 seconds' THEN
+            RAISE EXCEPTION 'TEST FAILED: satellite row stayed locked during the engine delete';
         END IF;
         RETURN OLD;
     END $check$;
