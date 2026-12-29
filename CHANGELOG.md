@@ -138,6 +138,7 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   locking other candidates for the duration.
 - **Satellite retention:** The worker skips locked instances before deleting
   engine history and preserves local metadata for queued starts and cancellations.
+  It keeps the engine records of a start until its transaction ends.
   It removes unused timers separately and lets a history delete finish even
   when it takes longer than the satellite's maintenance slice, without keeping
   the satellite row locked or its connection open. It handles up to 1,000
