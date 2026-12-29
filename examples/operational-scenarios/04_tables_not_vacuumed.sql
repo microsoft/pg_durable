@@ -51,7 +51,8 @@ ORDER BY n_dead_tup DESC;
 -- This version chains stale-table detection, blocker identification,
 -- remediation, and vacuum into a durable function graph. Uses ~> (sequence)
 -- to ensure each step completes before the next. Configurable day threshold.
--- If the workflow fails mid-way, duroxide resumes from the last completed step.
+-- After a restart, pg_durable reuses recorded results. A failed step stops
+-- this workflow without an automatic retry.
 -- =============================================================================
 
 -- Track stale tables and remediation
