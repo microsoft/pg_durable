@@ -159,7 +159,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   graph contains a matching wait but no active recipient can receive the
   signal, `df.signal()` warns and still returns `OK`.
   At a loop restart, each recipient keeps the oldest 100 unmatched signals
-  across all names and discards the rest, even after `OK`.
+  across all names and discards the rest, even after `OK`. The same happens
+  about every five minutes while a workflow waits to load.
   **Upgrade:** For newly loaded workflows, retries and signals that arrive
   after a timeout can satisfy later waits, including later loop iterations.
   Stop resending once the workflow passes the wait. Use a unique signal

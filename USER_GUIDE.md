@@ -2063,6 +2063,12 @@ beyond that limit, even if `df.signal()` returned `OK` for each one.
 In rare cases, a signal sent while a loop is restarting is also lost after
 `OK`. If the workflow is still waiting for it, send it again.
 
+**A workflow without loops can restart too, before it loads.** If it cannot
+load for about five minutes, usually because the transaction that started it is
+still open, it restarts, and does so again about every five minutes until it
+loads. The same limit and the same rare loss apply to each restart. Before a
+workflow loads, every signal counts as unmatched.
+
 If two active parallel branches can wait on `approval`, each gets one copy.
 Their parent does not also get a copy for a later `approval` wait. All
 copies are enqueued in one transaction.

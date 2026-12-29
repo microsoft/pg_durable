@@ -187,10 +187,13 @@ SELECT df.start(
    and `df.signal()` still returns `OK`.
 
 Each recipient consumes its copies in order by name. An unmatched copy waits
-for a later subscription. At a loop restart, each recipient keeps the oldest
-100 unmatched messages across all names. In a workflow loaded before the
-upgrade, a copy matches only a subscription that already exists. Otherwise it
-can remain in the orchestration history, but the engine does not buffer it.
+for a later subscription. At a restart, each recipient keeps the oldest 100
+unmatched messages across all names. Loops restart between iterations. Any
+workflow also restarts after 64 attempts to load its graph, or about five
+minutes if the transaction that started it stays open. In a workflow loaded
+before the upgrade, a copy matches only a subscription that already exists.
+Otherwise it can remain in the orchestration history, but the engine does not
+buffer it.
 
 ## Error Handling
 
@@ -213,6 +216,6 @@ can remain in the orchestration history, but the engine does not buffer it.
 - [Signal E2E tests](../tests/e2e/sql/07_signals.sql) cover delivery, timeouts
   and payloads. The basic test resends, as callers of older workflows do.
 - [Queued signal E2E tests](../tests/e2e/sql/07_queued_signals.sql) cover early
-  signals, loop restarts and parallel branches.
+  signals, loop restarts, restarts before loading and parallel branches.
 - [Race E2E test](../tests/e2e/sql/23_signal_in_race.sql) exercises delivery
   to a parallel branch.
