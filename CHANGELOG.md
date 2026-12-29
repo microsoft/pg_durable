@@ -67,8 +67,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   connections for pages of successful or running workflows. It still checks
   every root after confirming an installation was removed.
 - **Signal documentation (#456):** `df.signal()` can return `OK` even
-  when a signal arrives too early and is dropped. The [guide](USER_GUIDE.md#signal-delivery)
-  explains when a single signal can satisfy several parallel waits.
+  when no wait receives the signal. The [guide](USER_GUIDE.md#signal-delivery)
+  explains when that happens and when several parallel waits each get a copy.
 - **Worker heartbeat:** A transient connection or query failure no longer causes the
   worker to rebuild a healthy runtime and risk repeating in-flight steps.
   Heartbeats now time out on lock waits and retry at the next interval.

@@ -269,8 +269,9 @@ df.wait_for_schedule('0 9 * * 1-5')   -- weekdays at 9am
 
 ### df.wait_for_signal(name [, timeout_seconds])
 
-Waits for an external signal. Signals processed before the wait is registered
-are dropped, not buffered. A node can show `running` before registration.
+Waits for an external signal. In a newly loaded workflow, a signal that
+arrives before the wait is queued for it. A workflow loaded before the upgrade
+drops it instead. See [Signal Delivery](../USER_GUIDE.md#signal-delivery).
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
@@ -593,11 +594,12 @@ transaction after the start commits. See [Waiting for Completion](../USER_GUIDE.
 ### df.signal(instance_id, signal_name [, signal_data])
 
 Sends a signal to an instance visible to the caller. A missing or inaccessible
-instance raises an error. `OK` confirms acceptance, not delivery: the engine
-can drop an early or unmatched signal, or ignore one if the workflow finishes
-first. One signal can satisfy all parallel waits already subscribed to the
-same name. During fan-out, pg_durable tries to send a copy only to branches
-it finds running. See [Signal Delivery](../USER_GUIDE.md#signal-delivery).
+instance raises an error. `OK` confirms acceptance, not delivery: the workflow
+can finish first, and a parallel branch or nested loop that has not started
+misses the signal. Each active branch that can wait on the name gets its own
+copy. A newly loaded workflow queues early signals by name. One loaded before
+the upgrade drops a signal that no wait has subscribed to. See
+[Signal Delivery](../USER_GUIDE.md#signal-delivery).
 
 Requires a read-write transaction and `UPDATE` on at least one column of
 `df.instances` for the `FOR KEY SHARE` lock. Standard grants include this;
