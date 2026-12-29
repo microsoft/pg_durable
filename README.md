@@ -11,7 +11,7 @@
 
 </div>
 
-Long-running, fault-tolerant SQL functions for teams that already keep their state in Postgres and want to stop stitching together cron jobs, workers, queues, and status tables to make background work reliable. Define the workflow in SQL, let pg_durable checkpoint each step, and resume after crashes, restarts, or failed steps.
+Long-running, fault-tolerant SQL functions for teams that already keep their state in Postgres and want to stop stitching together cron jobs, workers, queues, and status tables to make background work reliable. Define the workflow in SQL and let pg_durable record its progress so it can resume after a crash or restart.
 
 Durable execution is now a standard industry pattern, and pg_durable brings it inside Postgres with no extra service infrastructure required. Part of our mission to bring compute close to data.
 
@@ -27,7 +27,7 @@ Durable execution is now a standard industry pattern, and pg_durable brings it i
 
 ### The core idea
 
-A pg_durable function is a graph of SQL steps that PostgreSQL executes and checkpoints as it goes. If the database crashes, restarts, or a step fails, execution resumes from the last durable checkpoint instead of making you reconstruct state by hand.
+A pg_durable function is a graph of steps. After a restart, pg_durable reuses recorded results. A step can run again if its effects took place before its result was recorded, so [make side effects idempotent](USER_GUIDE.md#make-side-effects-idempotent). Retrying a reported SQL or HTTP failure is up to your workflow.
 
 <div align="center">
 
@@ -61,9 +61,9 @@ A pg_durable function is a graph of SQL steps that PostgreSQL executes and check
 ### What changes in your architecture
 
 - The workflow definition moves into SQL and starts with `df.start(...)`.
-- Retry state, progress tracking, and checkpointing move into Postgres instead of bespoke app code.
+- Progress tracking and checkpointing move into Postgres instead of bespoke app code.
 - Some app-tier workers, queue consumers, or scheduler glue can disappear entirely.
-- Operational visibility comes from Postgres tables such as `df.instances`, using the same auth and backup model as your data.
+- Check workflow status in Postgres tables such as `df.instances`. To preserve workflows, use a physical cluster backup. [A logical dump omits workflow metadata](USER_GUIDE.md#backup-and-restore).
 
 ### When not to use it
 
@@ -366,7 +366,7 @@ measurements are opt-in.
 pg_durable is a PostgreSQL extension (built with [pgrx](https://github.com/pgcentralfoundation/pgrx)) — everything runs inside the PostgreSQL server, no external services. The extension exposes a SQL DSL for building function graphs and registers a background worker that executes them durably on top of two lower-level Rust libraries:
 
 - [duroxide](https://github.com/microsoft/duroxide) — a durable task framework providing the orchestration runtime (deterministic replay, checkpoints, sub-orchestrations, timers).
-- [duroxide-pg](https://github.com/microsoft/duroxide-pg) — a PostgreSQL-backed state provider for duroxide. It persists runtime state (instances, history, work queues) in a dedicated `duroxide.*` schema owned by the extension.
+- [duroxide-pg](https://github.com/microsoft/duroxide-pg) — a PostgreSQL-backed state provider for duroxide. The worker creates the runtime tables (instances, history, work queues) in the control database's `_duroxide` schema (`duroxide` on older installations).
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
@@ -389,7 +389,7 @@ pg_durable is a PostgreSQL extension (built with [pgrx](https://github.com/pgcen
 │                                                                    │
 │  Schemas                                                           │
 │    df.*         DSL graphs (nodes, instances, vars)                │
-│    duroxide.*   runtime state (owned by duroxide-pg)               │
+│    _duroxide.*  runtime state in the control database              │
 └────────────────────────────────────────────────────────────────────┘
 ```
 

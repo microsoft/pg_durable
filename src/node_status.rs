@@ -215,6 +215,7 @@ fn children_of<N: NodeFacts>(n: &N) -> Vec<String> {
 /// `root_node`. The returned map has one entry per node id present in `nodes`.
 pub fn infer_statuses<N: NodeFacts>(
     root_node: Option<&str>,
+    instance_status: Option<&str>,
     nodes: &HashMap<String, N>,
 ) -> HashMap<String, Inferred> {
     // A walk frame: (node id, nearest terminal ancestor id, highest-generation
@@ -340,6 +341,16 @@ pub fn infer_statuses<N: NodeFacts>(
         );
     }
 
+    // The instance can end without a final node write. Apply this after
+    // inferring loop re-entry so a superseded outcome cannot stay pending.
+    if matches!(instance_status, Some("cancelled" | "failed")) {
+        for inferred in out.values_mut() {
+            if matches!(inferred.status.as_str(), "pending" | "running") {
+                inferred.status = "skipped".into();
+                inferred.from_ancestor_id = None;
+            }
+        }
+    }
     out
 }
 
@@ -443,7 +454,7 @@ mod tests {
             ("else", TestNode::new("SQL").status("pending")),
         ]);
 
-        let out = infer_statuses(Some("if"), &g);
+        let out = infer_statuses(Some("if"), Some("completed"), &g);
 
         assert_eq!(status_of(&out, "then"), "completed");
         assert_eq!(status_of(&out, "else"), "skipped");
@@ -469,7 +480,7 @@ mod tests {
             ("b", TestNode::new("SQL").status("pending")),
         ]);
 
-        let out = infer_statuses(Some("then"), &g);
+        let out = infer_statuses(Some("then"), Some("failed"), &g);
 
         assert_eq!(status_of(&out, "a"), "failed");
         assert_eq!(status_of(&out, "b"), "skipped");
@@ -495,7 +506,7 @@ mod tests {
             ("lose", TestNode::new("SLEEP").status("running").gen("i::1")),
         ]);
 
-        let out = infer_statuses(Some("race"), &g);
+        let out = infer_statuses(Some("race"), Some("completed"), &g);
 
         assert_eq!(status_of(&out, "win"), "completed");
         assert_eq!(status_of(&out, "lose"), "skipped");
@@ -521,7 +532,7 @@ mod tests {
             ("b", TestNode::new("SQL").status("completed").gen("i::1")),
         ]);
 
-        let out = infer_statuses(Some("then"), &g);
+        let out = infer_statuses(Some("then"), Some("completed"), &g);
 
         for id in ["then", "a", "b"] {
             assert_eq!(status_of(&out, id), "completed");
@@ -563,7 +574,7 @@ mod tests {
             ),
             (
                 "sleep5",
-                TestNode::new("SLEEP").status("completed").gen("i::1"),
+                TestNode::new("SLEEP").status("failed").gen("i::1"),
             ),
             (
                 "insert",
@@ -575,7 +586,7 @@ mod tests {
             ),
         ]);
 
-        let out = infer_statuses(Some("loop"), &g);
+        let out = infer_statuses(Some("loop"), Some("running"), &g);
 
         for id in ["outer", "inner", "sleep5", "insert", "sleep2"] {
             assert_eq!(
@@ -583,6 +594,12 @@ mod tests {
                 "pending",
                 "superseded body node {id} should read pending"
             );
+        }
+        for status in ["cancelled", "failed"] {
+            let finished = infer_statuses(Some("loop"), Some(status), &g);
+            assert!(finished
+                .values()
+                .all(|node| node.status == "skipped" && node.from_ancestor_id.is_none()));
         }
     }
 
@@ -615,7 +632,7 @@ mod tests {
             ("else", TestNode::new("SQL").status("completed").gen("i::1")),
         ]);
 
-        let out = infer_statuses(Some("loop"), &g);
+        let out = infer_statuses(Some("loop"), Some("running"), &g);
 
         assert_eq!(status_of(&out, "then"), "completed");
         assert_eq!(status_of(&out, "else"), "skipped");

@@ -175,7 +175,7 @@ pub fn is_role_superuser_oid(role_oid: pgrx::pg_sys::Oid) -> Result<bool, String
 }
 
 /// Returns `true` if the role identified by `role_name` is a PostgreSQL superuser.
-/// Issues a single async query against `pg_catalog.pg_roles` using the provided pool.
+/// Issues a single async query against `pg_catalog.pg_roles` in the provided transaction.
 /// Must be called from an async context (background worker).
 ///
 /// The lookup runs inside a short-lived transaction that applies server-side
@@ -183,9 +183,11 @@ pub fn is_role_superuser_oid(role_oid: pgrx::pg_sys::Oid) -> Result<bool, String
 /// conflicting lock on the role catalog) is cancelled by PostgreSQL and its
 /// connection returned cleanly to the pool, rather than pinning a management
 /// connection until a client-side deadline drops the in-flight future.
-pub async fn is_role_superuser_name(pool: &sqlx::PgPool, role_name: &str) -> Result<bool, String> {
+pub async fn is_role_superuser_name(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    role_name: &str,
+) -> Result<bool, String> {
     let err = |e: sqlx::Error| format!("superuser check failed for role '{}': {}", role_name, e);
-    let mut tx = pool.begin().await.map_err(err)?;
     sqlx::query("SET LOCAL statement_timeout = '1500ms'")
         .execute(&mut *tx)
         .await
@@ -214,6 +216,10 @@ pub const MAX_GRAPH_DEPTH: usize = 256;
 /// Maximum number of nodes allowed in a single workflow instance. Prevents
 /// unbounded INSERTs and memory exhaustion from extremely large graphs.
 pub const MAX_GRAPH_NODES: usize = 10_000;
+
+/// Match the range of df.wait_for_signal's integer timeout. Milliseconds
+/// and the resulting PostgreSQL timestamp must both remain representable.
+pub(crate) const MAX_TIMER_SECONDS: u64 = i32::MAX as u64;
 
 /// Generate a short 8-character ID from a UUID.
 ///
@@ -383,44 +389,84 @@ async fn connect_as_user_with_application_name(
         options = options.disable_statement_logging();
     }
 
-    let connect_future = sqlx::postgres::PgConnection::connect_with(&options);
-    let mut conn = tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), connect_future)
-        .await
-        .map_err(|_| {
-            format!(
-                "Connection to database '{}' as '{}' timed out after {}s",
-                db, user, CONNECT_TIMEOUT_SECS
-            )
-        })?
-        .map_err(|e| {
-            format!(
-                "Failed to connect to database '{}' as '{}'. Error: {}",
-                db, user, e
-            )
-        })?;
-
-    // Old histories may already carry the worker's name. Check the actual
-    // session before handing it to user SQL; don't override user GUCs here.
     let worker = get_worker_role();
-    let marked = sqlx::query(
-        "SELECT pg_catalog.set_config('df.in_workflow', 'true', false)
-         WHERE NOT EXISTS (
-             SELECT FROM pg_catalog.pg_roles
-             WHERE rolname OPERATOR(pg_catalog.=) $1 AND NOT rolsuper
-               AND (rolname OPERATOR(pg_catalog.=) SESSION_USER
-                    OR rolname OPERATOR(pg_catalog.=) CURRENT_USER))",
-    )
-    .bind(&worker)
-    .fetch_optional(&mut conn)
-    .await
-    .map_err(|e| format!("SET df.in_workflow failed: {}", e))?;
-    if marked.is_none() {
-        return Err(format!(
-            "pg_durable worker role {worker:?} cannot submit or execute workflows"
-        ));
-    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(CONNECT_TIMEOUT_SECS);
+    for cap_at_startup in [false, true] {
+        // SET cannot shorten a timer already armed by the first command.
+        // Avoid a second login for intervals up to 30s: the first check
+        // normally precedes a failed renewal (25s) plus its 10s grace period.
+        if cap_at_startup {
+            options = options.options([("client_connection_check_interval", "1s")]);
+        }
+        let connect_future = async {
+            // SQLx closes the socket without waiting for PostgreSQL to release
+            // the old role slot. Only the replacement can race that release.
+            let mut backoff_ms = [15, 30, 60, 120, 240, 480].into_iter();
+            loop {
+                match sqlx::postgres::PgConnection::connect_with(&options).await {
+                    Err(e)
+                        if cap_at_startup
+                            && e.as_database_error().and_then(|e| e.code()).as_deref()
+                                == Some("53300") =>
+                    {
+                        let Some(delay) = backoff_ms.next() else {
+                            return Err(e);
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    result => return result,
+                }
+            }
+        };
+        let mut conn = tokio::time::timeout_at(deadline, connect_future)
+            .await
+            .map_err(|_| {
+                format!(
+                    "Connection to database '{}' as '{}' timed out after {}s",
+                    db, user, CONNECT_TIMEOUT_SECS
+                )
+            })?
+            .map_err(|e| {
+                format!(
+                    "Failed to connect to database '{}' as '{}'. Error: {}",
+                    db, user, e
+                )
+            })?;
 
-    Ok(conn)
+        // Old histories may already carry the worker's name. Check the actual
+        // session, including a replacement, before handing it to user SQL.
+        let needs_reconnect = sqlx::query_scalar::<_, bool>(
+            "SELECT $2 AND COALESCE(check_interval OPERATOR(pg_catalog.>) '30s'::pg_catalog.interval, false),
+                    pg_catalog.set_config('df.in_workflow', 'true', false),
+                    CASE WHEN $2 AND (check_interval OPERATOR(pg_catalog.=) '0'::pg_catalog.interval
+                              OR (check_interval OPERATOR(pg_catalog.>) '1s'::pg_catalog.interval
+                                  AND check_interval OPERATOR(pg_catalog.<=) '30s'::pg_catalog.interval))
+                         THEN pg_catalog.set_config('client_connection_check_interval', '1s', false)
+                    END
+             FROM (SELECT pg_catalog.current_setting('client_connection_check_interval', true)
+                          ::pg_catalog.interval AS check_interval) settings
+             WHERE NOT EXISTS (
+                 SELECT FROM pg_catalog.pg_roles
+                 WHERE rolname OPERATOR(pg_catalog.=) $1 AND NOT rolsuper
+                   AND (rolname OPERATOR(pg_catalog.=) SESSION_USER
+                        OR rolname OPERATOR(pg_catalog.=) CURRENT_USER))",
+        )
+        .bind(&worker)
+        .bind(application_name == WORKER_WORKFLOW_SQL_APPLICATION_NAME)
+        .fetch_optional(&mut conn)
+        .await
+        .map_err(|e| format!("SET df.in_workflow failed: {e}"))?
+        .ok_or_else(|| {
+            format!("pg_durable worker role {worker:?} cannot submit or execute workflows")
+        })?;
+        if !needs_reconnect {
+            return Ok(conn);
+        }
+        conn.close()
+            .await
+            .map_err(|e| format!("Failed to close workflow connection before reconnecting: {e}"))?;
+    }
+    Err("PostgreSQL did not apply client_connection_check_interval at startup".into())
 }
 
 /// Legacy duroxide provider schema name used by installs created before the
@@ -1556,6 +1602,20 @@ pub(crate) fn flatten_graph(
     Ok((root_id, nodes))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NamedResultsVersion {
+    #[default]
+    Legacy,
+    V1,
+}
+
+impl NamedResultsVersion {
+    pub(crate) fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+}
+
 /// Represents the entire function graph for an instance
 /// Note: Uses BTreeMap for deterministic serialization order (required for Duroxide replay)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1565,6 +1625,8 @@ pub struct FunctionGraph {
     #[serde(default, skip_serializing_if = "SignalDelivery::is_positional")]
     pub signal_delivery: SignalDelivery,
     pub nodes: std::collections::BTreeMap<String, FunctionNode>,
+    #[serde(default, skip_serializing_if = "NamedResultsVersion::is_legacy")]
+    pub named_results_version: NamedResultsVersion,
     #[serde(default, skip_serializing_if = "SqlQuotingVersion::is_legacy")]
     pub sql_quoting_version: SqlQuotingVersion,
 }
@@ -1683,6 +1745,13 @@ pub struct FunctionInput {
     /// bounded separately (see `MAX_GRAPH_RETRY_ATTEMPTS`).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub graph_retry_attempt: u32,
+    /// Carried only across root-loop generations of versioned graphs.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::HashMap::is_empty",
+        serialize_with = "serialize_string_map"
+    )]
+    pub results: std::collections::HashMap<String, String>,
 }
 
 pub(crate) fn serialize_string_map<S>(
@@ -3059,6 +3128,7 @@ mod tests {
         let forward_input = FunctionInput {
             instance_id: "instance".to_string(),
             label: None,
+            results: forward.clone(),
             vars: forward,
             loop_iteration: 0,
             graph: None,
@@ -3069,6 +3139,7 @@ mod tests {
         let reverse_input = FunctionInput {
             instance_id: "instance".to_string(),
             label: None,
+            results: reverse.clone(),
             vars: reverse,
             loop_iteration: 0,
             graph: None,
@@ -3095,6 +3166,7 @@ mod tests {
             instance_id: "abc12345".to_string(),
             label: None,
             vars: std::collections::HashMap::new(),
+            results: std::collections::HashMap::new(),
             loop_iteration: 0,
             graph: None,
             origin_xid: Some("123456".to_string()),
@@ -3425,6 +3497,7 @@ mod tests {
         let legacy = r#"{"instance_id":"instance","root_node_id":"root","nodes":{}}"#;
         let mut graph: FunctionGraph = serde_json::from_str(legacy).unwrap();
         assert_eq!(graph.sql_quoting_version, SqlQuotingVersion::Legacy);
+        assert_eq!(graph.named_results_version, NamedResultsVersion::Legacy);
         assert_eq!(serde_json::to_string(&graph).unwrap(), legacy);
 
         graph.sql_quoting_version = SqlQuotingVersion::V1;

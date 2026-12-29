@@ -51,8 +51,8 @@ ORDER BY txid_remaining ASC;
 -- This version chains wraparound detection, at-risk table identification,
 -- blocker remediation, and targeted VACUUM FREEZE into a durable function
 -- graph. Uses ~> (sequence) to ensure each step completes before the next.
--- If the workflow fails (e.g., vacuum killed by OOM), duroxide resumes from
--- the last completed step on retry.
+-- After a restart, pg_durable reuses recorded results. A failed step stops
+-- this workflow without an automatic retry.
 -- =============================================================================
 
 -- Track wraparound diagnostics

@@ -8,7 +8,7 @@
 //! - No random numbers, current time, or other non-deterministic sources
 //! - Same input must always produce the same scheduling decisions
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -20,8 +20,8 @@ use crate::activities;
 use crate::activities::load_function_graph::{TransactionAwareLoadInput, TransactionGraphProbe};
 use crate::types::{
     evaluate_condition, string_map_to_json, substitute_all_raw, substitute_all_with_options,
-    FunctionGraph, FunctionInput, FunctionNode, LoopConfig, SignalDelivery, SqlQuotingVersion,
-    SystemVars,
+    FunctionGraph, FunctionInput, FunctionNode, LoopConfig, NamedResultsVersion, SignalDelivery,
+    SqlQuotingVersion, SystemVars,
 };
 
 /// Orchestration name for ExecuteFunctionGraph
@@ -90,10 +90,39 @@ struct SubtreeInput {
     iteration: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     failure_isolated: bool,
+    /// Only a restart of this subtree inherits its earlier assignments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assigned: Option<BTreeSet<String>>,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[derive(Default)]
+struct NamedResults {
+    values: HashMap<String, String>,
+    assigned: Option<BTreeSet<String>>,
+}
+
+impl NamedResults {
+    fn new(
+        version: NamedResultsVersion,
+        values: HashMap<String, String>,
+        assigned: Option<BTreeSet<String>>,
+    ) -> Self {
+        Self {
+            values,
+            assigned: (!version.is_legacy()).then(|| assigned.unwrap_or_default()),
+        }
+    }
+
+    fn insert(&mut self, name: String, value: String) {
+        if let Some(assigned) = &mut self.assigned {
+            assigned.insert(name.clone());
+        }
+        self.values.insert(name, value);
+    }
 }
 
 /// Control-flow-aware error type returned by every node handler.
@@ -150,7 +179,7 @@ pub(crate) const GRAPH_WAIT_POLLS_PER_EXECUTION: u32 = 64;
 /// Bound on how many transient `Retry` outcomes (DB errors, query timeouts,
 /// snapshot-visibility lag - see `probe_transaction`) a single graph admission
 /// will absorb before failing the orchestration outright. Unlike waiting on
-/// the caller's own open transaction (`InProgress`, legitimately unbounded),
+/// the caller's open transaction, a connection slot or a metadata lock (`InProgress`),
 /// these retries indicate the worker's own machinery is unhealthy, and
 /// polling forever would hide a permanent problem behind misleading
 /// "waiting on transaction" logs.
@@ -236,7 +265,7 @@ async fn load_initial_graph(
             TransactionGraphProbe::InProgress => {
                 let delay = transaction_poll_delay(wait_attempt);
                 ctx.trace_info(format!(
-                    "Instance {} graph is waiting on origin transaction {}; retrying in {:?}",
+                    "Instance {} graph is waiting for origin transaction {}, a connection slot or a metadata lock; retrying in {:?}",
                     input.instance_id, origin_xid, delay
                 ));
                 ctx.schedule_timer(delay).await;
@@ -380,7 +409,7 @@ enum FailureIsolatedBodyOutcome {
 
 fn classify_isolated_body_result(
     result: Result<String, String>,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
 ) -> Result<FailureIsolatedBodyOutcome, NodeError> {
     match result {
         Ok(raw) => match parse_subtree_envelope(&raw, "LOOP iteration", results) {
@@ -409,6 +438,9 @@ struct SubtreeEnvelope {
     result: String,
     #[serde(serialize_with = "crate::types::serialize_string_map")]
     results: HashMap<String, String>,
+    /// An empty set means no assignments. Legacy envelopes omit the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assigned: Option<BTreeSet<String>>,
 }
 
 /// Durably drive a *terminal* `df.instances` status write to completion.
@@ -540,7 +572,7 @@ pub async fn execute(ctx: OrchestrationContext, input_json: String) -> Result<St
         )
         .await;
 
-    let mut results: HashMap<String, String> = HashMap::new();
+    let mut results = NamedResults::new(graph.named_results_version, input.results, None);
 
     // Create execution context with vars
     let exec_ctx = ExecutionContext {
@@ -640,7 +672,7 @@ pub async fn execute_subtree(
             Ok((graph, results, vars))
         });
 
-    let (graph, mut results, vars) = match parsed {
+    let (graph, values, vars) = match parsed {
         Ok(parsed) => parsed,
         Err(e) => {
             let (status_input, e) = fail(&ctx, e);
@@ -651,6 +683,7 @@ pub async fn execute_subtree(
         }
     };
 
+    let mut results = NamedResults::new(graph.named_results_version, values, input.assigned);
     let exec_ctx = ExecutionContext {
         vars,
         label: input.label.clone(),
@@ -670,7 +703,7 @@ pub async fn execute_subtree(
     // When the root node is a loop that needs another iteration it calls `continue_as_new`,
     // whose future never resolves — so none of the arms below run for a continuing
     // generation, and no envelope is produced until the loop actually exits.
-    let envelope = match execute_function_node_with_vars(
+    let (control, result) = match execute_function_node_with_vars(
         &ctx,
         &graph,
         &input.node_id,
@@ -681,22 +714,14 @@ pub async fn execute_subtree(
     {
         Ok(result) => {
             ctx.trace_info(format!("ExecuteSubtree: node {} completed", input.node_id));
-            SubtreeEnvelope {
-                control: Some(SubtreeControl::Normal),
-                result,
-                results,
-            }
+            (SubtreeControl::Normal, result)
         }
         Err(NodeError::Break(value)) => {
             ctx.trace_info(format!(
                 "ExecuteSubtree: node {} broke (propagating)",
                 input.node_id
             ));
-            SubtreeEnvelope {
-                control: Some(SubtreeControl::Break),
-                result: value,
-                results,
-            }
+            (SubtreeControl::Break, value)
         }
         Err(NodeError::Application(error)) => {
             return Err(encode_subtree_application_failure(&error));
@@ -704,8 +729,13 @@ pub async fn execute_subtree(
         Err(NodeError::Failure(error)) => return Err(error),
     };
 
-    serde_json::to_string(&envelope)
-        .map_err(|e| format!("Failed to serialize subtree envelope: {e}"))
+    serde_json::to_string(&SubtreeEnvelope {
+        control: Some(control),
+        result,
+        results: results.values,
+        assigned: results.assigned,
+    })
+    .map_err(|e| format!("Failed to serialize subtree envelope: {e}"))
 }
 
 /// Build the `execute_subtree` input for a child rooted at `node_id`.
@@ -732,6 +762,7 @@ fn build_subtree_input(
         label: exec_ctx.label.clone(),
         iteration: 0,
         failure_isolated: exec_ctx.failure_isolated,
+        assigned: None,
     };
     serde_json::to_string(&input).map_err(|e| format!("Failed to serialize subtree input: {e}"))
 }
@@ -795,7 +826,7 @@ async fn execute_function_node_with_vars(
     ctx: &OrchestrationContext,
     graph: &FunctionGraph,
     node_id: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
 ) -> NodeResult {
     let node = graph
@@ -877,7 +908,7 @@ async fn execute_node_inner(
     graph: &FunctionGraph,
     node_id: &str,
     node: &FunctionNode,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
 ) -> NodeResult {
     // Build system vars
@@ -924,7 +955,7 @@ async fn execute_sql_node(
     ctx: &OrchestrationContext,
     node: &FunctionNode,
     node_id: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
     sys_vars: &SystemVars,
     sql_quoting_version: SqlQuotingVersion,
@@ -936,7 +967,7 @@ async fn execute_sql_node(
 
     let final_query = substitute_all_with_options(
         query,
-        results,
+        &results.values,
         &exec_ctx.vars,
         sys_vars,
         Some(sql_quoting_version),
@@ -971,7 +1002,7 @@ fn store_named_result(
     ctx: &OrchestrationContext,
     node: &FunctionNode,
     result: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     node_label: &str,
 ) {
     if let Some(name) = &node.result_name {
@@ -985,7 +1016,7 @@ async fn execute_then_node(
     graph: &FunctionGraph,
     node: &FunctionNode,
     node_id: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
 ) -> NodeResult {
     let left_id = node
@@ -1014,6 +1045,12 @@ async fn execute_then_node(
     Ok(right_result)
 }
 
+// Raw graphs can bypass the DSL validation. Keep the timer operation in
+// place for replay and bound its delay before the engine converts it to ms.
+fn timer_delay(seconds: u64) -> Duration {
+    Duration::from_secs(seconds.min(crate::types::MAX_TIMER_SECONDS))
+}
+
 async fn execute_sleep_node(
     ctx: &OrchestrationContext,
     node: &FunctionNode,
@@ -1028,9 +1065,11 @@ async fn execute_sleep_node(
         .parse()
         .map_err(|_| format!("Invalid sleep duration: {seconds_str}"))?;
 
-    ctx.trace_info(format!("Sleeping for {seconds} seconds"));
-    ctx.schedule_timer(Duration::from_secs(seconds)).await;
+    let delay = timer_delay(seconds);
+    ctx.trace_info(format!("Sleeping for {} seconds", delay.as_secs()));
+    ctx.schedule_timer(delay).await;
 
+    // Older histories can already contain this result in later activity inputs.
     Ok(format!(r#"{{"slept": true, "seconds": {seconds}}}"#))
 }
 
@@ -1192,7 +1231,7 @@ async fn run_loop_iteration(
     node: &FunctionNode,
     body_id: &str,
     condition_node: Option<&str>,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
 ) -> Result<Option<String>, NodeError> {
     // The loop is where `NodeError::Break` is caught: a break unwinds through the body via
@@ -1230,7 +1269,7 @@ async fn evaluate_loop_condition(
     node: &FunctionNode,
     condition_node: Option<&str>,
     body_result: String,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
 ) -> Result<Option<String>, NodeError> {
     if let Some(condition_node_id) = condition_node {
@@ -1269,12 +1308,12 @@ async fn run_failure_isolated_body(
     graph: &FunctionGraph,
     loop_node_id: &str,
     body_id: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
 ) -> Result<FailureIsolatedBodyOutcome, NodeError> {
     let mut child_exec_ctx = exec_ctx.clone();
     child_exec_ctx.failure_isolated = true;
-    let child_input = build_subtree_input(graph, body_id, results, &child_exec_ctx)?;
+    let child_input = build_subtree_input(graph, body_id, &results.values, &child_exec_ctx)?;
     let child_id = subtree_instance_id(ctx, body_id);
 
     ctx.trace_info(format!(
@@ -1313,7 +1352,7 @@ async fn execute_loop_node(
     graph: &FunctionGraph,
     node: &FunctionNode,
     node_id: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
 ) -> NodeResult {
     debug_assert_eq!(
@@ -1405,15 +1444,8 @@ async fn execute_loop_node(
         }
     }
 
-    // Rebuild this orchestration's own input for the next generation. The root
-    // orchestration re-enters with a `FunctionInput` (named results are rebuilt from
-    // scratch, as they always have been); an `execute_subtree` child re-enters with a
-    // `SubtreeInput` that threads the accumulated named results forward.
-    // Rebuild this orchestration's own input for the next generation. The root
-    // orchestration re-enters with a `FunctionInput` (named results are rebuilt from
-    // scratch, as they always have been); an `execute_subtree` child re-enters with a
-    // `SubtreeInput` that threads the accumulated named results forward. Both carry the
-    // graph snapshot forward so no generation re-reads `df.nodes`.
+    // Legacy root loops started each generation without named results. Keep their
+    // continuation bytes and subsequent substitutions unchanged.
     let graph_json =
         serde_json::to_string(graph).map_err(|e| format!("Failed to serialize graph: {e}"))?;
     let new_input_json = match exec_ctx.continuation {
@@ -1422,6 +1454,10 @@ async fn execute_loop_node(
                 instance_id: graph.instance_id.clone(),
                 label: exec_ctx.label.clone(),
                 vars: exec_ctx.vars.clone(),
+                results: match graph.named_results_version {
+                    NamedResultsVersion::Legacy => HashMap::new(),
+                    NamedResultsVersion::V1 => std::mem::take(&mut results.values),
+                },
                 loop_iteration: next_iteration,
                 graph: Some(graph_json),
                 origin_xid: None,
@@ -1436,7 +1472,7 @@ async fn execute_loop_node(
                 instance_id: graph.instance_id.clone(),
                 node_id: node_id.to_string(),
                 graph: graph_json,
-                results: string_map_to_json(results)
+                results: string_map_to_json(&results.values)
                     .map_err(|e| format!("Failed to serialize updated results: {e}"))?,
                 vars: Some(
                     string_map_to_json(&exec_ctx.vars)
@@ -1445,6 +1481,7 @@ async fn execute_loop_node(
                 label: exec_ctx.label.clone(),
                 iteration: next_iteration,
                 failure_isolated: exec_ctx.failure_isolated,
+                assigned: results.assigned.take(),
             };
             serde_json::to_string(&new_input)
                 .map_err(|e| format!("Failed to serialize loop input: {e}"))?
@@ -1478,7 +1515,7 @@ async fn execute_loop_suborchestration(
     graph: &FunctionGraph,
     node: &FunctionNode,
     node_id: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
 ) -> NodeResult {
     // Validate the loop has a body before spawning the child sub-orchestration.
@@ -1492,7 +1529,7 @@ async fn execute_loop_suborchestration(
         .await;
     }
 
-    let loop_input = match build_subtree_input(graph, node_id, results, exec_ctx) {
+    let loop_input = match build_subtree_input(graph, node_id, &results.values, exec_ctx) {
         Ok(input) => input,
         Err(e) => {
             return fail_loop_before_start(ctx, graph, node_id, e).await;
@@ -1571,7 +1608,7 @@ async fn execute_if_node(
     graph: &FunctionGraph,
     node: &FunctionNode,
     node_id: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
 ) -> NodeResult {
     let config_str = node
@@ -1597,6 +1634,7 @@ async fn execute_if_node(
                 .as_str()
                 .ok_or_else(|| "df.if_rows: missing result_name".to_string())?;
             let result_json = results
+                .values
                 .get(result_name)
                 .ok_or_else(|| format!("df.if_rows: result '{result_name}' not found"))?;
             let parsed: serde_json::Value = serde_json::from_str(result_json)
@@ -1683,11 +1721,26 @@ fn parse_legacy_break_sentinel(raw: &str) -> Option<String> {
 fn parse_subtree_envelope(
     raw: &str,
     context: &str,
-    parent_results: &mut HashMap<String, String>,
+    parent_results: &mut NamedResults,
 ) -> NodeResult {
-    let envelope: SubtreeEnvelope =
+    let mut envelope: SubtreeEnvelope =
         serde_json::from_str(raw).map_err(|e| format!("{context} envelope parse error: {e}"))?;
-    parent_results.extend(envelope.results);
+    if parent_results.assigned.is_some() {
+        // An explicit reset can equal the inherited value. Propagate only
+        // actual assignments, including those made by nested children.
+        let assigned = envelope
+            .assigned
+            .ok_or_else(|| format!("{context} envelope missing assigned names"))?;
+        for name in assigned {
+            let value = envelope
+                .results
+                .remove(&name)
+                .ok_or_else(|| format!("{context} envelope missing assigned result {name}"))?;
+            parent_results.insert(name, value);
+        }
+    } else {
+        parent_results.values.extend(envelope.results);
+    }
     match envelope.control {
         Some(SubtreeControl::Break) => Err(NodeError::Break(envelope.result)),
         // A new binary always writes an explicit `control`, so `Some(Normal)` is a genuine
@@ -1741,7 +1794,7 @@ async fn execute_join_node(
     graph: &FunctionGraph,
     node: &FunctionNode,
     node_id: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
 ) -> NodeResult {
     let left_id = node
@@ -1780,7 +1833,7 @@ async fn execute_join_node(
     // way, and every branch returns a `SubtreeEnvelope`.
     let mut durable_futures = Vec::new();
     for child_root in &branch_ids {
-        let input = build_subtree_input(graph, child_root, results, exec_ctx)?;
+        let input = build_subtree_input(graph, child_root, &results.values, exec_ctx)?;
         let fut = ctx.schedule_sub_orchestration_with_id(
             SUBTREE_NAME,
             subtree_instance_id(ctx, child_root),
@@ -1792,38 +1845,25 @@ async fn execute_join_node(
     // Use ctx.join() - Duroxide's proper join method for parallel execution
     let results_vec = ctx.join(durable_futures).await;
 
-    // Process results - join now returns Vec<Result<String, String>> directly.
-    // Each Ok value is a JSON envelope {"result": "...", "results": {...}} produced by
-    // execute_subtree; unwrap it and merge the branch's named results into the parent map.
+    // All branches already received the pre-JOIN snapshot. Merge in branch
+    // order, regardless of completion order, so the last assignment wins.
     let mut join_results: Vec<serde_json::Value> = Vec::new();
     let mut selected_error: Option<(NodeError, Option<String>)> = None;
     for (i, result) in results_vec.into_iter().enumerate() {
-        match result {
+        let (error, loop_node_id) = match result {
             Ok(r) => {
                 let context = format!("JOIN branch {}", i + 1);
-                match parse_subtree_envelope(&r, &context, results) {
-                    Ok(branch_result) => {
-                        match serde_json::from_str::<serde_json::Value>(&branch_result) {
-                            Ok(parsed) => join_results.push(parsed),
-                            Err(e) => {
-                                let error = NodeError::Failure(format!(
-                                    "JOIN branch {} result parse error: {}",
-                                    i + 1,
-                                    e
-                                ));
-                                if !exec_ctx.failure_isolated {
-                                    return Err(error);
-                                }
-                                retain_higher_priority_join_error(&mut selected_error, error, None);
-                            }
-                        }
+                let branch = parse_subtree_envelope(&r, &context, results).and_then(|value| {
+                    serde_json::from_str(&value).map_err(|e| {
+                        NodeError::Failure(format!("{context} result parse error: {e}"))
+                    })
+                });
+                match branch {
+                    Ok(value) => {
+                        join_results.push(value);
+                        continue;
                     }
-                    Err(error) => {
-                        if !exec_ctx.failure_isolated {
-                            return Err(error);
-                        }
-                        retain_higher_priority_join_error(&mut selected_error, error, None);
-                    }
+                    Err(error) => (error, None),
                 }
             }
             Err(e) => {
@@ -1835,13 +1875,17 @@ async fn execute_join_node(
                     .map(|branch| branch.node_type.eq_ignore_ascii_case("loop"))
                     .unwrap_or(false)
                     .then(|| branch_ids[i].clone());
-                if !exec_ctx.failure_isolated {
-                    if let Some(loop_node_id) = loop_node_id {
-                        return fail_loop_child_future(ctx, graph, &loop_node_id, error).await;
-                    }
-                    return Err(error);
-                }
-                retain_higher_priority_join_error(&mut selected_error, error, loop_node_id);
+                (error, loop_node_id)
+            }
+        };
+        if exec_ctx.failure_isolated {
+            retain_higher_priority_join_error(&mut selected_error, error, loop_node_id);
+        } else {
+            // Keep the first error, but collect sibling results before propagating
+            // a break. Legacy histories stopped merging at the first error.
+            selected_error.get_or_insert((error, loop_node_id));
+            if graph.named_results_version.is_legacy() {
+                break;
             }
         }
     }
@@ -1874,7 +1918,7 @@ async fn execute_race_node(
     graph: &FunctionGraph,
     node: &FunctionNode,
     node_id: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
 ) -> NodeResult {
     let left_id = node
@@ -1892,8 +1936,8 @@ async fn execute_race_node(
     // generation-stamped instance id so its node stamps carry the root loop generation (see
     // `subtree_instance_id`). A branch whose root is a loop needs no special case:
     // `execute_subtree` runs a root loop inline and drives its own `continue_as_new`.
-    let left_input = build_subtree_input(graph, left_id, results, exec_ctx)?;
-    let right_input = build_subtree_input(graph, right_id, results, exec_ctx)?;
+    let left_input = build_subtree_input(graph, left_id, &results.values, exec_ctx)?;
+    let right_input = build_subtree_input(graph, right_id, &results.values, exec_ctx)?;
     let left_fut = ctx.schedule_sub_orchestration_with_id(
         SUBTREE_NAME,
         subtree_instance_id(ctx, left_id),
@@ -1965,7 +2009,7 @@ async fn execute_http_node(
     ctx: &OrchestrationContext,
     node: &FunctionNode,
     node_id: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
     sys_vars: &SystemVars,
 ) -> NodeResult {
@@ -1980,13 +2024,13 @@ async fn execute_http_node(
 
     // Substitute variables in body if present
     if let Some(body) = config.get("body").and_then(|b| b.as_str()) {
-        let substituted_body = substitute_all_raw(body, results, &exec_ctx.vars, sys_vars)?;
+        let substituted_body = substitute_all_raw(body, &results.values, &exec_ctx.vars, sys_vars)?;
         config["body"] = serde_json::Value::String(substituted_body);
     }
 
     // Substitute variables in URL if present
     if let Some(url) = config.get("url").and_then(|u| u.as_str()) {
-        let substituted_url = substitute_all_raw(url, results, &exec_ctx.vars, sys_vars)?;
+        let substituted_url = substitute_all_raw(url, &results.values, &exec_ctx.vars, sys_vars)?;
         config["url"] = serde_json::Value::String(substituted_url);
     }
 
@@ -1999,7 +2043,8 @@ async fn execute_http_node(
         for key in sorted_keys {
             if let Some(value) = headers.get(key) {
                 if let Some(v) = value.as_str() {
-                    let substituted = substitute_all_raw(v, results, &exec_ctx.vars, sys_vars)?;
+                    let substituted =
+                        substitute_all_raw(v, &results.values, &exec_ctx.vars, sys_vars)?;
                     new_headers.insert(key.clone(), serde_json::Value::String(substituted));
                 } else {
                     new_headers.insert(key.clone(), value.clone());
@@ -2046,7 +2091,7 @@ async fn execute_http_multipart_node(
     ctx: &OrchestrationContext,
     node: &FunctionNode,
     node_id: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     exec_ctx: &ExecutionContext,
     sys_vars: &SystemVars,
 ) -> NodeResult {
@@ -2060,7 +2105,7 @@ async fn execute_http_multipart_node(
 
     // Substitute variables in URL.
     if let Some(url) = config.get("url").and_then(|u| u.as_str()) {
-        let substituted_url = substitute_all_raw(url, results, &exec_ctx.vars, sys_vars)?;
+        let substituted_url = substitute_all_raw(url, &results.values, &exec_ctx.vars, sys_vars)?;
         config["url"] = serde_json::Value::String(substituted_url);
     }
 
@@ -2072,7 +2117,8 @@ async fn execute_http_multipart_node(
         for key in sorted_keys {
             if let Some(value) = headers.get(key) {
                 if let Some(v) = value.as_str() {
-                    let substituted = substitute_all_raw(v, results, &exec_ctx.vars, sys_vars)?;
+                    let substituted =
+                        substitute_all_raw(v, &results.values, &exec_ctx.vars, sys_vars)?;
                     new_headers.insert(key.clone(), serde_json::Value::String(substituted));
                 } else {
                     new_headers.insert(key.clone(), value.clone());
@@ -2095,17 +2141,19 @@ async fn execute_http_multipart_node(
     if let Some(parts) = config.get_mut("parts").and_then(|p| p.as_array_mut()) {
         for part in parts.iter_mut() {
             if let Some(name) = part.get("name").and_then(|n| n.as_str()) {
-                let substituted = substitute_all_raw(name, results, &exec_ctx.vars, sys_vars)?;
+                let substituted =
+                    substitute_all_raw(name, &results.values, &exec_ctx.vars, sys_vars)?;
                 part["name"] = serde_json::Value::String(substituted);
             }
             if let Some(filename) = part.get("filename").and_then(|f| f.as_str()) {
-                let substituted = substitute_all_raw(filename, results, &exec_ctx.vars, sys_vars)?;
+                let substituted =
+                    substitute_all_raw(filename, &results.values, &exec_ctx.vars, sys_vars)?;
                 part["filename"] = serde_json::Value::String(substituted);
             }
             if let Some(data_b64) = part.get("data_b64").and_then(|d| d.as_str()) {
                 if crate::types::is_whole_value_reference(data_b64) {
                     let substituted =
-                        substitute_all_raw(data_b64, results, &exec_ctx.vars, sys_vars)?;
+                        substitute_all_raw(data_b64, &results.values, &exec_ctx.vars, sys_vars)?;
                     part["data_b64"] = serde_json::Value::String(substituted);
                 } else if data_b64.contains('$') || data_b64.contains('{') {
                     let part_name = part.get("name").and_then(|n| n.as_str()).unwrap_or("?");
@@ -2155,7 +2203,7 @@ async fn execute_signal_node(
     ctx: &OrchestrationContext,
     node: &FunctionNode,
     node_id: &str,
-    results: &mut HashMap<String, String>,
+    results: &mut NamedResults,
     delivery: SignalDelivery,
 ) -> NodeResult {
     let parse_signal_data = |data_str: &str| {
@@ -2192,7 +2240,8 @@ async fn execute_signal_node(
     };
     let result = if let Some(timeout_secs) = timeout_seconds {
         // Race between signal and timeout using select2
-        let timeout_fut = ctx.schedule_timer(Duration::from_secs(timeout_secs as u64));
+        let seconds = u64::try_from(timeout_secs).unwrap_or(crate::types::MAX_TIMER_SECONDS);
+        let timeout_fut = ctx.schedule_timer(timer_delay(seconds));
 
         // select2 now returns Either2<String, ()> instead of (winner_idx, DurableOutput)
         match ctx.select2(signal_fut, timeout_fut).await {
@@ -2328,6 +2377,16 @@ mod tests {
     }
 
     #[test]
+    fn timer_delay_bounds_raw_durations_before_millisecond_conversion() {
+        assert_eq!(timer_delay(0), Duration::ZERO);
+        assert_eq!(timer_delay(60), Duration::from_secs(60));
+        let largest = Duration::from_secs(crate::types::MAX_TIMER_SECONDS);
+        // The unchecked millisecond conversion would wrap this to 384 ms.
+        assert_eq!(timer_delay(18_446_744_073_709_552), largest);
+        assert_eq!(timer_delay(u64::MAX), largest);
+    }
+
+    #[test]
     fn transaction_poll_backoff_is_deterministic_and_capped() {
         assert_eq!(transaction_poll_delay(0), Duration::from_millis(100));
         assert_eq!(transaction_poll_delay(1), Duration::from_millis(200));
@@ -2350,6 +2409,7 @@ mod tests {
             instance_id: "deadbeef".to_string(),
             label: Some("waiting".to_string()),
             vars: HashMap::from([("key".to_string(), "value".to_string())]),
+            results: HashMap::new(),
             loop_iteration: 7,
             graph: None,
             origin_xid: Some("12345".to_string()),
@@ -2396,14 +2456,14 @@ mod tests {
             "42",
             serde_json::json!({"body_result": "stored"}),
         );
-        let mut results = HashMap::new();
+        let mut results = NamedResults::default();
 
         assert_eq!(
             classify_isolated_body_result(Ok(raw), &mut results).unwrap(),
             FailureIsolatedBodyOutcome::Succeeded("42".to_string())
         );
         assert_eq!(
-            results.get("body_result").map(String::as_str),
+            results.values.get("body_result").map(String::as_str),
             Some("stored")
         );
     }
@@ -2415,7 +2475,7 @@ mod tests {
             encoded,
             r#"{"pg_durable_subtree_failure":"application","message":"boom"}"#
         );
-        let mut results = HashMap::new();
+        let mut results = NamedResults::default();
 
         assert_eq!(
             classify_isolated_body_result(Err(encoded), &mut results).unwrap(),
@@ -2425,7 +2485,7 @@ mod tests {
 
     #[test]
     fn isolated_body_propagates_unrecognized_runtime_failure() {
-        let mut results = HashMap::new();
+        let mut results = NamedResults::default();
 
         match classify_isolated_body_result(Err("instance id collision".to_string()), &mut results)
         {
@@ -2437,7 +2497,7 @@ mod tests {
     #[test]
     fn isolated_body_preserves_break_value() {
         let raw = envelope_json(Some("Break"), r#"{"status":"done"}"#, serde_json::json!({}));
-        let mut results = HashMap::new();
+        let mut results = NamedResults::default();
 
         assert_eq!(
             classify_isolated_body_result(Ok(raw), &mut results).unwrap(),
@@ -2492,6 +2552,7 @@ mod tests {
             root_node_id: "cafebabe".to_string(),
             signal_delivery: SignalDelivery::Positional,
             nodes: std::collections::BTreeMap::new(),
+            named_results_version: NamedResultsVersion::Legacy,
             sql_quoting_version: SqlQuotingVersion::Legacy,
         };
         let exec_ctx = ExecutionContext {
@@ -2520,6 +2581,7 @@ mod tests {
 
         graph.signal_delivery = SignalDelivery::Queued;
         graph.sql_quoting_version = SqlQuotingVersion::V1;
+        graph.named_results_version = NamedResultsVersion::V1;
         let current_input = build_subtree_input(&graph, "deadbeef", &first, &exec_ctx).unwrap();
         assert_eq!(
             current_input,
@@ -2529,6 +2591,7 @@ mod tests {
         let inherited: FunctionGraph = serde_json::from_str(&subtree.graph).unwrap();
         assert_eq!(inherited.signal_delivery, SignalDelivery::Queued);
         assert_eq!(inherited.sql_quoting_version, SqlQuotingVersion::V1);
+        assert_eq!(inherited.named_results_version, NamedResultsVersion::V1);
     }
 
     #[test]
@@ -2604,7 +2667,7 @@ mod tests {
     #[test]
     fn envelope_new_format_break_is_reraised() {
         let raw = envelope_json(Some("Break"), "\"done\"", serde_json::json!({}));
-        let mut parent = HashMap::new();
+        let mut parent = NamedResults::default();
         assert_eq!(
             expect_break(parse_subtree_envelope(&raw, "JOIN", &mut parent)),
             "\"done\""
@@ -2614,7 +2677,7 @@ mod tests {
     #[test]
     fn envelope_new_format_normal_passes_through() {
         let raw = envelope_json(Some("Normal"), "42", serde_json::json!({}));
-        let mut parent = HashMap::new();
+        let mut parent = NamedResults::default();
         assert_eq!(
             expect_ok(parse_subtree_envelope(&raw, "JOIN", &mut parent)),
             "42"
@@ -2623,7 +2686,7 @@ mod tests {
 
     #[test]
     fn malformed_subtree_envelope_remains_fatal() {
-        let mut parent = HashMap::new();
+        let mut parent = NamedResults::default();
         match parse_subtree_envelope("not-json", "LOOP iteration", &mut parent) {
             Err(NodeError::Failure(error)) => {
                 assert!(error.contains("LOOP iteration envelope parse error"));
@@ -2640,7 +2703,7 @@ mod tests {
         // JOIN/RACE branch result can no longer impersonate control flow under the new binary.
         let payload = legacy_sentinel(serde_json::json!("not-a-break"));
         let raw = envelope_json(Some("Normal"), &payload, serde_json::json!({}));
-        let mut parent = HashMap::new();
+        let mut parent = NamedResults::default();
         assert_eq!(
             expect_ok(parse_subtree_envelope(&raw, "JOIN", &mut parent)),
             payload
@@ -2660,7 +2723,7 @@ mod tests {
             &legacy_sentinel(serde_json::json!("v")),
             serde_json::json!({}),
         );
-        let mut parent = HashMap::new();
+        let mut parent = NamedResults::default();
         assert_eq!(
             expect_break(parse_subtree_envelope(&raw, "JOIN", &mut parent)),
             "\"v\""
@@ -2674,7 +2737,7 @@ mod tests {
             &legacy_sentinel(serde_json::Value::Null),
             serde_json::json!({}),
         );
-        let mut parent = HashMap::new();
+        let mut parent = NamedResults::default();
         assert_eq!(
             expect_break(parse_subtree_envelope(&raw, "RACE branch", &mut parent)),
             "null"
@@ -2685,7 +2748,7 @@ mod tests {
     fn legacy_envelope_normal_result_passes_through() {
         // An old envelope whose result is a real value (not a sentinel) is unaffected.
         let raw = envelope_json(None, r#"{"rows":1}"#, serde_json::json!({}));
-        let mut parent = HashMap::new();
+        let mut parent = NamedResults::default();
         assert_eq!(
             expect_ok(parse_subtree_envelope(&raw, "JOIN", &mut parent)),
             r#"{"rows":1}"#
@@ -2701,11 +2764,50 @@ mod tests {
             "\"x\"",
             serde_json::json!({"branch_result": "stored"}),
         );
-        let mut parent = HashMap::new();
+        let mut parent = NamedResults::default();
         let _ = parse_subtree_envelope(&raw, "JOIN", &mut parent);
         assert_eq!(
-            parent.get("branch_result").map(String::as_str),
+            parent.values.get("branch_result").map(String::as_str),
             Some("stored")
         );
+    }
+
+    #[test]
+    fn subtree_assignments_are_canonical_and_absent_from_legacy_envelopes() {
+        let encode = |version, names: [&str; 2]| {
+            let mut results = NamedResults::new(
+                version,
+                HashMap::from([("untouched".into(), "1".into())]),
+                None,
+            );
+            for name in names {
+                results.insert(name.into(), "2".into());
+            }
+            serde_json::to_string(&SubtreeEnvelope {
+                control: Some(SubtreeControl::Normal),
+                result: "0".into(),
+                results: results.values,
+                assigned: results.assigned,
+            })
+            .unwrap()
+        };
+        let legacy = encode(NamedResultsVersion::Legacy, ["b", "a"]);
+        assert_eq!(
+            legacy,
+            r#"{"control":"Normal","result":"0","results":{"a":"2","b":"2","untouched":"1"}}"#
+        );
+        let current = encode(NamedResultsVersion::V1, ["b", "a"]);
+        assert_eq!(current, encode(NamedResultsVersion::V1, ["a", "b"]));
+        let mut parent = NamedResults::new(NamedResultsVersion::V1, HashMap::new(), None);
+        parse_subtree_envelope(&current, "JOIN", &mut parent).unwrap();
+        assert_eq!(
+            parent.assigned,
+            Some(BTreeSet::from(["a".into(), "b".into()]))
+        );
+        assert!(!parent.values.contains_key("untouched"));
+        assert!(matches!(
+            parse_subtree_envelope(&legacy, "JOIN", &mut parent),
+            Err(NodeError::Failure(_))
+        ));
     }
 }

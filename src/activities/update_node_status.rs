@@ -7,10 +7,12 @@ use duroxide::ActivityContext;
 use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use std::sync::Arc;
 
+use crate::origin::{retry_metadata, Origin, RoutingError};
+
 /// Activity name for registration and scheduling
 pub const NAME: &str = "pg_durable::activity::update-node-status";
 
-async fn status_details_present(connection: &mut sqlx::PgConnection) -> Result<bool, String> {
+async fn status_details_present(connection: &mut sqlx::PgConnection) -> Result<bool, RoutingError> {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
          WHERE table_schema OPERATOR(pg_catalog.=) 'df' AND table_name OPERATOR(pg_catalog.=) 'nodes' \
@@ -18,11 +20,24 @@ async fn status_details_present(connection: &mut sqlx::PgConnection) -> Result<b
     )
     .fetch_one(connection)
     .await
-    .map_err(|error| format!("Node status schema lookup failed: {error}"))
+    .map_err(|error| RoutingError::database("Node status schema lookup failed", error))
 }
 
 fn execution_id_from_details(status_details: Option<&serde_json::Value>) -> Option<&str> {
     status_details?.get("execution_id")?.as_str()
+}
+
+/// PostgreSQL json accepts an escaped NUL, but jsonb cannot store it in
+/// either a string or an object key. Check decoded strings, not escape text.
+fn json_contains_nul(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains('\0'),
+        serde_json::Value::Array(items) => items.iter().any(json_contains_nul),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| key.contains('\0') || json_contains_nul(value)),
+        _ => false,
+    }
 }
 
 /// Decompose a node stamp into its generation lineage and the branch node ids
@@ -87,24 +102,47 @@ fn incoming_stamp_is_superseded(incoming: &str, existing: Option<&str>) -> bool 
     }
     false
 }
+
+fn status_write_is_fenced(
+    status: &str,
+    incoming: &str,
+    current_status: Option<&str>,
+    existing: Option<&str>,
+) -> bool {
+    // A duplicate start can arrive after the outcome for this same execution.
+    // A later loop generation must still be able to run the node again.
+    incoming_stamp_is_superseded(incoming, existing)
+        || (existing == Some(incoming)
+            && matches!(current_status, Some("completed" | "failed"))
+            && !matches!(status, "completed" | "failed"))
+}
+
 fn push_status_update<'a>(
     update: &mut QueryBuilder<'a, Postgres>,
     status: &'a str,
     result: Option<&'a str>,
     execution_id: Option<&'a str>,
     write_details: bool,
-) {
+) -> bool {
     update
         .push("UPDATE df.nodes SET status = ")
         .push_bind(status);
 
+    let mut discarded_result = false;
     if let Some(res) = result {
         let json_result = serde_json::from_str::<serde_json::Value>(res)
             .unwrap_or_else(|_| serde_json::Value::String(res.to_string()));
-        update
-            .push(", result = ")
-            .push_bind(json_result)
-            .push("::pg_catalog.jsonb");
+        discarded_result = json_contains_nul(&json_result);
+        if discarded_result {
+            // The statement may already have committed. Store the outcome
+            // even when jsonb cannot represent the result.
+            update.push(", result = NULL");
+        } else {
+            update
+                .push(", result = ")
+                .push_bind(json_result)
+                .push("::pg_catalog.jsonb");
+        }
     } else if !matches!(status, "completed" | "failed") {
         // When marking as non-terminal, clear any stale result from a previous
         // transition to satisfy nodes_result_status_chk
@@ -119,6 +157,7 @@ fn push_status_update<'a>(
             .push_bind(details)
             .push("::pg_catalog.jsonb");
     }
+    discarded_result
 }
 
 pub(crate) async fn finish_fenced_status_update(
@@ -127,7 +166,7 @@ pub(crate) async fn finish_fenced_status_update(
     tx.rollback()
         .await
         .map_err(|e| format!("Failed to roll back fenced node status update: {e}"))?;
-    Ok("Node status write fenced (superseded by newer generation)".to_string())
+    Ok("Node status write fenced".to_string())
 }
 
 /// Update the status and optionally the result of a node in df.nodes.
@@ -165,72 +204,84 @@ pub async fn execute(
     // stamp's second token (the root loop generation) to derive pending/skipped.
     let execution_id = input.get("execution_id").and_then(|v| v.as_str());
 
+    let origin = Origin::from_engine_id(ctx.instance_id())?;
+    let (message, discarded_result) = retry_metadata!(
+        ctx.cancelled(),
+        write_status(
+            &pool,
+            origin.as_ref(),
+            instance_id,
+            node_id,
+            status,
+            result,
+            execution_id,
+        )
+    )
+    .await
+    .inspect_err(|error| ctx.trace_warn(format!("Node {node_id} status not recorded: {error}")))?;
+    if discarded_result {
+        ctx.trace_warn(format!(
+            "Discarded result for node {node_id} in instance {instance_id}: PostgreSQL jsonb cannot store U+0000"
+        ));
+    }
+    Ok(message)
+}
+
+async fn write_status(
+    pool: &PgPool,
+    origin: Option<&Origin>,
+    instance_id: &str,
+    node_id: &str,
+    status: &str,
+    result: Option<&str>,
+    execution_id: Option<&str>,
+) -> Result<(String, bool), RoutingError> {
     // Only write status_details when the binary supplies a stamp AND the running
     // schema actually has the column (Scenario B1: a newer .so may run against a
     // pre-0.2.4 schema lacking it -- degrade to the plain status/result write).
-    let origin = crate::origin::Origin::from_engine_id(ctx.instance_id())?;
-    let mut tx = crate::origin::begin_metadata(&pool, origin.as_ref())
+    let mut tx = crate::origin::begin_metadata(pool, origin)
         .await
-        .map_err(|error| format!("Node status origin validation failed: {error}"))?;
+        .map_err(|error| RoutingError::database("Node status origin validation failed", error))?;
     let write_details = execution_id.is_some() && status_details_present(&mut tx).await?;
 
     let mut update = QueryBuilder::<Postgres>::new("");
-    push_status_update(&mut update, status, result, execution_id, write_details);
+    let discarded_result =
+        push_status_update(&mut update, status, result, execution_id, write_details);
 
     // Monotonic write fence: when status_details exists, first lock the row and compare the
     // incoming stamp against the existing stamp using the same scope-lineage semantics as
     // read-time status inference. A stale write is one whose own scope generation is older,
-    // or whose parent scope was spawned by an older ancestor generation. Equal-or-newer
-    // generations (including running -> terminal within the same generation) are accepted.
+    // or whose parent scope was spawned by an older ancestor generation. At equal stamps,
+    // also guard the terminal state and its result against a late running write.
     if write_details {
-        let existing_details = sqlx::query_scalar::<_, Option<serde_json::Value>>(
-            "SELECT status_details FROM df.nodes WHERE id OPERATOR(pg_catalog.=) $1 AND instance_id OPERATOR(pg_catalog.=) $2 FOR UPDATE",
+        let existing = sqlx::query_as::<_, (Option<String>, Option<serde_json::Value>)>(
+            "SELECT status, status_details FROM df.nodes WHERE id OPERATOR(pg_catalog.=) $1 AND instance_id OPERATOR(pg_catalog.=) $2 FOR UPDATE",
         )
         .bind(node_id)
         .bind(instance_id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to lock node status row: {e}"))?;
+        .map_err(|e| RoutingError::database("Failed to lock node status row", e))?;
 
-        let Some(existing_details) = existing_details else {
-            let err_msg = format!(
+        let Some((current_status, existing_details)) = existing else {
+            return Err(RoutingError::Permanent(format!(
                 "update_node_status affected 0 rows: node {node_id} \
                  not found in instance {instance_id}"
-            );
-            ctx.trace_info(&err_msg);
-            return Err(err_msg);
+            )));
         };
 
         let existing_execution_id = execution_id_from_details(existing_details.as_ref());
-        if incoming_stamp_is_superseded(execution_id.unwrap_or_default(), existing_execution_id) {
-            return finish_fenced_status_update(tx).await;
+        if status_write_is_fenced(
+            status,
+            execution_id.unwrap_or_default(),
+            current_status.as_deref(),
+            existing_execution_id,
+        ) {
+            return finish_fenced_status_update(tx)
+                .await
+                .map(|message| (message, false))
+                .map_err(RoutingError::Permanent);
         }
-
-        update
-            .push(", updated_at = pg_catalog.now() WHERE id OPERATOR(pg_catalog.=) ")
-            .push_bind(node_id)
-            .push(" AND instance_id OPERATOR(pg_catalog.=) ")
-            .push_bind(instance_id);
-
-        let done = update
-            .build()
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("Failed to update node status: {e}"))?;
-        let rows = done.rows_affected();
-        if rows != 1 {
-            let err_msg = format!(
-                "update_node_status affected {rows} row(s) for node {node_id} \
-                 in instance {instance_id} (expected exactly 1)"
-            );
-            ctx.trace_info(&err_msg);
-            return Err(err_msg);
-        }
-
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit node status update transaction: {e}"))?;
-        return Ok("Node status updated".to_string());
     }
 
     update
@@ -239,32 +290,22 @@ pub async fn execute(
         .push(" AND instance_id OPERATOR(pg_catalog.=) ")
         .push_bind(instance_id);
 
-    match update.build().execute(&mut *tx).await {
-        Ok(done) => {
-            let rows = done.rows_affected();
-            if rows == 1 {
-                tx.commit()
-                    .await
-                    .map_err(|error| format!("Node status commit failed: {error}"))?;
-                Ok("Node status updated".to_string())
-            } else {
-                // No fence in play: exactly one row must match (instance_id, id).
-                // Anything else (typically zero rows: a missing node or a
-                // mismatched instance_id) is a correctness violation.
-                let err_msg = format!(
-                    "update_node_status affected {rows} row(s) for node {node_id} \
-                     in instance {instance_id} (expected exactly 1)"
-                );
-                ctx.trace_info(&err_msg);
-                Err(err_msg)
-            }
-        }
-        Err(e) => {
-            let err_msg = format!("Failed to update node status: {e}");
-            ctx.trace_info(&err_msg);
-            Err(err_msg)
-        }
+    let done = update
+        .build()
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| RoutingError::database("Failed to update node status", error))?;
+    let rows = done.rows_affected();
+    if rows != 1 {
+        return Err(RoutingError::Permanent(format!(
+            "update_node_status affected {rows} row(s) for node {node_id} \
+             in instance {instance_id} (expected exactly 1)"
+        )));
     }
+    tx.commit()
+        .await
+        .map_err(|error| RoutingError::database("Node status commit failed", error))?;
+    Ok(("Node status updated".to_string(), discarded_result))
 }
 
 #[cfg(test)]
@@ -290,11 +331,49 @@ mod tests {
     }
 
     #[test]
+    fn drops_only_results_with_decoded_nuls() {
+        for status in ["completed", "failed"] {
+            for result in [r#"{"a":["\u0000"]}"#, r#"[{"\u0000":1}]"#, "raw\0text"] {
+                assert!(status_update_sql(status, Some(result)).contains("result = NULL"));
+            }
+            assert!(
+                !status_update_sql(status, Some(r#"{"a":"\\u0000"}"#)).contains("result = NULL")
+            );
+        }
+    }
+
+    #[test]
     fn accepts_terminal_write_in_same_generation() {
         assert!(!incoming_stamp_is_superseded(
             "root::1::loop::2",
             Some("root::1::loop::2")
         ));
+    }
+
+    #[test]
+    fn late_start_cannot_reopen_a_terminal_node_in_the_same_execution() {
+        let stamp = "root::1::loop::1";
+        for current in [Some("completed"), Some("failed")] {
+            assert!(status_write_is_fenced(
+                "running",
+                stamp,
+                current,
+                Some(stamp)
+            ));
+            assert!(!status_write_is_fenced(
+                "failed",
+                stamp,
+                current,
+                Some(stamp)
+            ));
+            assert!(!status_write_is_fenced("running", stamp, current, None));
+            assert!(!status_write_is_fenced(
+                "running",
+                "root::1::loop::2",
+                current,
+                Some(stamp)
+            ));
+        }
     }
 
     #[test]

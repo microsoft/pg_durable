@@ -59,12 +59,14 @@ The test suite is organized into 23 files. Files `01`–`09` open with `SET SESS
 | `07_signals.sql` | Send signals to a running workflow and reject signals for terminal instances |
 | `08_scenarios.sql` | End-to-end workflow scenarios using `playground.*` tables (ETL, parallel counts, conditional load, order processing, three-step) |
 | `09_graph_and_validation.sql` | `df.explain()` graph reuse, invalid `node_type` rejection |
+| `21_json_results.sql` | Preserve successful writes when a JSON result contains U+0000 and reject U+0000 in later SQL substitutions |
 | `51_node_composite_pk.sql` | `df.nodes` composite PRIMARY KEY `(instance_id, id)` — schema contract (legacy `nodes_instance_node_key` UNIQUE promoted to the PK) and multi-node workflow regression under `instance_id`-scoped node-status updates and `df.result()` (issue #129) |
 
 ### Superuser Tests (runs as `postgres`)
 
 | File | Description |
 |------|-------------|
+| `03_timer_bounds.sql` | `df.sleep()` duration checks and stored deadlines for raw SLEEP and SIGNAL nodes |
 | `10_connection_limits.sql` | `pg_durable.max_user_connections` defaults — concurrent workflows |
 | `11_cross_connection.sql` | `df.signal()` / `df.cancel()` / `df.status()` via dblink from a separate backend; transaction commit/rollback semantics |
 | `11_signal_lock.sql` | A signal excludes retirement until transaction end, waits for a concurrent deletion and reports a missing instance, or is refused because the engine has finished despite an old snapshot or a reset status |
