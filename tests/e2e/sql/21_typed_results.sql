@@ -410,12 +410,15 @@ END $$;
 DROP TABLE _t9;
 
 -- ===========================================================================
--- Test 10: unsupported type (bytea) → workflow fails loudly (no silent null)
+-- Test 10: reject an unsupported RETURNING type before the DELETE can commit.
 -- ===========================================================================
 
+DROP TABLE IF EXISTS test_typed_queue;
+CREATE TABLE test_typed_queue (payload bytea);
+INSERT INTO test_typed_queue VALUES ('hello');
 CREATE TEMP TABLE _t10 (instance_id TEXT);
 INSERT INTO _t10 SELECT df.start(
-    $$SELECT 'hello'::bytea AS b$$,
+    $$DELETE FROM test_typed_queue RETURNING payload$$,
     'test-typed-unsupported'
 );
 
@@ -432,17 +435,81 @@ BEGIN
         RAISE EXCEPTION 'TEST FAILED [typed-unsupported]: expected failed, got %', wf_status;
     END IF;
 
-    SELECT error INTO node_error FROM df.nodes
+    SELECT result::text INTO node_error FROM df.nodes
     WHERE instance_id = inst_id AND df.nodes.status = 'failed' LIMIT 1;
 
-    IF node_error NOT LIKE '%Unsupported column type%' AND node_error NOT LIKE '%unsupported%' THEN
+    IF node_error IS NULL OR node_error NOT LIKE '%Unsupported column type%' THEN
         RAISE EXCEPTION 'TEST FAILED [typed-unsupported]: expected unsupported-type error, got: %', node_error;
+    END IF;
+    IF (SELECT count(*) FROM test_typed_queue) <> 1 THEN
+        RAISE EXCEPTION 'TEST FAILED [typed-unsupported]: DELETE committed';
     END IF;
 
     RAISE NOTICE 'PASSED: unsupported type (bytea) → explicit error';
 END $$;
 
 DROP TABLE _t10;
+
+-- A column with an incompatible type must not silently replace a condition.
+CREATE TEMP TABLE _duplicates AS
+SELECT df.start(statement) AS id FROM (VALUES
+    ('DELETE FROM test_typed_queue RETURNING false AS decision, 1 AS decision'),
+    ('SELECT 1 AS decision, 2::bigint AS decision WHERE false')
+) AS cases(statement);
+DO $$
+DECLARE
+    inst_id text;
+    state text;
+BEGIN
+    FOR inst_id IN SELECT id FROM _duplicates LOOP
+        state := df.await_instance(inst_id);
+        IF state IS DISTINCT FROM 'failed' OR NOT EXISTS (
+            SELECT FROM df.instance_nodes(inst_id)
+            WHERE status = 'failed' AND result LIKE '%Duplicate result column label%decision%'
+        ) THEN
+            RAISE EXCEPTION 'TEST FAILED [duplicate labels]: %', inst_id;
+        END IF;
+    END LOOP;
+    IF (SELECT count(*) FROM test_typed_queue) <> 1 THEN
+        RAISE EXCEPTION 'TEST FAILED [duplicate labels]: DELETE committed';
+    END IF;
+END $$;
+DROP TABLE _duplicates;
+
+CREATE TEMP TABLE _compatible_labels AS
+SELECT df.start(statement) AS id, expected FROM (VALUES
+    ('SELECT 1, 2, ''x''::char(3) AS padded',
+     '{"rows":[{"?column?":2,"padded":"x  "}],"row_count":1}'::jsonb),
+    ($sql$SELECT 'old'::text AS title, 'new'::varchar(50) AS title,
+                 'old'::text AS owner, 'bob'::name AS owner,
+                 '{}'::json AS meta, '{"version":2}'::jsonb AS meta$sql$,
+     '{"rows":[{"title":"new","owner":"bob","meta":{"version":2}}],"row_count":1}'::jsonb),
+    -- The first payload cannot be decoded, but its label keeps the first
+    -- position for bare $deleted even though its value comes from column 3.
+    (($sql$DELETE FROM test_typed_queue
+           RETURNING '"\uD800"'::json AS payload, 7 AS marker, '{}'::jsonb AS payload$sql$ |=> 'deleted')
+        ~> 'SELECT $deleted::jsonb AS first_value, $deleted.marker AS marker',
+     '{"rows":[{"first_value":{},"marker":7}],"row_count":1}'::jsonb),
+    ('SELECT 1 AS decision, 2 AS decision WHERE false',
+     '{"rows":[],"row_count":0}'::jsonb)
+) AS cases(statement, expected);
+DO $$
+DECLARE
+    c record;
+    state text;
+BEGIN
+    FOR c IN SELECT * FROM _compatible_labels LOOP
+        state := df.await_instance(c.id);
+        IF state IS DISTINCT FROM 'completed'
+            OR df.result(c.id)::jsonb IS DISTINCT FROM c.expected THEN
+            RAISE EXCEPTION 'TEST FAILED [compatible labels]: expected %, got %', c.expected, df.result(c.id);
+        END IF;
+    END LOOP;
+    IF EXISTS (SELECT FROM test_typed_queue) THEN
+        RAISE EXCEPTION 'TEST FAILED [compatible labels]: DELETE did not commit';
+    END IF;
+END $$;
+DROP TABLE _compatible_labels, test_typed_queue;
 
 -- ===========================================================================
 -- Test 11: NaN / Infinity float → JSON null (column present, value null)
@@ -530,6 +597,53 @@ END $$;
 
 DROP TABLE _t12;
 DROP TABLE test_typed_roundtrip;
+
+-- Test 13: non-finite numeric and temporal values must survive RETURNING.
+DROP TABLE IF EXISTS test_typed_special;
+CREATE TABLE test_typed_special (id integer);
+CREATE TEMP TABLE _t13 AS SELECT df.start(
+    $$INSERT INTO test_typed_special VALUES (1)
+      RETURNING 'NaN'::numeric AS n,
+                'infinity'::date AS d, '-infinity'::date AS nd,
+                'infinity'::timestamp AS ts, '-infinity'::timestamp AS nts,
+                'infinity'::timestamptz AS tz, '-infinity'::timestamptz AS ntz$$,
+    'test-typed-special'
+) AS id;
+
+DO $$
+DECLARE
+    inst_id text := (SELECT id FROM _t13);
+    state text := df.await_instance(inst_id);
+    row0 jsonb := df.result(inst_id)::jsonb #> '{rows,0}';
+BEGIN
+    IF state IS DISTINCT FROM 'completed' OR row0 IS DISTINCT FROM
+        '{"n":"NaN","d":"infinity","nd":"-infinity","ts":"infinity",
+          "nts":"-infinity","tz":"infinity","ntz":"-infinity"}'::jsonb
+        OR (SELECT count(*) FROM test_typed_special) <> 1 THEN
+        RAISE EXCEPTION 'TEST FAILED [typed-special]: status=%, row=%', state, row0;
+    END IF;
+END $$;
+
+DROP TABLE _t13, test_typed_special;
+
+-- PostgreSQL 14 added numeric infinities.
+SELECT current_setting('server_version_num')::int >= 140000 AS has_numeric_infinity \gset
+\if :has_numeric_infinity
+CREATE TEMP TABLE _t14 AS SELECT df.start(
+    $$SELECT 'Infinity'::numeric AS p, '-Infinity'::numeric AS n$$
+) AS id;
+DO $$
+DECLARE
+    inst_id text := (SELECT id FROM _t14);
+BEGIN
+    IF df.await_instance(inst_id) IS DISTINCT FROM 'completed' OR
+        df.result(inst_id)::jsonb #> '{rows,0}' IS DISTINCT FROM
+        '{"p":"Infinity","n":"-Infinity"}'::jsonb THEN
+        RAISE EXCEPTION 'TEST FAILED [typed-numeric-infinity]: %', df.result(inst_id);
+    END IF;
+END $$;
+DROP TABLE _t14;
+\endif
 
 RESET SESSION AUTHORIZATION;
 SELECT 'TEST PASSED' AS result;

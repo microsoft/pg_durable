@@ -966,7 +966,6 @@ run_http_origin_test() (
         if [ -s "$work_dir/port" ]; then
             export PGDURABLE_TEST_HTTP_PORT
             PGDURABLE_TEST_HTTP_PORT=$(cat "$work_dir/port")
-            export PGDURABLE_TEST_SERVER_LOG="$LOG_FILE"
             export PGDURABLE_TEST_HTTP_COUNTS="$work_dir/requests.json"
             export SSL_CERT_FILE="$work_dir/cert.pem"
             restart_server
@@ -989,6 +988,7 @@ run_test_file() {
     local test_file="$1"
     local test_name
     local output
+    local -x PGDURABLE_TEST_SERVER_LOG="$LOG_FILE"
 
     test_name=$(basename "$test_file" .sql)
 
@@ -1068,6 +1068,15 @@ run_phase() {
             phase_failed=$((phase_failed + 1))
         fi
     done
+
+    # The invalid connection budget fails before any work is dispatched.
+    # The 15-second readiness check spans the postmaster's 5-second retry delay.
+    if [ "$phase" = "connlimit-startup" ] && ! awk -v start="$PHASE_LOG_MARK" \
+        'NR > start && /pg_durable: max_duroxide_connections=1 is below minimum 2/ { attempts++ }
+         END { exit (attempts < 2) }' "$LOG_FILE"; then
+        echo "TEST FAILED: the postmaster did not retry worker startup"
+        phase_failed=$((phase_failed + 1))
+    fi
 
     if [ "$phase" = "standard" ] && [ -z "$TEST_FILTER" ]; then
         printf "  %-45s ... " "application_name_connection_logs"

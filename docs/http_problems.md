@@ -29,14 +29,13 @@ Ordered by severity.
 | 8 | [Documentation gaps](#8-documentation-gaps) | both | 🟢 Low | Open — partially addressed |
 | 9 | [Activity duplication](#9-activity-duplication) | both | 🟢 Low | Open — partially addressed |
 | 10 | [Privilege error message does not name the function](#10-privilege-error-message-does-not-name-the-function) | both | 🟢 Low | Open |
-| 11 | [`USER_GUIDE.md` misdescribes 5xx and retry behaviour](#11-user_guidemd-misdescribes-5xx-and-retry-behaviour) | both | 🟢 Low | Open |
-| 12 | [`content_type` not substituted](#12-content_type-not-substituted) | `df.http_multipart` | 🟢 Low | Open |
-| 13 | [Framing headers forwarded unfiltered](#13-framing-headers-forwarded-unfiltered) | both | 🟢 Low | Open |
-| 14 | [No upper bound on `timeout_seconds`](#14-no-upper-bound-on-timeout_seconds) | both | 🟢 Low | Open |
-| 15 | [Exact-case method match](#15-exact-case-method-match) | both | 🟢 Low | Open |
-| 16 | [`ensure_durofut` search_path change undocumented](#16-ensure_durofut-search_path-change-undocumented) | n/a (introduced by #302) | 🟢 Low | Open |
-| 17 | [`ensure_durofut` body differs between install and upgrade](#17-ensure_durofut-body-differs-between-install-and-upgrade) | n/a (introduced by #302) | 🟢 Low | Open |
-| 18 | [`HTTP_MULTIPART` node type is unnecessary](#18-http_multipart-node-type-is-unnecessary) | `df.http_multipart` | Design | Not adopted |
+| 11 | [`content_type` not substituted](#11-content_type-not-substituted) | `df.http_multipart` | 🟢 Low | Open |
+| 12 | [Framing headers forwarded unfiltered](#12-framing-headers-forwarded-unfiltered) | both | 🟢 Low | Open |
+| 13 | [No upper bound on `timeout_seconds`](#13-no-upper-bound-on-timeout_seconds) | both | 🟢 Low | Open |
+| 14 | [Exact-case method match](#14-exact-case-method-match) | both | 🟢 Low | Open |
+| 15 | [`ensure_durofut` search_path change undocumented](#15-ensure_durofut-search_path-change-undocumented) | n/a (introduced by #302) | 🟢 Low | Open |
+| 16 | [`ensure_durofut` body differs between install and upgrade](#16-ensure_durofut-body-differs-between-install-and-upgrade) | n/a (introduced by #302) | 🟢 Low | Open |
+| 17 | [`HTTP_MULTIPART` node type is unnecessary](#17-http_multipart-node-type-is-unnecessary) | `df.http_multipart` | Design | Not adopted |
 
 ---
 
@@ -448,7 +447,7 @@ for sharing better than this document can — the same reasoning applies to the
 security chain, which has a stronger claim to it than envelope construction
 does.
 
-Note that this finding and [finding 18](#18-http_multipart-node-type-is-unnecessary)
+Note that this finding and [finding 17](#17-http_multipart-node-type-is-unnecessary)
 are two routes to the same place. Extracting the shared preamble fixes the
 duplication without touching the node type; collapsing the node type removes it
 as a side effect. Only one of the two needs doing.
@@ -477,57 +476,7 @@ would still save a lookup.
 
 ---
 
-## 11. `USER_GUIDE.md` misdescribes 5xx and retry behaviour
-
-**Severity: 🟢 Low — applies to both.**
-
-[USER_GUIDE.md:679](../USER_GUIDE.md) states:
-
-> - **5xx responses**: Activity fails and may be retried
-
-Neither half is true of the current implementation.
-
-**5xx does not fail the activity.** There is no `error_for_status()` call
-anywhere in `src/`. Only a transport-level failure from `request.send()`
-produces an `Err`; the status of a response that did arrive is simply read into
-the envelope ([execute_http.rs:220](../src/activities/execute_http.rs),
-[execute_multipart.rs:231](../src/activities/execute_multipart.rs)):
-
-```rust
-let status = response.status();
-let is_ok = status.is_success();
-```
-
-A 500 therefore returns `Ok` with `"ok": false`, exactly like the 404 that
-`tests/e2e/sql/06_http_and_ssrf.sql` already asserts flows through as a normal
-result. Branching on `$result.ok` is the intended handling, and the guide's
-line sends users looking for a failure that never arrives.
-
-**Nothing retries.** Both call sites are
-`ctx.schedule_activity(...).await?`
-([:1826](../src/orchestrations/execute_function_graph.rs),
-[:1925](../src/orchestrations/execute_function_graph.rs)) with no retry policy
-configured — there is no `with_retry` or `max_attempts` anywhere in
-`src/orchestrations/`, `src/worker.rs` or `src/registry.rs`. An activity `Err`
-propagates and fails the node on the first attempt.
-
-### The residual concern
-
-Activity execution is nonetheless at-least-once: if the worker dies after the
-request reaches the wire but before the activity result is appended to history,
-recovery re-executes the activity and the upload is delivered twice. That is a
-real hazard for a non-idempotent multipart POST, and it is the caveat
-`USER_GUIDE.md` should carry — along with guidance on idempotency keys where the
-endpoint supports them.
-
-**This half is unverified.** It follows from the usual durable-execution
-replay model, but duroxide's exact crash-recovery behaviour for in-flight
-activities has not been confirmed against the runtime. Confirm before writing
-it into the user guide.
-
----
-
-## 12. `content_type` not substituted
+## 11. `content_type` not substituted
 
 **Severity: 🟢 Low — `df.http_multipart()` only.**
 
@@ -543,7 +492,7 @@ document the exclusion.
 
 ---
 
-## 13. Framing headers forwarded unfiltered
+## 12. Framing headers forwarded unfiltered
 
 **Severity: 🟢 Low — both functions.**
 
@@ -579,7 +528,7 @@ Reject rather than silently drop, consistent with the fix proposed in finding 2.
 
 ---
 
-## 14. No upper bound on `timeout_seconds`
+## 13. No upper bound on `timeout_seconds`
 
 **Severity: 🟢 Low — both functions.**
 
@@ -600,7 +549,7 @@ applies to hand-written nodes as well as DSL-built ones.
 
 ---
 
-## 15. Exact-case method match
+## 14. Exact-case method match
 
 **Severity: 🟢 Low — both functions.**
 
@@ -624,7 +573,7 @@ This fails closed, so it is purely a diagnostics problem.
 
 ---
 
-## 16. `ensure_durofut` search_path change undocumented
+## 15. `ensure_durofut` search_path change undocumented
 
 **Severity: 🟢 Low.**
 
@@ -644,7 +593,7 @@ rationales is wrong, and the file currently asserts both.
 
 ---
 
-## 17. `ensure_durofut` body differs between install and upgrade
+## 16. `ensure_durofut` body differs between install and upgrade
 
 **Severity: 🟢 Low.**
 
@@ -667,7 +616,7 @@ CI cannot see it. The Scenario A function snapshot selects only `proname`,
 `pg_get_function_arguments` and the return type
 ([scripts/test-upgrade.sh:648](../scripts/test-upgrade.sh)) — no `prosrc`, and
 no `provolatile`, `proisstrict`, `proparallel`, `prosecdef` or `proconfig`. The
-same blind spot means the search_path narrowing in finding 16 is unverified
+same blind spot means the search_path narrowing in finding 15 is unverified
 against the fresh install, as is the attribute set on the hand-written
 `CREATE FUNCTION df.http_multipart` in the upgrade script.
 
@@ -680,7 +629,7 @@ changeable while 0.2.5 is unreleased.
 
 ---
 
-## 18. `HTTP_MULTIPART` node type is unnecessary
+## 17. `HTTP_MULTIPART` node type is unnecessary
 
 **Severity: Design. Status: not adopted.**
 
@@ -695,8 +644,8 @@ emit a plain `HTTP` node carrying `parts` in its config, handled by
 `execute_http`. That would remove:
 
 - both CHECK constraint drop/re-adds in the upgrade script,
-- the `df.ensure_durofut()` re-emit, its search_path change (finding 16) and
-  its whitespace divergence (finding 17) — that function validates `node_type`
+- the `df.ensure_durofut()` re-emit, its search_path change (finding 15) and
+  its whitespace divergence (finding 16) — that function validates `node_type`
   against a list kept in sync with `VALID_NODE_TYPES`, so it only needed
   touching because a node type was added,
 - the new pgspot PS002 allowlist entry,

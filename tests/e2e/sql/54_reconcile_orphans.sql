@@ -28,6 +28,19 @@ BEGIN
     RETURN n > 0;
 END $$;
 
+-- Start the finalization retry loop while the other scenarios run. The
+-- sequence counts attempts even though each failed transaction rolls back.
+CREATE SEQUENCE public.reconcile_write_attempts;
+CREATE FUNCTION public.reconcile_block_final_write() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM nextval('public.reconcile_write_attempts');
+    RAISE EXCEPTION 'reconciliation test: final status unavailable';
+END $$;
+CREATE TRIGGER reconcile_block_final_write BEFORE UPDATE ON df.instances
+    FOR EACH ROW WHEN (OLD.label = 'reconcile-write' AND NEW.status = 'completed')
+    EXECUTE FUNCTION public.reconcile_block_final_write();
+CREATE TEMP TABLE _repair AS SELECT df.start('SELECT 7', 'reconcile-write') AS id;
+
 -- ===========================================================================
 -- Scenario 1: a rolled-back df.start() leaves a df-less engine record that
 -- reconciliation reclaims.
@@ -155,33 +168,115 @@ BEGIN
     RAISE NOTICE 'PASSED [live_kept]: reconciliation left the live df-backed instance intact';
 END $$;
 
--- Release the survivor and wait until it leaves the Running state, so no live
--- engine orchestration lingers past this phase. A Running orchestration left in
--- the shared data directory would be resumed by the next server started against
--- it (e.g. the upgrade tests) and run activities against that server's schema.
+-- Keep df.signal's KEY SHARE lock while the target completes and becomes
+-- eligible for retention. Retiring a later peer proves a pass has run.
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT df.duroxide_schema() AS engine_schema \gset
+CREATE TEMP VIEW _signal_history AS SELECT instance_id FROM :"engine_schema".history;
+BEGIN;
 SELECT df.signal((SELECT id FROM _keep), 'keep-go');
 
 DO $$
 DECLARE
-    kid      TEXT;
-    status   TEXT;
-    attempts INT := 0;
+    held text := (SELECT id FROM _keep);
+    peer text;
 BEGIN
-    SELECT id INTO kid FROM _keep;
-    LOOP
-        SELECT s INTO status FROM df.status(kid) s;
-        -- Terminal, or already removed by the retention_days=0 pass.
-        EXIT WHEN status IS NULL
-              OR lower(status) IN ('completed', 'failed', 'cancelled')
-              OR attempts > 300;
-        PERFORM pg_sleep(0.1);
-        attempts := attempts + 1;
-    END LOOP;
-    IF status IS NOT NULL AND lower(status) = 'running' THEN
-        RAISE EXCEPTION 'TEST FAILED [live_kept]: survivor % never left running after signal', kid;
+    IF df.await_instance(held, 30) IS DISTINCT FROM 'completed' THEN
+        RAISE EXCEPTION 'TEST FAILED: signal lock prevented completion';
     END IF;
+    SELECT id INTO STRICT peer FROM dblink(
+        format('host=localhost port=%s dbname=%L user=postgres', current_setting('port'), current_database()),
+        $query$SELECT df.start('SELECT 1', 'signal-retention-peer')$query$
+    ) AS started(id text);
+
+    FOR attempt IN 1..300 LOOP
+        IF df.status(held) IS DISTINCT FROM 'completed' THEN
+            RAISE EXCEPTION 'TEST FAILED: retention removed the signal target';
+        END IF;
+        IF NOT EXISTS (SELECT FROM df.instances WHERE id = peer)
+            AND NOT pg_temp.duroxide_has(peer)
+            AND NOT EXISTS (SELECT FROM _signal_history WHERE instance_id = peer) THEN
+            IF NOT pg_temp.duroxide_has(held)
+                OR NOT EXISTS (SELECT FROM _signal_history WHERE instance_id = held) THEN
+                RAISE EXCEPTION 'TEST FAILED: retention skipped metadata but removed engine history';
+            END IF;
+            RAISE NOTICE 'PASSED: retention removed the peer and kept the locked target and history';
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: did not observe a retention pass while signalling';
+END $$;
+COMMIT;
+
+DO $$
+DECLARE
+    held text := (SELECT id FROM _keep);
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        IF NOT EXISTS (SELECT FROM df.instances WHERE id = held)
+            AND NOT pg_temp.duroxide_has(held)
+            AND NOT EXISTS (SELECT FROM _signal_history WHERE instance_id = held) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: retention did not remove the released signal target';
 END $$;
 
+DROP VIEW _signal_history;
 DROP TABLE _keep;
+
+-- Scenario 3: the engine gives up on the final activity but completes the
+-- execution. A new df row reusing another root's ID must not inherit its result.
+DO $$
+DECLARE
+    finished BOOLEAN;
+    id_to_repair TEXT := (SELECT id FROM _repair);
+BEGIN
+    FOR attempt IN 1..1500 LOOP
+        EXECUTE format('SELECT EXISTS (SELECT FROM %I.executions
+            WHERE instance_id = $1 AND status = ''Completed'')', df.duroxide_schema())
+            INTO finished USING id_to_repair;
+        EXIT WHEN finished;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT finished OR (SELECT last_value FROM public.reconcile_write_attempts) < 2
+        OR df.status(id_to_repair) IS DISTINCT FROM 'running' THEN
+        RAISE EXCEPTION 'TEST FAILED: did not exhaust the final status write';
+    END IF;
+END $$;
+DROP TRIGGER reconcile_block_final_write ON df.instances;
+DROP FUNCTION public.reconcile_block_final_write();
+DROP SEQUENCE public.reconcile_write_attempts;
+
+BEGIN;
+INSERT INTO df.instances (id, root_node, submitted_by, status)
+    VALUES ('deca0001', 'deca0001', current_user::regrole, 'pending');
+INSERT INTO df.nodes (instance_id, id, node_type, query, submitted_by)
+    VALUES ('deca0001', 'deca0001', 'SQL', 'SELECT 1', current_user::regrole);
+DO $$
+BEGIN
+    EXECUTE format('INSERT INTO %I.instances (instance_id, orchestration_name, created_at, updated_at)
+        VALUES (''deca0001'', ''old-root'', now() - interval ''1 day'', now())', df.duroxide_schema());
+    EXECUTE format('INSERT INTO %I.executions (instance_id, execution_id, status, started_at, completed_at)
+        VALUES (''deca0001'', 1, ''Completed'', now() - interval ''1 day'', now() - interval ''1 hour'')',
+        df.duroxide_schema());
+    -- Advance past the grace period without another minute of wall-clock delay.
+    EXECUTE format('UPDATE %I.executions SET completed_at = now() - interval ''2 minutes''
+        WHERE instance_id = $1', df.duroxide_schema()) USING (SELECT id FROM _repair);
+END $$;
+COMMIT;
+DO $$
+BEGIN
+    IF df.await_instance((SELECT id FROM _repair), 30) IS DISTINCT FROM 'completed' THEN
+        RAISE EXCEPTION 'TEST FAILED: final status was not repaired';
+    END IF;
+    IF df.status('deca0001') IS DISTINCT FROM 'pending' THEN
+        RAISE EXCEPTION 'TEST FAILED: reused ID inherited an old engine outcome';
+    END IF;
+END $$;
+UPDATE df.instances SET status = 'completed' WHERE id = 'deca0001';
+DROP TABLE _repair;
 
 SELECT 'TEST PASSED: reconcile orphans' AS result;

@@ -19,7 +19,7 @@ Ordered by severity.
 |---|---|---|---|---|
 | 1 | [Loop history repeatedly persists full state](#1-loop-history-repeatedly-persists-full-state) | non-root and parallel-branch loops | 🔴 Blocking | Open |
 | 2 | [Clock failures disable loop rate limiting](#2-clock-failures-disable-loop-rate-limiting) | all loops | 🔴 Blocking | Open |
-| 3 | [Replay failures strand extension instances](#3-replay-failures-strand-extension-instances) | all replay-breaking changes | 🔴 Blocking | Open |
+| 3 | [Replay failures strand extension instances](#3-replay-failures-strand-extension-instances) | all replay-breaking changes | 🔴 Blocking | Resolved by status reconciliation |
 | 4 | [Node-status write failures are discarded](#4-node-status-write-failures-are-discarded) | all nodes | 🟡 Medium | Open |
 | 5 | [Parent fallback stamps assume child generation 1](#5-parent-fallback-stamps-assume-child-generation-1) | cancelled or failed loop children | 🟡 Medium | Open |
 | 6 | [Composed child ids block orphan reclamation](#6-composed-child-ids-block-orphan-reclamation) | loop and parallel children | 🟡 Medium | Resolved in #323 |
@@ -110,30 +110,9 @@ land the fix before `v0.2.5` or version the orchestration.
 
 ## 3. Replay failures strand extension instances
 
-**Severity: 🔴 Blocking — applies to replay-breaking upgrades and code changes.**
-
-When duroxide rejects replay as nondeterministic, the orchestration does not
-re-enter `execute()`. Its normal `update_instance_status(..., "failed")`
-activity therefore never runs, and the corresponding `df.instances` row can
-remain `pending` or `running` indefinitely.
-
-This is already acknowledged in `CHANGELOG.md` and
-`docs/upgrade-testing.md`. The maintenance reconciliation in `worker.rs` only
-removes expired rows that are already terminal and reclaims failed engine
-records that have no `df.instances` row. It does not compare authoritative
-engine failures with non-terminal extension rows. Consequences include:
-
-- `df.status()` and `df.await_instance()` can wait forever.
-- The row never becomes eligible for terminal retention pruning.
-- Operators must recognize and cancel stale rows manually after an upgrade.
-
-### Suggested fix
-
-Add a reconciliation pass that identifies an authoritative duroxide terminal
-failure after a short grace period and compare-and-sets the matching
-`df.instances` row from `pending`/`running` to `failed`, preserving the engine
-diagnostic. A normal completion or cancellation racing the sweep must win and
-must never be overwritten.
+**Resolved:** [Automatic reconciliation](../USER_GUIDE.md#automatic-reconciliation)
+marks a matching non-terminal `df.instances` row `failed` after the engine
+rejects replay. This does not make replay-breaking upgrades safe.
 
 ---
 

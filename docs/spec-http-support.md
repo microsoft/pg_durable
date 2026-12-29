@@ -448,7 +448,7 @@ SELECT df.start(
 
 ### Response Structure
 
-HTTP always returns a JSON object with full response info:
+When the HTTP activity succeeds, it returns a JSON response object:
 
 ```json
 {
@@ -469,7 +469,7 @@ HTTP always returns a JSON object with full response info:
 |-------------|------|-----------------|-------|
 | 2xx | `true` | No | Success |
 | 4xx | `false` | **No** | Client error - returned for user to handle |
-| 5xx | `false` | **Yes** (default) | Server error - retry makes sense |
+| 5xx | - | **Yes** | Server error, no automatic retry |
 | Timeout | - | **Yes** | Network-level failure |
 | Connection refused | - | **Yes** | Network-level failure |
 
@@ -479,18 +479,19 @@ HTTP always returns a JSON object with full response info:
 - `404 Not Found` - Resource doesn't exist (valid info)
 - `409 Conflict` - Already processed (idempotency)
 - `422 Unprocessable` - Validation error (bad input)
+- `429 Too Many Requests` - Rate limited; the workflow can wait before trying again
 
 The user should handle these in workflow logic, not retry blindly.
 
 ### Why 5xx Does Fail
 
-5xx errors are transient server issues - retrying makes sense:
-- `500 Internal Server Error` - Server bug, might work on retry
-- `502 Bad Gateway` - Upstream issue, might recover
-- `503 Service Unavailable` - Overloaded, retry later
-- `429 Too Many Requests` - Rate limited, retry with backoff
+The server reported an error. Even if the failure is temporary, pg_durable
+does not automatically retry the step. The server may already have acted on
+the request, so make repeated attempts [idempotent](../USER_GUIDE.md#make-side-effects-idempotent).
 
 ### Configuration Options
+
+The `fail_on_5xx` option below was a proposal, not an implemented parameter.
 
 ```sql
 df.http(
@@ -505,14 +506,14 @@ df.http(
 
 ### Usage Patterns
 
-**Pattern 1: Simple (fail on server errors, auto-retry)**
+**Pattern 1: Stop on server errors**
 
 ```sql
 SELECT df.start(
     df.http('https://api.example.com/data') |=> 'response'
     ~> 'SELECT ($response::jsonb->>''body'')::jsonb'
 );
--- If 5xx: activity fails, Duroxide retries
+-- If 5xx: the HTTP step fails and this workflow stops without retrying
 -- If 4xx: returns response, user can check status
 -- If 2xx: returns response
 ```
@@ -540,7 +541,7 @@ SELECT df.start(
 
 ```sql
 SELECT df.start(
-    df.http('https://api.example.com/data', fail_on_5xx => FALSE) |=> 'r1'
+    df.http('https://api.example.com/data') |=> 'r1'
     ~> df.if(
         'SELECT ($r1::jsonb->>''status'')::int = 429',
         -- Rate limited: wait and retry
@@ -666,16 +667,16 @@ SELECT df.start(
 
 | Error Type | Default Behavior | Rationale |
 |------------|------------------|-----------|
-| Network errors | **Fail + Retry** | Transient, retry helps |
-| Timeout | **Fail + Retry** | Might succeed on retry |
-| 5xx Server Error | **Fail + Retry** | Server issue, retry helps |
+| Network errors | **Fail** | No usable response |
+| Timeout | **Fail** | The request did not finish in time |
+| 5xx Server Error | **Fail** | The server reported an error |
 | 4xx Client Error | **Return response** | Business logic, user handles |
 | 2xx Success | **Return response** | Normal flow |
 
-This gives you:
-- **Automatic retries** for transient failures (network, 5xx)
-- **Full control** for business errors (4xx)
-- **Rich response data** (status, body, headers, timing) for debugging
+A reported HTTP failure is not retried automatically. A workflow that needs
+another attempt must request it explicitly. This is different from
+[redelivery](../USER_GUIDE.md#durability) when the worker loses track of
+an attempt before recording its outcome.
 
 ---
 
