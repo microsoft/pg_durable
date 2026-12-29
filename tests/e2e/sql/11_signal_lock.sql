@@ -33,10 +33,11 @@ BEGIN
 END $$;
 SELECT df.cancel(id) FROM _signal_lock;
 
--- A visible metadata row whose engine record has already been retired.
+-- A visible metadata row whose engine record has already been retired. It has
+-- to look unfinished, or the signal is refused before it waits for the row.
 BEGIN;
 INSERT INTO df.instances (id, root_node, submitted_by, status)
-SELECT retiring, '00000001', 'df_e2e_user'::regrole, 'completed' FROM _signal_lock;
+SELECT retiring, '00000001', 'df_e2e_user'::regrole, 'running' FROM _signal_lock;
 INSERT INTO df.nodes (instance_id, id, submitted_by, node_type, query, status)
 SELECT retiring, '00000001', 'df_e2e_user'::regrole, 'SQL', 'SELECT 1', 'completed' FROM _signal_lock;
 COMMIT;
@@ -103,6 +104,20 @@ BEGIN
 END $$;
 SELECT pg_temp.assert_late_signal_refused('earlier snapshot');
 SELECT dblink_exec('sender', 'ROLLBACK');
+
+-- Retention can keep a finished row locked while it deletes a large history.
+-- A signal that waited for the row would hit the sender's statement timeout.
+BEGIN;
+SELECT id FROM df.instances WHERE id = (SELECT id FROM _signal_finished) FOR UPDATE;
+DO $$
+BEGIN
+    PERFORM FROM dblink('sender', format('SELECT df.signal(%L, ''late'')',
+        (SELECT id FROM _signal_finished))) AS r(result text);
+    RAISE EXCEPTION 'TEST FAILED: signalled a finished workflow';
+EXCEPTION WHEN object_not_in_prerequisite_state THEN
+    NULL;
+END $$;
+COMMIT;
 
 SELECT dblink_exec('sender', format('UPDATE df.instances SET status = ''running'' WHERE id = %L', id))
 FROM _signal_finished;

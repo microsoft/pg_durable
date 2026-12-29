@@ -905,17 +905,25 @@ pub fn signal(instance_id: &str, signal_name: &str, signal_data: default!(&str, 
         .unwrap_or_else(|_| serde_json::Value::String(signal_data.to_string()))
         .to_string();
 
-    // Keep the RLS-visible row through enqueue and fan-out. KEY SHARE
-    // excludes retention's FOR UPDATE but still allows status transitions.
-    let state = Spi::get_one_with_args::<String>(
-        "SELECT (SELECT COALESCE(status, '') FROM df.instances \
-                 WHERE id OPERATOR(pg_catalog.=) $1 FOR KEY SHARE)",
-        &[instance_id.into()],
-    )
-    .unwrap_or_else(|e| pgrx::error!("Failed to check signal target: {e}"))
-    .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {}", instance_id));
-    let refusal = if matches!(state.as_str(), "completed" | "failed" | "cancelled") {
-        format!("already {state}")
+    let terminal_status = |lock: &str| {
+        let status = Spi::get_one_with_args::<String>(
+            &format!(
+                "SELECT (SELECT COALESCE(status, '') FROM df.instances
+                         WHERE id OPERATOR(pg_catalog.=) $1 {lock})"
+            ),
+            &[instance_id.into()],
+        )
+        .unwrap_or_else(|e| pgrx::error!("Failed to check signal target: {e}"))
+        .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {}", instance_id));
+        matches!(status.as_str(), "completed" | "failed" | "cancelled").then_some(status)
+    };
+    // Look without a lock first: retention can hold a finished row for as long
+    // as it takes to delete a large history. Otherwise keep the RLS-visible row
+    // through enqueue and fan-out. KEY SHARE excludes retention's FOR UPDATE
+    // but still allows status transitions.
+    let finished = terminal_status("").or_else(|| terminal_status("FOR KEY SHARE"));
+    let refusal = if let Some(status) = finished {
+        format!("already {status}")
     } else {
         // This status can be stale: the snapshot can predate completion, and
         // the submitting role can update the column. The engine decides.
