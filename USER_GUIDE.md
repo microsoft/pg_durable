@@ -1914,11 +1914,13 @@ target during the send. This requires `UPDATE` on at least one column of
 `df.instances`. `df.grant_usage()` includes it; a role with only `SELECT`
 on the table gets SQLSTATE `42501`.
 
-If the instance is already completed, failed or cancelled at lookup,
-`df.signal()` raises SQLSTATE `55000`. The lock allows status updates, so the
-workflow can still finish before delivery. `OK` does not confirm consumption.
-The signal is enqueued separately: rolling back the caller's transaction
-does not retract it.
+`df.signal()` raises SQLSTATE `55000` if the workflow has already completed,
+failed or been cancelled. It checks both `df.instances` and the engine, so you
+can get this error while your transaction still sees the instance as `running`:
+under `REPEATABLE READ`, for example, the workflow may have finished after your
+snapshot was taken. The workflow can also finish between the check and delivery,
+so `OK` does not confirm consumption. The signal is enqueued separately:
+rolling back the caller's transaction does not retract it.
 
 If one statement signals several instances, the first `55000` stops the
 statement. Earlier sends stay enqueued and later instances get nothing.
