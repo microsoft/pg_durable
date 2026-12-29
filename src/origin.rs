@@ -478,6 +478,20 @@ pub(crate) async fn metadata_test_connection(admin: &str, database: &str) -> PgC
 }
 
 #[cfg(any(test, feature = "pg_test"))]
+impl Route {
+    /// A route without an identity check. Closing it leaves the pool open
+    /// unless it has a permit.
+    pub fn for_test(pool: &PgPool, permit: Option<OwnedSemaphorePermit>) -> Self {
+        Self {
+            pool: Arc::new(pool.clone()),
+            database: None,
+            origin: None,
+            permit,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "pg_test"))]
 pub(crate) async fn with_metadata_test_database<F, Fut>(admin: &str, shared_database: &str, test: F)
 where
     F: FnOnce(String) -> Fut + 'static,
