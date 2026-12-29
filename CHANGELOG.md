@@ -148,7 +148,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   as `running` gets the same error. Its `FOR KEY SHARE` lock requires a
   read-write transaction and `UPDATE` on at least one column of `df.instances`
   (included in standard grants). The lock lasts until the transaction ends, but
-  a workflow can still finish between the check and delivery.
+  a workflow can still finish between the check and delivery. If another session
+  keeps the engine's queue locked, the call fails after 30 seconds without
+  sending anything.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

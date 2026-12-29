@@ -656,14 +656,27 @@ pub enum CancelOutcome {
     Cancelled,
 }
 
-/// How long (in milliseconds) a cancellation waits for the engine's queue
-/// before it fails without cancelling anything.
+/// How long (in milliseconds) `df.cancel()` and `df.signal()` wait for the
+/// engine's queue before they fail without queuing anything.
 ///
-/// The caller's status row stays locked meanwhile, which blocks the worker's
-/// own status write. If the session that locked the queue needs that row too,
+/// Both keep the caller's `df.instances` row locked meanwhile. If the session
+/// that locked the queue then needs that row, for example to delete it,
 /// PostgreSQL cannot see the deadlock, for the reason given at
-/// NEW_TRANSACTION_START_STATEMENT_TIMEOUT_MS.
-const CANCEL_ENQUEUE_TIMEOUT_MS: u64 = 30_000;
+/// NEW_TRANSACTION_START_STATEMENT_TIMEOUT_MS. A cancellation's row lock also
+/// blocks the worker's own status write.
+const LOCKED_ENQUEUE_TIMEOUT_MS: u64 = 30_000;
+
+/// Replaces the short limits of the check before an enqueue. The enqueue may
+/// have to wait, for example while another session builds an index on the queue.
+async fn allow_enqueue_wait(connection: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(&format!(
+        "SET LOCAL lock_timeout = {LOCKED_ENQUEUE_TIMEOUT_MS};
+         SET LOCAL statement_timeout = {LOCKED_ENQUEUE_TIMEOUT_MS}"
+    ))
+    .execute(connection)
+    .await?;
+    Ok(())
+}
 
 /// Returns the current execution's status, whether any work is queued and
 /// whether the engine has the instance. The first dispatch replaces queued work
@@ -692,14 +705,7 @@ async fn lock_engine_state(
     .bind(instance)
     .fetch_one(&mut *connection)
     .await?;
-    // The check must be quick, but the enqueue may have to wait, for example
-    // while another session reindexes the queue.
-    sqlx::raw_sql(&format!(
-        "SET LOCAL lock_timeout = {CANCEL_ENQUEUE_TIMEOUT_MS};
-         SET LOCAL statement_timeout = {CANCEL_ENQUEUE_TIMEOUT_MS}"
-    ))
-    .execute(connection)
-    .await?;
+    allow_enqueue_wait(connection).await?;
     Ok(state)
 }
 
@@ -782,7 +788,8 @@ pub fn cancel_durable_function(
 /// lets acknowledgements proceed.
 ///
 /// Finished executions are filtered out before locking because retention can
-/// hold their rows for as long as it takes to delete a large history.
+/// hold their rows for as long as it takes to delete a large history. Leaves
+/// the enqueue's longer limits in place.
 async fn lock_unfinished_instance(
     connection: &mut sqlx::PgConnection,
     schema: &str,
@@ -807,11 +814,7 @@ async fn lock_unfinished_instance(
     .bind(instance)
     .fetch_one(&mut *connection)
     .await?;
-    // Only this check has deadlines. The enqueue waits for its locks like other
-    // provider writes. Unlike a cancellation, it holds up no status write.
-    sqlx::raw_sql("SET LOCAL lock_timeout TO DEFAULT; SET LOCAL statement_timeout TO DEFAULT")
-        .execute(connection)
-        .await?;
+    allow_enqueue_wait(connection).await?;
     Ok(unfinished)
 }
 
@@ -1003,13 +1006,13 @@ mod tests {
             // worker can still acknowledge a turn.
             let mut signal = pool.begin().await.unwrap();
             assert!(lock_unfinished_instance(&mut signal, SCHEMA, "Running").await.unwrap());
-            let deadlines: (String, String) = sqlx::query_as(
+            let limits: (String, String) = sqlx::query_as(
                 "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
             )
             .fetch_one(&mut *signal)
             .await
             .unwrap();
-            assert_eq!(deadlines, ("0".into(), "0".into()), "the enqueue must not inherit them");
+            assert_eq!(limits, ("30s".into(), "30s".into()), "the enqueue can wait longer");
             let deletable: Option<String> = sqlx::query_scalar(
                 "SELECT instance_id FROM signal_target_test.instances
                  WHERE instance_id = 'Running' FOR UPDATE SKIP LOCKED",

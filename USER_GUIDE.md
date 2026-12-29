@@ -2034,7 +2034,9 @@ can get this error while your transaction still sees the instance as `running`:
 under `REPEATABLE READ`, for example, the workflow may have finished after your
 snapshot was taken. The workflow can also finish between the check and delivery,
 so `OK` does not confirm consumption. The signal is enqueued separately:
-rolling back the caller's transaction does not retract it.
+rolling back the caller's transaction does not retract it. If another session
+has locked the engine's queue table, the call waits up to 30 seconds, then
+raises an error without queuing the signal.
 
 If one statement signals several instances, the first `55000` stops the
 statement. Earlier sends stay enqueued and later instances get nothing.

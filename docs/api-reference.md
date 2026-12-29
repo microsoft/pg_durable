@@ -604,8 +604,9 @@ Requires a read-write transaction and `UPDATE` on at least one column of
 `SELECT` alone yields SQLSTATE `42501`. Signalling a finished workflow needs
 neither and raises `55000` first. A caller whose snapshot still shows it as
 `running` needs both and gets `55000` too. Rolling back the caller does not
-retract an enqueued signal. See
-[Sending a Signal](../USER_GUIDE.md#sending-a-signal).
+retract an enqueued signal. If another session has locked the engine's queue
+table, `df.signal()` waits up to 30 seconds, then fails without queuing the
+signal. See [Sending a Signal](../USER_GUIDE.md#sending-a-signal).
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|

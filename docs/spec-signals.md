@@ -191,6 +191,7 @@ engine does not buffer it for a later subscription.
 |----------|----------|
 | Missing or inaccessible instance | `df.signal()` raises `Instance not found or access denied: <id>`. |
 | Engine rejects the send to the root | `df.signal()` raises an error. |
+| Engine's queue stays locked for 30 seconds | `df.signal()` raises an error and queues nothing. |
 | Completed, failed or cancelled instance | `df.signal()` raises SQLSTATE `55000`, even if the caller's snapshot still shows the instance as `running`. |
 | Instance finishes after the check | `df.signal()` returns `OK`, but the signal is not delivered. |
 | No matching subscription yet, or wrong signal name | The engine drops the signal. An untimed wait can then wait indefinitely. |
