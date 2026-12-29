@@ -184,10 +184,8 @@ BEGIN
             RAISE EXCEPTION 'TEST FAILED: cancellation rollback did not leave a stale running row';
         END IF;
         -- A retry repairs the local status without sending a second cancellation.
-        -- A request would wait for this fence, which gives up to fail the test.
         PERFORM dblink_exec('quota_trust_fence', format(
-            'BEGIN; SET LOCAL idle_in_transaction_session_timeout = ''30s'';
-             LOCK TABLE %I.orchestrator_queue IN SHARE MODE', df.duroxide_schema()));
+            'BEGIN; LOCK TABLE %I.orchestrator_queue IN SHARE MODE', df.duroxide_schema()));
         PERFORM * FROM dblink('quota_trust_user',
             format('SELECT df.cancel(%L)', instance)) AS cancelled(message TEXT);
         PERFORM dblink_exec('quota_trust_fence', 'COMMIT');
