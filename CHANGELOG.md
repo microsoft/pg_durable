@@ -24,13 +24,134 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   `df.usage_stats` returns a local JSONB snapshot of retained workflows,
   recent starts, statuses, and node types. Existing installations need
   `ALTER EXTENSION pg_durable UPDATE` to add the view. Grant `SELECT` separately.
+- [Backup and restore guidance](USER_GUIDE.md#backup-and-restore) (#456):
+  Use physical backups to preserve workflows. The guide explains how to
+  migrate application data without restoring engine queues from a logical dump.
 
 ### Fixed
 
+- **`df.explain()`:** Long output, SQL, URL and `df.break()` previews no
+  longer fail when the display limit falls inside a multibyte character.
+- **Provider initialization:** Backends inherit the provider pool limit at
+  preload. Only the worker overrides it, before starting Tokio. Creating or
+  reconnecting a client no longer changes a running backend's environment.
+- **Nested starts:** If another transaction by the same role in the same
+  database keeps a nested `df.start()` waiting for the start lock for
+  1.5 seconds (or a shorter nonzero `lock_timeout`), the call raises
+  `55P03`. An uncaught timeout fails the SQL step without a retry. Keep
+  transactions that call `df.start()` short and avoid starting many children
+  from parallel branches in one long statement.
+- **Unfinished nodes:** `df.instance_nodes()` and `df.explain()` now show
+  unfinished nodes as `skipped` after the workflow is cancelled or fails.
+  The stored node statuses and results are unchanged.
+- **Workflow IDs:** `df.start()` retries a generated ID if the engine still
+  has work or history for it, including starts from before submission
+  accounting that left no local instance row.
+- **Instance listings:** `df.list_instances()` no longer drops rows before
+  first dispatch or when the engine metadata lookup fails. It preserves
+  pagination and returns `NULL` for missing engine fields. A failed
+  connection or query also emits a warning.
+- **Retention after termination:** New failures and cancellations set
+  `completed_at`, so retention measures age from termination rather than
+  submission. A completion repaired without a timestamp uses the repair
+  time, not the engine's original completion time. On existing installations
+  run `ALTER EXTENSION pg_durable UPDATE` to enable cancellation and repair
+  timestamps. Existing rows are not backfilled.
+- **Cancellation:** `df.cancel()` now raises an SQL error if the engine cannot
+  accept the cancellation, instead of returning `Failed to cancel: …` as text.
+  It locks the instance before deciding whether to send the request. A no-op
+  now reports the existing terminal status instead of claiming cancellation.
+  If the engine has already completed an apparently active instance, the
+  call restores `completed` and returns `Instance <id> had already completed`.
+- **Satellite reconciliation:** Orphan cleanup no longer opens satellite
+  connections for pages of successful or running workflows. It still checks
+  every root after confirming an installation was removed.
+- **Signal documentation (#456):** `df.signal()` can return `OK` even
+  when a signal arrives too early and is dropped. The [guide](USER_GUIDE.md#signal-delivery)
+  explains when a single signal can satisfy several parallel waits.
+- **Worker heartbeat:** A transient connection or query failure no longer causes the
+  worker to rebuild a healthy runtime and risk repeating in-flight steps.
+  Heartbeats now time out on lock waits and retry at the next interval.
+  If the initial sentinel write fails, the worker still detects a drop and
+  reinstall between polls by checking the installation OID.
+- **Worker startup:** The postmaster retries the worker after an early
+  initialization failure instead of leaving workflows pending until restart.
+  A persistent configuration error still requires operator intervention.
+- **Reconciliation:** Replacing the runtime no longer restarts the idle timer
+  and postpones cleanup. When enabled, the first scan after worker startup
+  is scheduled within 60 seconds.
+- **Satellite graph loading:** Prolonged waits for an origin connection slot
+  no longer exhaust the graph loader's retry budget and fail the workflow.
+  The graph probe now yields its worker slot while a durable timer waits.
+- **Graph loading:** The worker checks the submitting transaction before
+  reading the workflow graph. Waiting for a metadata lock no longer uses up
+  a start's retry budget for transient database failures.
+- **SQL result decoding (#456):** SQL steps reject unsupported result column
+  types before executing the statement, including when it would return no
+  rows. Repeated labels with incompatible types also fail before execution.
+  For compatible types such as `text` and `varchar` or `json` and `jsonb`,
+  the last value still wins. `char(n)` results now work. Non-finite `numeric`
+  values and infinite dates and timestamps produce strings instead of
+  failing the step after the statement committed.
+  **Upgrade:** A query with incompatible types under one label could
+  previously succeed if it returned no rows, the last column with that
+  label was `NULL` in every row, or a `void` column came first. Even a
+  binary-only upgrade causes the step to fail the next time it runs, for
+  example in an existing loop. Restart affected workflows with distinct
+  aliases in `SELECT` or `RETURNING`.
+- **JSON results (#456):** When a `json` key or string contains U+0000, the
+  worker records the node's status, logs a warning and leaves its stored
+  result `NULL`. The SQL step still succeeds. A later step that substitutes
+  U+0000 into SQL fails before running its statement.
+- **HTTP responses (#456):** If a response declared as text decodes to a
+  string containing U+0000, the inline response now preserves the original
+  bytes as base64 along with the status and headers.
+- **Satellite workflows:** The worker retries transient failures in routing,
+  SQL connection validation, HTTP privilege checks and node status writes
+  without repeating the step's SQL or HTTP request. The worker can take up
+  to about 25 seconds to notice cancellation at the next activity lock
+  renewal. A step can still start after `df.cancel()` returns.
+- **Named results (#456):** JOIN keeps the last assignment in branch order,
+  even when it resets a name to the original value. An inherited copy cannot
+  overwrite an assignment. JOIN also keeps sibling results when a branch
+  calls `df.break()`. Root loops retain named results across iterations like
+  nested loops. Workflows whose graphs were loaded before the upgrade keep
+  their original behavior.
+- **Abandoned SQL steps (#456):** On PostgreSQL 14 and later, workflow
+  connections enable `client_connection_check_interval` at one second unless
+  a faster check is already configured. The first check can still use an
+  inherited interval of up to 30 seconds. PostgreSQL can then interrupt a
+  statement after the worker drops the connection.
+  This does not undo committed work or make cancellation immediate.
+- **HTTP response sinks (#456):** Connection cleanup can no longer turn
+  an acknowledged sink commit into a failed step.
+- **Timer overflow (#456):** `df.sleep` rejects durations above 2,147,483,647
+  seconds. `df.start` rejects invalid SIGNAL timeouts in raw graphs instead
+  of treating them as an indefinite wait. The worker caps long timer delays
+  without changing the operation sequence of existing graphs.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
   history tables, so its cost grew with retained history.
+- **Superuser submissions (#456):** The guide and `df.start()` error now
+  explain that changing `pg_durable.enable_superuser_instances` requires
+  a restart. The worker checks this policy when loading the graph, not
+  before each step.
+- **Worker configuration (#456):** The connection settings and startup
+  message no longer describe a reserved listener connection. The guide
+  distinguishes connection limits from shared activity slots and notes
+  that the worker refuses to start with a provider pool of one.
+- **Shutdown during worker startup:** A fast shutdown that arrived while the
+  background worker was starting up could wait up to 30 seconds for the
+  provider's connection attempts, or 5 seconds for each of the worker's own
+  queries, before the server finished stopping. The worker now abandons that
+  work as soon as shutdown is requested.
+- **Node status (#456):** A late `running` update can no longer reopen a
+  completed or failed node and erase its result for the same execution.
+  This requires execution stamps, available on schemas from 0.2.4 onward.
+- **`df.explain()` (#456):** Very long labels such as signal names no longer
+  cause a formatting error. The tree keeps the full label and omits trailing
+  padding when a line is too wide to align.
 
 ### Security
 
