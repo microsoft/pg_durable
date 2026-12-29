@@ -887,6 +887,37 @@ pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<(), St
     })
 }
 
+/// Returns whether the workflow can still receive a signal. If its instance
+/// exists, protects it from deletion until the transaction ends. `KEY SHARE`
+/// lets acknowledgements proceed.
+///
+/// Finished executions are filtered out before locking because retention can
+/// hold their rows for as long as it takes to delete a large history.
+async fn lock_unfinished_instance(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    instance: &str,
+) -> Result<bool, sqlx::Error> {
+    // Until its first acknowledgement, a workflow exists only as a queued start.
+    sqlx::query_scalar(&format!(
+        "SELECT COALESCE(
+             (SELECT true
+              FROM {schema}.instances i JOIN {schema}.executions e
+                ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
+               AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+              WHERE i.instance_id OPERATOR(pg_catalog.=) $1
+                AND e.status OPERATOR(pg_catalog.<>) ALL (
+                    ARRAY['Completed', 'Failed']::pg_catalog.text[])
+              FOR KEY SHARE OF i),
+             EXISTS (SELECT FROM {schema}.orchestrator_queue q
+                     WHERE q.instance_id OPERATOR(pg_catalog.=) $1
+                       AND pg_catalog.starts_with(q.work_item, '{{\"StartOrchestration\":')))"
+    ))
+    .bind(instance)
+    .fetch_one(connection)
+    .await
+}
+
 const SIGNAL_BATCH_BYTES: usize = 1024 * 1024;
 
 async fn enqueue_signal_batch(
@@ -904,17 +935,17 @@ async fn enqueue_signal_batch(
     Ok(())
 }
 
+/// Queue a signal for `recipients`, unless their root workflow has finished.
+/// Returns whether it was accepted.
 async fn enqueue_signal(
     pool: &sqlx::PgPool,
     schema: &str,
+    root: &str,
     recipients: &[SignalRecipient],
     name: &str,
     data: &str,
     batch_bytes: usize,
-) -> Result<(), String> {
-    if recipients.is_empty() {
-        return Ok(());
-    }
+) -> Result<bool, String> {
     // Keep each statement bounded, but give the entire broadcast one
     // visibility timestamp and one commit.
     let statement = format!(
@@ -929,6 +960,15 @@ async fn enqueue_signal(
         .await
         .map_err(|e| format!("Failed to begin signal broadcast: {e}"))?;
     let result = async {
+        crate::origin::configure_metadata_transaction(&mut tx)
+            .await
+            .map_err(|e| format!("Failed to configure signal broadcast: {e}"))?;
+        let unfinished = lock_unfinished_instance(&mut tx, schema, root)
+            .await
+            .map_err(|e| format!("Failed to check signal target: {e}"))?;
+        if !unfinished {
+            return Ok(false);
+        }
         let mut ids = Vec::new();
         let mut items = Vec::new();
         let mut remaining = batch_bytes;
@@ -965,51 +1005,63 @@ async fn enqueue_signal(
                 remaining = remaining.saturating_sub(cost);
             }
         }
-        enqueue_signal_batch(&mut tx, &statement, &ids, &items).await
+        enqueue_signal_batch(&mut tx, &statement, &ids, &items).await?;
+        Ok(true)
     }
     .await;
-    if let Err(error) = result {
-        tx.rollback()
-            .await
-            .map_err(|e| format!("{error}; signal rollback failed: {e}"))?;
-        return Err(error);
+    match result {
+        Ok(accepted) => {
+            tx.commit()
+                .await
+                .map_err(|e| format!("Failed to commit signal broadcast: {e}"))?;
+            Ok(accepted)
+        }
+        Err(error) => {
+            tx.rollback()
+                .await
+                .map_err(|e| format!("{error}; signal rollback failed: {e}"))?;
+            Err(error)
+        }
     }
-    tx.commit()
-        .await
-        .map_err(|e| format!("Failed to commit signal broadcast: {e}"))
 }
 
-/// Raise an external event (signal) to a running orchestration.
-pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> Result<(), String> {
+/// Raise an external event (signal) to a running orchestration. Returns false
+/// without sending anything if the engine has finished or removed it.
+pub fn raise_external_event(
+    instance_id: &str,
+    event_name: &str,
+    data: &str,
+) -> Result<bool, String> {
     let inst_id = crate::origin::backend_engine_id(instance_id)?;
 
     let missed_wait = with_backend_client(|backend, rt| {
         rt.block_on(async {
-            let (recipients, missed_wait) = signal_recipients(
-                backend.provider.pool(),
-                backend.control.schema,
+            let pool = backend.provider.pool();
+            let schema = backend.control.schema;
+            let (recipients, missed_wait) =
+                signal_recipients(pool, schema, &inst_id, event_name).await?;
+            let accepted = enqueue_signal(
+                pool,
+                schema,
                 &inst_id,
-                event_name,
-            )
-            .await?;
-            enqueue_signal(
-                backend.provider.pool(),
-                backend.control.schema,
                 &recipients,
                 event_name,
                 data,
                 SIGNAL_BATCH_BYTES,
             )
             .await?;
-            Ok(missed_wait)
+            Ok(accepted.then_some(missed_wait))
         })
     })?;
+    let Some(missed_wait) = missed_wait else {
+        return Ok(false);
+    };
     if missed_wait {
         warning!(
             "pg_durable: no active recipient for signal {event_name:?} on instance {instance_id}"
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -1235,7 +1287,7 @@ mod tests {
                 SignalRecipient { instance: "legacy".into(), delivery: Some(SignalDelivery::Positional) },
                 SignalRecipient { instance: "child".into(), delivery: Some(SignalDelivery::Queued) },
             ];
-            let error = enqueue_signal(pool, SCHEMA, &recipients, "go", "failed", 100)
+            let error = enqueue_signal(pool, SCHEMA, "root", &recipients, "go", "failed", 100)
                 .await
                 .unwrap_err();
             assert!(error.contains("reject_child_queue"), "{error}");
@@ -1258,7 +1310,7 @@ mod tests {
                 .execute(pool)
                 .await
                 .unwrap();
-            enqueue_signal(pool, SCHEMA, &recipients, "go", "sent", SIGNAL_BATCH_BYTES)
+            enqueue_signal(pool, SCHEMA, "root", &recipients, "go", "sent", SIGNAL_BATCH_BYTES)
                 .await
                 .unwrap();
             let kinds: Vec<(String, String)> = sqlx::query_as(
@@ -1293,6 +1345,106 @@ mod tests {
             assert_eq!(messages[1]["ExternalRaised"]["data"], "sent");
             assert_eq!(messages[2]["QueueMessage"]["data"], "sent");
             sqlx::query("DROP SCHEMA signal_batch_test CASCADE")
+                .execute(&mut caller)
+                .await
+                .unwrap();
+            pool.close().await;
+            caller.close().await.unwrap();
+        });
+    }
+
+    #[pg_test]
+    fn signals_reach_only_unfinished_workflows() {
+        const SCHEMA: &str = "signal_target_test";
+        let rt = get_client_runtime();
+        let (provider, mut caller) = isolated_provider(SCHEMA);
+        let pool = provider.pool();
+        PendingSubmission {
+            transaction: Some(rt.block_on(pool.begin()).unwrap()),
+            schema: SCHEMA,
+            instance_id: "Queued".into(),
+        }
+        .enqueue("signal-test", "start")
+        .unwrap();
+
+        rt.block_on(async {
+            // Every instance has restarted once, and only the current execution
+            // counts. Losing timers can outlive both a workflow and its record.
+            sqlx::raw_sql(
+                "INSERT INTO signal_target_test.instances
+                     (instance_id, orchestration_name, current_execution_id, created_at, updated_at)
+                 SELECT id, 'signal-test', 2, now(), now()
+                 FROM unnest(ARRAY['Running', 'ContinuedAsNew', 'Completed', 'Failed']) AS t(id);
+                 INSERT INTO signal_target_test.executions (instance_id, execution_id, status, started_at)
+                 SELECT instance_id, n, CASE n WHEN 1 THEN 'ContinuedAsNew' ELSE instance_id END, now()
+                 FROM signal_target_test.instances, generate_series(1, 2) AS n;
+                 INSERT INTO signal_target_test.orchestrator_queue
+                     (instance_id, work_item, visible_at, created_at)
+                 SELECT id, '{\"TimerFired\":{}}', now() + interval '1 day', now()
+                 FROM unnest(ARRAY['Completed', 'Removed']) AS t(id);",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+
+            // A deletion in progress must not make a refusal wait for its lock.
+            let mut deletion = caller.begin().await.unwrap();
+            sqlx::query("SELECT FROM signal_target_test.instances WHERE instance_id = ANY($1) FOR UPDATE")
+                .bind(&["Completed", "Failed"][..])
+                .execute(&mut *deletion)
+                .await
+                .unwrap();
+            for (instance, accepted) in [
+                ("Queued", true),
+                ("Running", true),
+                ("ContinuedAsNew", true),
+                ("Completed", false),
+                ("Failed", false),
+                ("Removed", false),
+            ] {
+                let recipients = [SignalRecipient {
+                    instance: instance.into(),
+                    delivery: Some(SignalDelivery::Positional),
+                }];
+                let queued = enqueue_signal(pool, SCHEMA, instance, &recipients, "go", "{}", SIGNAL_BATCH_BYTES).await;
+                assert_eq!(queued, Ok(accepted), "{instance}");
+            }
+            // Finishing matters even if nothing could have received the signal.
+            let queued = enqueue_signal(pool, SCHEMA, "Completed", &[], "go", "{}", SIGNAL_BATCH_BYTES).await;
+            assert_eq!(queued, Ok(false));
+            deletion.rollback().await.unwrap();
+            let signalled: Vec<String> = sqlx::query_scalar(
+                "SELECT instance_id FROM signal_target_test.orchestrator_queue
+                 WHERE work_item::jsonb ? 'ExternalRaised' ORDER BY id",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            assert_eq!(signalled, ["Queued", "Running", "ContinuedAsNew"]);
+
+            // Until the signal commits, the instance cannot be deleted but its
+            // worker can still acknowledge a turn.
+            let mut signal = pool.begin().await.unwrap();
+            assert!(lock_unfinished_instance(&mut signal, SCHEMA, "Running").await.unwrap());
+            let deletable: Option<String> = sqlx::query_scalar(
+                "SELECT instance_id FROM signal_target_test.instances
+                 WHERE instance_id = 'Running' FOR UPDATE SKIP LOCKED",
+            )
+            .fetch_optional(&mut caller)
+            .await
+            .unwrap();
+            assert_eq!(deletable, None);
+            sqlx::raw_sql(
+                "SET lock_timeout = '1s';
+                 UPDATE signal_target_test.instances SET updated_at = now() WHERE instance_id = 'Running';
+                 RESET lock_timeout",
+            )
+            .execute(&mut caller)
+            .await
+            .unwrap();
+            signal.rollback().await.unwrap();
+
+            sqlx::query("DROP SCHEMA signal_target_test CASCADE")
                 .execute(&mut caller)
                 .await
                 .unwrap();

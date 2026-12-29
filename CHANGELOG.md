@@ -24,14 +24,23 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 - **Control database retention:** Reconciliation skips locked instances and
   deletes engine history and `df` rows in the same transaction. A failed
   metadata delete no longer leaves an instance without its engine history.
+  The worker removes unused timers first. Queued work or a claimed timer
+  defers only the affected workflow tree. Large histories can finish deletion
+  on a provider connection without tying up a management connection or
+  locking other candidates for the duration.
 - **Satellite retention:** The worker skips locked instances before deleting
   engine history and preserves local metadata for queued starts and cancellations.
+  It removes unused timers separately and lets a history delete finish even
+  when it takes longer than the satellite's maintenance slice. It handles up
+  to 1,000 finished workflows at a time instead of one, so large backlogs
+  clear faster.
 - **Signals (#456):** `df.signal` now raises SQLSTATE `55000` instead of
-  returning `OK` when the caller sees a completed, failed or cancelled
-  instance. Its `FOR KEY SHARE` lock requires a read-write transaction and
-  `UPDATE` on at least one column of `df.instances` (included in standard
-  grants). The lock lasts until the transaction ends, but a workflow can
-  still finish between the check and delivery.
+  returning `OK` when the workflow has completed, failed or been cancelled. It
+  also checks the engine, so a caller whose snapshot still shows the instance
+  as `running` gets the same error. Its `FOR KEY SHARE` lock requires a
+  read-write transaction and `UPDATE` on at least one column of `df.instances`
+  (included in standard grants). The lock lasts until the transaction ends, but
+  a workflow can still finish between the check and delivery.
 - **Early signals (#456):** Newly loaded graphs queue signals by name.
   Matching parallel branches each receive a copy, but their parent does
   not also get a copy for a later wait. All copies are enqueued atomically.
@@ -52,6 +61,11 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
   history tables, so its cost grew with retained history.
+- **Shutdown during worker startup:** A fast shutdown that arrived while the
+  background worker was starting up could wait up to 30 seconds for the
+  provider's connection attempts, or 5 seconds for each of the worker's own
+  queries, before the server finished stopping. The worker now abandons that
+  work as soon as shutdown is requested.
 
 ### Security
 

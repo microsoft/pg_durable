@@ -914,19 +914,24 @@ pub fn signal(instance_id: &str, signal_name: &str, signal_data: default!(&str, 
     )
     .unwrap_or_else(|e| pgrx::error!("Failed to check signal target: {e}"))
     .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {}", instance_id));
-    if matches!(state.as_str(), "completed" | "failed" | "cancelled") {
-        ErrorReport::new(
-            PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            format!("Cannot signal instance {instance_id}: already {state}"),
-            function_name!(),
-        )
-        .report(PgLogLevel::ERROR);
-    }
-
-    match raise_external_event(instance_id, signal_name, &signal_data) {
-        Ok(_) => "OK".to_string(),
-        Err(e) => pgrx::error!("Failed to send signal: {}", e),
-    }
+    let refusal = if matches!(state.as_str(), "completed" | "failed" | "cancelled") {
+        format!("already {state}")
+    } else {
+        // This status can be stale: the snapshot can predate completion, and
+        // the submitting role can update the column. The engine decides.
+        match raise_external_event(instance_id, signal_name, &signal_data) {
+            Ok(true) => return "OK".to_string(),
+            Ok(false) => "its workflow is no longer running".to_string(),
+            Err(e) => pgrx::error!("Failed to send signal: {}", e),
+        }
+    };
+    ErrorReport::new(
+        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        format!("Cannot signal instance {instance_id}: {refusal}"),
+        function_name!(),
+    )
+    .report(PgLogLevel::ERROR);
+    unreachable!()
 }
 
 // ============================================================================

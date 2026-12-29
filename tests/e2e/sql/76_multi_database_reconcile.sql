@@ -103,7 +103,8 @@ BEGIN
     FOR attempt IN 1..300 LOOP
         EXECUTE format('SELECT EXISTS (SELECT 1 FROM %1$I.history h JOIN %1$I.instances i
             ON i.instance_id = h.instance_id AND i.current_execution_id = h.execution_id
-            WHERE h.instance_id = $1 AND h.event_data::jsonb->>''type'' = ''ExternalSubscribedPersistent''
+            WHERE h.instance_id = $1 AND h.event_data::jsonb->>''type'' IN
+                (''ExternalSubscribed'', ''ExternalSubscribedPersistent'')
                 AND h.event_data::jsonb->>''name'' = $2)', df.duroxide_schema())
             INTO subscribed USING engine_id, signal_name;
         IF subscribed THEN
@@ -181,7 +182,8 @@ SELECT pg_temp.assert_engine_gone(engine_id) FROM _e2e73_ids;
 DELETE FROM _e2e73_ids;
 
 SELECT dblink_exec('_e2e73_origin', $remote$
-    INSERT INTO test_state VALUES ('completed', df.start('SELECT 73', 'e2e73-held-completed'));
+    INSERT INTO test_state VALUES ('completed', df.start(
+        df.wait_for_signal('early', 86400) ~> 'SELECT 73', 'e2e73-held-completed'));
     INSERT INTO test_state VALUES ('failed', df.start('SELECT 1 / 0', 'e2e73-held-failed'));
     INSERT INTO test_state VALUES ('cancelled', df.start(df.wait_for_signal('cancel-me'), 'e2e73-held-cancelled'));
     INSERT INTO test_state VALUES ('live', df.start(df.wait_for_signal('release'), 'e2e73-live'));
@@ -199,6 +201,10 @@ $remote$);
 SELECT pg_temp.capture_ids(origin_name)
 FROM unnest(ARRAY['_e2e73_origin', '_e2e73_peer', '_e2e73_removed']) AS origins(origin_name);
 
+SELECT pg_temp.wait_subscription(engine_id, 'early') FROM _e2e73_ids WHERE scenario='completed';
+SELECT * FROM dblink('_e2e73_origin', $remote$
+    SELECT df.signal(local_id, 'early') FROM test_state WHERE scenario='completed'
+$remote$) AS reply(result text);
 SELECT pg_temp.wait_engine(engine_id, CASE WHEN scenario = 'completed' THEN 'Completed'
     WHEN scenario = 'failed' THEN 'Failed' ELSE 'Running' END) FROM _e2e73_ids;
 SELECT dblink_exec('_e2e73_origin', $remote$
@@ -245,6 +251,18 @@ FROM _e2e73_ids WHERE origin = '_e2e73_origin' AND scenario = 'completed';
 COMMIT;
 
 SELECT dblink_exec('_e2e73_origin', 'DROP TRIGGER e2e73_hold_metadata ON df.instances');
+SELECT dblink_exec('_e2e73_origin', $remote$
+    CREATE FUNCTION public.e2e73_check_retirement_lock() RETURNS trigger LANGUAGE plpgsql AS $check$
+    BEGIN
+        IF clock_timestamp() - transaction_timestamp() < interval '15 seconds' THEN
+            RAISE EXCEPTION 'TEST FAILED: satellite row lock did not span the engine delete';
+        END IF;
+        RETURN OLD;
+    END $check$;
+    CREATE TRIGGER e2e73_check_retirement_lock BEFORE DELETE ON df.instances
+        FOR EACH ROW WHEN (OLD.label = 'e2e73-held-completed')
+        EXECUTE FUNCTION public.e2e73_check_retirement_lock();
+$remote$);
 SELECT dblink_connect('_e2e73_reader', format(
     'host=localhost port=%s dbname=_e2e73_origin user=postgres', current_setting('port')));
 SELECT dblink_exec('_e2e73_reader', 'BEGIN');
@@ -272,12 +290,46 @@ SELECT dblink_exec('_e2e73_origin', $remote$
 $remote$);
 SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids
 WHERE origin = '_e2e73_origin' AND scenario IN ('failed', 'cancelled');
-DO $$
+-- The engine delete alone takes longer than the entire satellite slice. In a
+-- page with other candidates it times out; a retry must isolate it.
+CREATE OR REPLACE FUNCTION public.e2e73_slow_retirement() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    statement_ms int := (SELECT setting::int FROM pg_settings WHERE name='statement_timeout');
+    transaction_ms int := (SELECT setting::int FROM pg_settings WHERE name='transaction_timeout');
+    lock_ms int := (SELECT setting::int FROM pg_settings WHERE name='lock_timeout');
 BEGIN
-    IF pg_temp.engine_status((SELECT engine_id FROM _e2e73_ids
-        WHERE origin = '_e2e73_origin' AND scenario = 'completed')) IS DISTINCT FROM 'Completed' THEN
+    IF current_setting('application_name') <> 'pg_durable:worker:duroxide' THEN
+        RAISE EXCEPTION 'TEST FAILED: satellite history deletion did not use the provider pool';
+    END IF;
+    IF statement_ms NOT IN (0, 5000) OR transaction_ms <> 0 OR lock_ms NOT BETWEEN 1 AND 1500 THEN
+        RAISE EXCEPTION 'TEST FAILED: unexpected satellite deadlines: statement %, transaction %, lock %',
+            statement_ms, transaction_ms, lock_ms;
+    END IF;
+    PERFORM pg_sleep(15.5);
+    RETURN OLD;
+END $$;
+DO $$
+DECLARE
+    target text := (SELECT engine_id FROM _e2e73_ids WHERE scenario='completed');
+    timer_queued boolean;
+BEGIN
+    IF pg_temp.engine_status(target) IS DISTINCT FROM 'Completed' THEN
         RAISE EXCEPTION 'TEST FAILED: locked satellite lost its engine history';
     END IF;
+    EXECUTE format('SELECT EXISTS (SELECT FROM %I.orchestrator_queue
+        WHERE instance_id=$1 AND work_item::jsonb ? ''TimerFired''
+          AND visible_at > now() + interval ''1 hour'')', df.duroxide_schema())
+        INTO timer_queued USING target;
+    IF NOT timer_queued THEN RAISE EXCEPTION 'TEST FAILED: missing unused satellite timer'; END IF;
+    -- Model a loop that finished with more than a batch of unused signal timers.
+    EXECUTE format('INSERT INTO %1$I.orchestrator_queue(instance_id, work_item, visible_at, created_at)
+        SELECT q.instance_id, q.work_item, q.visible_at, q.created_at
+        FROM %1$I.orchestrator_queue q CROSS JOIN generate_series(1, 10000)
+        WHERE q.instance_id=$1 AND q.work_item::jsonb ? ''TimerFired'' LIMIT 10000',
+        df.duroxide_schema()) USING target;
+    EXECUTE format('CREATE TRIGGER e2e73_slow_retirement BEFORE DELETE ON %I.instances
+        FOR EACH ROW WHEN (OLD.instance_id = %L) EXECUTE FUNCTION public.e2e73_slow_retirement()',
+        df.duroxide_schema(), target);
     IF NOT EXISTS (SELECT FROM dblink('_e2e73_origin',
         'SELECT id FROM df.instances WHERE id = ''00000000''') AS queued(id text)) THEN
         RAISE EXCEPTION 'TEST FAILED: queued satellite work lost its metadata';
@@ -287,8 +339,24 @@ BEGIN
 END $$;
 SELECT dblink_exec('_e2e73_reader', 'ROLLBACK');
 SELECT dblink_disconnect('_e2e73_reader');
+DO $$
+DECLARE
+    target text := (SELECT engine_id FROM _e2e73_ids WHERE scenario='completed');
+    queued boolean;
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        EXECUTE format('SELECT EXISTS (SELECT FROM %I.orchestrator_queue WHERE instance_id=$1)',
+            df.duroxide_schema()) INTO queued USING target;
+        EXIT WHEN NOT queued;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF queued OR pg_temp.engine_status(target) IS DISTINCT FROM 'Completed' THEN
+        RAISE EXCEPTION 'TEST FAILED: satellite timer cleanup did not commit before history deletion';
+    END IF;
+END $$;
 SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids
 WHERE origin = '_e2e73_origin' AND scenario IN ('completed', 'failed', 'cancelled');
+DROP FUNCTION public.e2e73_slow_retirement() CASCADE;
 SELECT dblink_exec('_e2e73_origin', $remote$
     DO $clean$
     BEGIN

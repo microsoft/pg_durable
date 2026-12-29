@@ -67,7 +67,7 @@ The test suite is organized into 23 files. Files `01`–`09` open with `SET SESS
 |------|-------------|
 | `10_connection_limits.sql` | `pg_durable.max_user_connections` defaults — concurrent workflows |
 | `11_cross_connection.sql` | `df.signal()` / `df.cancel()` / `df.status()` via dblink from a separate backend; transaction commit/rollback semantics |
-| `11_signal_lock.sql` | A signal excludes retirement until transaction end, or waits for a concurrent deletion and reports a missing instance |
+| `11_signal_lock.sql` | A signal excludes retirement until transaction end, waits for a concurrent deletion and reports a missing instance, or is refused because the engine has finished despite an old snapshot or a reset status |
 | `12_extension_lifecycle.sql` | BGW init after `CREATE EXTENSION`, schema cleanup after `DROP`, security: non-superuser block, pre-existing schema block |
 | `13_user_isolation.sql` | Superuser-only queries, two-user table isolation, `SET ROLE`, SECURITY DEFINER, dropped-role error |
 | `14_database.sql` | Wrong-database `CREATE EXTENSION` rejection; `df.start(query, label, database)` multi-database routing |

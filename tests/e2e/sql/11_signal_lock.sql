@@ -66,7 +66,53 @@ BEGIN
     IF dblink_error_message('sender') NOT LIKE '%Instance not found or access denied:%' THEN
         RAISE EXCEPTION 'TEST FAILED: signal after retirement: %', dblink_error_message('sender');
     END IF;
+    -- dblink needs a final, empty read before it can reuse the connection.
+    PERFORM FROM dblink_get_result('sender') AS r(result text);
 END $$;
+
+-- The sender's view of the status can be out of date, or edited by the role
+-- that submitted the workflow. The engine must still refuse a finished one.
+CREATE TEMP TABLE _signal_finished AS
+SELECT id FROM dblink('sender', 'SELECT df.start(df.sleep(2))') AS r(id text);
+
+CREATE FUNCTION pg_temp.assert_late_signal_refused(scenario text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    target text := (SELECT id FROM _signal_finished);
+    seen text;
+BEGIN
+    SELECT status INTO seen FROM dblink('sender', format('SELECT df.status(%L)', target)) AS r(status text);
+    IF seen IS NULL OR seen IN ('completed', 'failed', 'cancelled') THEN
+        RAISE EXCEPTION 'TEST SETUP ERROR [%]: sender saw status %', scenario, seen;
+    END IF;
+    PERFORM FROM dblink('sender', format('SELECT df.signal(%L, ''late'')', target)) AS r(result text);
+    RAISE EXCEPTION 'TEST FAILED [%]: signalled a finished workflow', scenario;
+EXCEPTION WHEN object_not_in_prerequisite_state THEN
+    NULL;
+END $$;
+
+-- Take the sender's snapshot while the workflow is unfinished.
+SELECT dblink_exec('sender', 'BEGIN ISOLATION LEVEL REPEATABLE READ');
+SELECT * FROM dblink('sender', (SELECT format('SELECT df.status(%L)', id) FROM _signal_finished)) AS r(status text);
+DO $$
+DECLARE target text := (SELECT id FROM _signal_finished);
+BEGIN
+    -- The engine finishes just after df.instances does.
+    FOR attempt IN 1..300 LOOP
+        IF EXISTS (SELECT FROM df.instance_info(target) WHERE lower(status) = 'completed') THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST SETUP ERROR: workflow did not finish';
+END $$;
+SELECT pg_temp.assert_late_signal_refused('earlier snapshot');
+SELECT dblink_exec('sender', 'ROLLBACK');
+
+SELECT dblink_exec('sender', format('UPDATE df.instances SET status = ''running'' WHERE id = %L', id))
+FROM _signal_finished;
+SELECT pg_temp.assert_late_signal_refused('status reset by its owner');
+
 SELECT dblink_disconnect('sender');
-DROP TABLE _signal_lock;
+DROP FUNCTION pg_temp.assert_late_signal_refused(text);
+DROP TABLE _signal_lock, _signal_finished;
 SELECT 'TEST PASSED' AS result;
