@@ -583,8 +583,9 @@ Sends a signal to a running instance.
 
 Requires a read-write transaction and `UPDATE` on at least one column of
 `df.instances` for the `FOR KEY SHARE` lock. Standard grants include this;
-`SELECT` alone yields SQLSTATE `42501`. Signalling a workflow that has finished
-raises `55000`, even if the caller's snapshot still shows it as `running`.
+`SELECT` alone yields SQLSTATE `42501`. Signalling a finished workflow needs
+neither and raises `55000` first. A caller whose snapshot still shows it as
+`running` needs both and gets `55000` too.
 Completion can still race delivery, and a caller rollback does not retract an
 enqueued signal. See [Sending a Signal](../USER_GUIDE.md#sending-a-signal).
 
