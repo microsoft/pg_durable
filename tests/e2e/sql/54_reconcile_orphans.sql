@@ -39,7 +39,14 @@ END $$;
 CREATE TRIGGER reconcile_block_final_write BEFORE UPDATE ON df.instances
     FOR EACH ROW WHEN (OLD.label = 'reconcile-write' AND NEW.status = 'completed')
     EXECUTE FUNCTION public.reconcile_block_final_write();
-CREATE TEMP TABLE _repair AS SELECT df.start('SELECT 7', 'reconcile-write') AS id;
+CREATE TEMP TABLE _repair AS SELECT df.start('SELECT 7', 'reconcile-write') AS id, 0 AS early;
+-- The engine records each early signal twice, ahead of the graph load that
+-- identifies the workflow. The payload also resembles that load.
+BEGIN;
+INSERT INTO _repair SELECT df.start('SELECT 8', 'reconcile-write'), 300;
+SELECT count(df.signal(id, 'early', '{"type":"ActivityCompleted","root_node_id":"decoy"}'))
+FROM _repair, generate_series(1, early);
+COMMIT;
 
 -- ===========================================================================
 -- Scenario 1: a rolled-back df.start() leaves a df-less engine record that
@@ -232,18 +239,26 @@ DROP TABLE _keep;
 DO $$
 DECLARE
     finished BOOLEAN;
-    id_to_repair TEXT := (SELECT id FROM _repair);
+    ids_to_repair TEXT[] := (SELECT array_agg(id ORDER BY early) FROM _repair);
+    load_event BIGINT;
 BEGIN
     FOR attempt IN 1..1500 LOOP
-        EXECUTE format('SELECT EXISTS (SELECT FROM %I.executions
-            WHERE instance_id = $1 AND status = ''Completed'')', df.duroxide_schema())
-            INTO finished USING id_to_repair;
+        EXECUTE format('SELECT count(*) = 2 FROM %I.executions
+            WHERE instance_id = ANY ($1) AND status = ''Completed''', df.duroxide_schema())
+            INTO finished USING ids_to_repair;
         EXIT WHEN finished;
         PERFORM pg_sleep(0.1);
     END LOOP;
     IF NOT finished OR (SELECT last_value FROM public.reconcile_write_attempts) < 2
-        OR df.status(id_to_repair) IS DISTINCT FROM 'running' THEN
+        OR EXISTS (SELECT FROM _repair WHERE df.status(id) IS DISTINCT FROM 'running') THEN
         RAISE EXCEPTION 'TEST FAILED: did not exhaust the final status write';
+    END IF;
+    EXECUTE format('SELECT max(event_id) FROM %I.history WHERE instance_id = $1
+        AND event_data::jsonb->>''type'' = ''ActivityCompleted''
+        AND event_data::jsonb->>''result'' LIKE ''{"state":"ready"%%''', df.duroxide_schema())
+        INTO load_event USING ids_to_repair[2];
+    IF load_event IS NULL OR load_event <= 512 THEN
+        RAISE EXCEPTION 'TEST FAILED: early signals did not precede the graph load (event %)', load_event;
     END IF;
 END $$;
 DROP TRIGGER reconcile_block_final_write ON df.instances;
@@ -264,13 +279,21 @@ BEGIN
         df.duroxide_schema());
     -- Advance past the grace period without another minute of wall-clock delay.
     EXECUTE format('UPDATE %I.executions SET completed_at = now() - interval ''2 minutes''
-        WHERE instance_id = $1', df.duroxide_schema()) USING (SELECT id FROM _repair);
+        WHERE instance_id = ANY ($1)', df.duroxide_schema()) USING (SELECT array_agg(id) FROM _repair);
 END $$;
 COMMIT;
 DO $$
+DECLARE repaired BOOLEAN;
 BEGIN
-    IF df.await_instance((SELECT id FROM _repair), 30) IS DISTINCT FROM 'completed' THEN
-        RAISE EXCEPTION 'TEST FAILED: final status was not repaired';
+    -- The next retention pass removes repaired rows, so check them together.
+    FOR attempt IN 1..300 LOOP
+        SELECT bool_and(df.status(id) IS NOT DISTINCT FROM 'completed') INTO repaired FROM _repair;
+        EXIT WHEN repaired;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT repaired THEN
+        RAISE EXCEPTION 'TEST FAILED: final status was not repaired: %',
+            (SELECT string_agg(format('%s early signals, %s', early, df.status(id)), '; ') FROM _repair);
     END IF;
     IF df.status('deca0001') IS DISTINCT FROM 'pending' THEN
         RAISE EXCEPTION 'TEST FAILED: reused ID inherited an old engine outcome';
