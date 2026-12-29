@@ -2025,8 +2025,10 @@ Call `df.signal()` in a read-write transaction. It locks the instance row
 `FOR KEY SHARE` until the transaction ends so retention cannot remove the
 target during the send. This requires `UPDATE` on at least one column of
 `df.instances`. `df.grant_usage()` includes it; a role with only `SELECT`
-on the table gets SQLSTATE `42501`. None of this applies to a finished
-workflow: the call fails with `55000` first, even for a role with only `SELECT`.
+on the table gets SQLSTATE `42501`. If `df.instances` already shows you a
+finished workflow, the call raises `55000` before any of this applies. If you
+still see it as `running`, because your snapshot is older or the status was
+reset, the lock comes first and a role with only `SELECT` gets `42501`.
 
 `df.signal()` raises SQLSTATE `55000` if the workflow has already completed,
 failed or been cancelled. It checks both `df.instances` and the engine, so you
