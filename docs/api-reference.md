@@ -244,7 +244,7 @@ Pauses execution for N seconds.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
-| `seconds` | INTEGER | ❌ Literal | Duration in seconds |
+| `seconds` | BIGINT | ❌ Literal | Duration in seconds, from 0 through 2,147,483,647 |
 
 ```sql
 df.sleep(60)
@@ -267,14 +267,17 @@ df.wait_for_schedule('0 9 * * 1-5')   -- weekdays at 9am
 
 ---
 
-### df.wait_for_signal(name [, timeout])
+### df.wait_for_signal(name [, timeout_seconds])
 
-Waits for an external signal.
+Waits for an external signal. Signals processed before the wait is registered
+are dropped, not buffered. A node can show `running` before registration.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
 | `name` | TEXT | ❌ Literal | Signal name to wait for |
-| `timeout` | INTEGER | ❌ Literal | (Optional) Timeout in seconds |
+| `timeout_seconds` | INTEGER | ❌ Literal | 1 to 2,147,483,647 seconds. Omit or pass `NULL` to wait indefinitely. |
+
+`df.start()` applies the same range to `timeout_seconds` in raw SIGNAL nodes.
 
 ```sql
 df.wait_for_signal('approval')         -- wait forever
@@ -313,8 +316,11 @@ df.http('https://api.example.com/thing', 'GET') |=> 'resp'
 ~> df.if('SELECT $resp.ok', 'SELECT ''hooray''', 'SELECT ''oh no''')
 ```
 
-`encoding` is `text` when the response `Content-Type` is textual, and `base64` when it is
-not — in which case `body` holds the base64 of the raw bytes. See
+Check `encoding` before using an inline `body`. For a textual `Content-Type`,
+`encoding` is `text` unless the decoded text contains U+0000. For other or
+missing content types, `encoding` is `text` only for valid UTF-8 without
+U+0000. Otherwise `encoding` is `base64` and `body` holds the original bytes
+encoded as base64. See [Binary Responses](../USER_GUIDE.md#binary-responses) and
 [df.http_multipart](#dfhttp_multiparturl--method-parts-headers-timeout) for feeding those
 bytes into a subsequent upload.
 
@@ -505,7 +511,8 @@ IDs are internally namespaced; callers continue to pass the short local ID.
 
 ### df.start(fut [, label] [, database] [, transaction_mode])
 
-Starts a durable function.
+Queues a durable function and returns a local instance ID. The engine
+registers the instance on first dispatch, not when the start is queued.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
@@ -559,6 +566,12 @@ ROLLBACK;  -- the employees insert is undone; the durable function still runs
 
 An unrecognised value raises an error rather than falling back to the default.
 
+**Visibility:** In `REPEATABLE READ` or `SERIALIZABLE`, the caller's snapshot
+predates the commit of a `'new'` start. The caller receives the ID but cannot
+see that instance until it ends the transaction. For either mode, wait for
+completion with `df.await_instance()` in a separate `READ COMMITTED`
+transaction after the start commits. See [Waiting for Completion](../USER_GUIDE.md#waiting-for-completion).
+
 > **Note:** under `'new'` the separate session sees only *committed* rows, so
 > the captured `df.vars` snapshot excludes variables set earlier in the caller's
 > open transaction. Each admitted call also opens an extra backend connection,
@@ -579,7 +592,13 @@ An unrecognised value raises an error rather than falling back to the default.
 
 ### df.signal(instance_id, signal_name [, signal_data])
 
-Sends a signal to a running instance.
+Sends a signal to an instance visible to the caller. A missing or inaccessible
+instance raises an error. `OK` confirms acceptance, not delivery: the engine
+can drop an early or unmatched signal or ignore one for a terminal instance.
+One signal can satisfy all parallel waits already subscribed to the same
+name. During fan-out, pg_durable tries to send a copy only to branches
+it finds running. See
+[Signal Delivery](../USER_GUIDE.md#signal-delivery).
 
 Requires a read-write transaction and `UPDATE` on at least one column of
 `df.instances` for the `FOR KEY SHARE` lock. Standard grants include this;
@@ -603,7 +622,29 @@ df.signal('a1b2c3d4', 'approval', '{"approved": true}')
 
 ### df.cancel(instance_id [, reason])
 
-Cancels a running instance.
+Requests cancellation of a pending or running instance. `df.cancel()` prepares
+the engine client, then takes the table lock needed to update `df.instances`
+before locking the row or sending a request. It rechecks the status under
+`FOR NO KEY UPDATE`, which permits concurrent `FOR KEY SHARE` readers.
+Both locks last until the calling transaction ends.
+
+If the instance is already terminal locally, the call returns
+`Instance <id> is already <status>` without changing the outcome. If the
+engine completed successfully but the row still says `pending` or `running`,
+the call restores `completed` and returns `Instance <id> had already completed`.
+After the schema upgrade, a missing `completed_at` is set to the repair time;
+an existing timestamp is preserved.
+
+Queued starts can be cancelled before first dispatch. If the local row is
+still active but the engine execution has failed, or both the engine instance
+and its queue entry are gone, `df.cancel()` marks the row `cancelled` without
+sending a request.
+This lets a caller retry a cancellation after rolling back its local update.
+The engine lookup has short server-side deadlines. If another session has
+locked the engine's queue table, `df.cancel()` waits up to 30 seconds, then
+fails without cancelling the workflow. It does not wait longer because the
+instance row stays locked meanwhile, which blocks the worker's own status
+updates. A timeout or failed hand-off raises an SQL error.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
@@ -665,7 +706,7 @@ The two overloads have non-overlapping arities (basic matches 0–2 arguments, p
 
 **Paginated overload columns:** the six above plus `created_at`, `completed_at`, `next_cursor`.
 
-- `created_at` / `completed_at` are the submit and completion timestamps from `df.instances`. `completed_at` is `NULL` until the instance reaches `completed` (it stays `NULL` for `failed`/`cancelled`).
+- `created_at` / `completed_at` record submission and termination, including failure and cancellation. A completion repaired without a timestamp records the time of the repair. Older instances, and cancellations or repairs before the extension schema is upgraded, may have `NULL` in `completed_at`.
 - Rows are ordered `created_at DESC, id ASC` (deterministic, served by the `(created_at DESC, id)` indexes on `df.instances`).
 - `next_cursor` is the token to fetch the page *after* this one. It is the same value on every row of a page and `NULL` on the final page.
 
@@ -681,7 +722,12 @@ FROM df.list_instances(NULL, 100, 'nightly-report');
 SELECT * FROM df.list_instances(NULL, 50, NULL, '323032362d...');
 ```
 
-> **Pagination note:** `next_cursor` is computed over `df.instances` (the authoritative, RLS-filtered set) independently of the per-row execution-metadata lookup, so it normally advances correctly. In a brief start-up window an instance can exist in `df.instances` before its execution metadata is queryable; such a row is omitted from the current page. Edge case: if *every* row of a non-final page is omitted this way, that page returns zero rows and you cannot read `next_cursor` (it is carried on each row) — retry shortly. A malformed `after_cursor` raises an error; always pass a `next_cursor` value back verbatim.
+Both overloads return `NULL` for `function_name`, `execution_count`, and
+`output` before first dispatch. If the monitoring connection or the engine
+metadata query fails, PostgreSQL emits a warning and returns these fields
+as `NULL` for the whole page, including completed instances. Missing engine
+metadata does not affect the cursor.
+Pass `next_cursor` back verbatim: a malformed `after_cursor` raises an error.
 
 ---
 
@@ -753,14 +799,16 @@ time** and are not stored in `df.nodes.status_details`.
 **Derived statuses.** `skipped` is never written to `df.nodes.status` (it is not a
 member of the `nodes_status_chk` constraint) — it exists only in `inferred_status`:
 
-- `skipped` — a non-terminal node whose nearest terminal ancestor already decided
-  the branch will not run: the untaken arm of a completed `df.if()`, the right side
-  of a failed `df.then()`/`~>`, or the abandoned (still-running) loser of a resolved
-  `df.race()`. A loser that already reached `completed`/`failed` keeps its physical
-  status.
-- `pending` (derived) — a node from an older loop generation that a newer ancestor
-  generation has superseded; it will re-run, so it reads back as `pending` rather
-  than showing the previous iteration's terminal status.
+- `skipped` — the workflow no longer expects work from this node in the
+  current generation. An untaken branch may never have started, while a
+  cancelled step or a race loser may have been interrupted after committing
+  SQL. Current-generation `completed` and `failed` outcomes are preserved.
+  If the instance was cancelled or failed without a final node update, the
+  unfinished node reads `skipped` even without an ancestor decision. For
+  a skip inferred from the instance alone, the ancestor ID is `NULL`.
+- `pending` (derived) — a newer loop generation superseded the stored
+  outcome. If the instance is cancelled or fails before the new iteration
+  reaches this node, it reads `skipped` instead.
 
 `df.explain()` renders the same derived status for each node, so the two views
 always agree.
@@ -1028,8 +1076,9 @@ domains and execution-time behavior.
 
 Control database for the single runtime/provider store (default `postgres`,
 Postmaster context, restart required). Explicitly install pg_durable here before
-satellites. Satellite installs use SQLx with the worker credential to verify control
-readiness version `2` or later; extension version strings need not be identical.
+satellites. Satellite installs use SQLx with the worker credential to verify
+that the control worker's readiness schema version meets the installed
+binary's minimum. Extension version strings need not be identical.
 This setting is not the default SQL target for satellite starts; their origin is.
 
 ### pg_durable.worker_role
@@ -1082,27 +1131,28 @@ Controls whether pg_durable allows durable function instances whose `submitted_b
 |----------|-------|
 | Type | `boolean` |
 | Default | `off` |
-| Context | `SUSET` (superuser can change at runtime; no restart needed) |
-| Visibility | Hidden from `SHOW ALL` and `pg_settings` for non-superusers |
+| Context | `POSTMASTER` (restart required) |
+| Visibility | Superusers and roles with `pg_read_all_settings` privileges |
 
 **When `off` (default):**
 - `df.start()` raises an error immediately if `current_user` is a superuser.
-- The background worker rejects any instance whose `submitted_by` resolves to a superuser at execution time, even if the row was tampered with after submission.
+- The worker checks `submitted_by` when it first loads the workflow graph and rejects a superuser identity. It does not repeat this check before each step. Turning the setting off does not stop workflows that have already passed both checks.
 
 **When `on`:**
 - Superusers may submit durable functions. Their SQL nodes execute with superuser privileges.
 - Intended for administrative tasks in single-tenant or fully-trusted deployments.
 
+Set `pg_durable.enable_superuser_instances` to `on` or `off` in
+`postgresql.conf`, or use `ALTER SYSTEM`:
+
 ```sql
--- Enable (requires superuser)
-ALTER SYSTEM SET pg_durable.enable_superuser_instances = on;
-SELECT pg_reload_conf();
-
--- Disable (default; recommended for multi-tenant)
 ALTER SYSTEM SET pg_durable.enable_superuser_instances = off;
-SELECT pg_reload_conf();
+```
 
--- Check current value (superuser only)
+**Restart PostgreSQL** to apply either value. Reloading the configuration
+leaves the previous value in effect. After the restart, verify the setting:
+
+```sql
 SHOW pg_durable.enable_superuser_instances;
 ```
 

@@ -2,7 +2,7 @@
 
 **Durable SQL Functions for PostgreSQL**
 
-pg_durable is a PostgreSQL extension that brings durable, fault-tolerant function execution directly into your database. Define durable SQL functions using a SQL-native DSL, and let the extension handle persistence, retries, and scheduling.
+pg_durable is a PostgreSQL extension for durable SQL workflows. Define steps in SQL, and the extension schedules them and records their progress in PostgreSQL.
 
 ---
 
@@ -28,9 +28,10 @@ pg_durable is a PostgreSQL extension that brings durable, fault-tolerant functio
 18. [HTTP Allowed Domains](#http-allowed-domains)
 19. [Instance Limits](#instance-limits)
 20. [Connection Limits](#connection-limits)
-21. [Troubleshooting](#troubleshooting)
-22. [Quick Reference Card](#quick-reference-card)
-23. [Appendix: Test Data Setup](#appendix-test-data-setup)
+21. [Backup and Restore](#backup-and-restore)
+22. [Troubleshooting](#troubleshooting)
+23. [Quick Reference Card](#quick-reference-card)
+24. [Appendix: Test Data Setup](#appendix-test-data-setup)
 
 ---
 
@@ -154,10 +155,42 @@ its local installation. Use it in the database where the function was started to
 
 ### Durability
 
-Functions are persisted to disk. If PostgreSQL crashes:
-- Completed steps are not re-executed
-- In-progress steps resume from the last checkpoint
-- Pending steps execute when the server restarts
+After a restart, pg_durable reuses step results recorded in the workflow's
+history. SQL and HTTP steps have **at-least-once delivery**. A SQL statement
+can commit, or an HTTP service can accept a request, before the worker records
+the result. If the worker stops in between, the whole step can run again.
+Two attempts can even overlap.
+
+Once a SQL or HTTP failure is recorded, pg_durable does **not**
+automatically retry the step. If you want another attempt after a failure,
+specify that in your workflow.
+
+#### Make side effects idempotent
+
+Give each logical operation a key that stays the same across attempts. For
+example, to log one event per workflow, pair `{sys_instance_id}` with a
+constant identifying the step. Let PostgreSQL enforce uniqueness in the
+same statement that writes the event:
+
+```sql
+CREATE TABLE public.workflow_events (
+    instance_id text NOT NULL,
+    event text NOT NULL,
+    UNIQUE (instance_id, event)
+);
+
+SELECT df.start(
+    'INSERT INTO public.workflow_events (instance_id, event)
+     VALUES (''{sys_instance_id}'', ''started'')
+     ON CONFLICT (instance_id, event) DO NOTHING'
+);
+```
+
+Don't check for an existing row and then insert it: two attempts can both
+see no row. For a loop, include a stable item key if each item needs its own
+event. Use a business key instead of an instance ID to deduplicate across
+workflow starts or after instance history expires. A step that calls
+`df.start()` can itself start more than one workflow.
 
 ### Graph Construction
 
@@ -173,6 +206,10 @@ SELECT df.start('SELECT 1' ~> 'SELECT 2');
 ```
 
 ### Transaction Semantics
+
+`df.start()` queues a workflow and returns its local ID. The engine registers
+the instance on first dispatch, not at submission. Use `df.status(id)` to
+check the local row even if the worker hasn't picked up the start yet.
 
 By default `df.start()` participates in the **caller's transaction**: the
 instance and its graph are written via the caller's session, so if the caller's
@@ -192,7 +229,9 @@ The caller transaction may remain open for an arbitrary amount of time after
 holding an execution connection: it begins the workflow after commit and
 terminates the engine record without executing SQL after rollback. Rolling back
 only the savepoint that contains `df.start()` is also treated as a rollback even
-if the enclosing transaction later commits.
+if the enclosing transaction later commits. A conflicting lock on `df.instances`
+or `df.nodes` can delay graph loading after commit. The worker waits for the
+lock without using up its retries for transient database failures.
 
 `'new'` provides the same rollback-survival outcome as Oracle autonomous
 transactions and `REQUIRES_NEW` propagation for **asynchronously started work**.
@@ -231,6 +270,9 @@ even when `database` names a different SQL target. Consequences of the separate 
   contains only *committed* variables. A `df.setvar()` issued earlier in the
   caller's still-open transaction is invisible to it. Commit variables before
   calling, or pass values inline.
+- **The caller's snapshot matters too.** In `REPEATABLE READ` or `SERIALIZABLE`,
+  the caller can receive the ID but cannot see the new instance in its current
+  transaction. End that transaction before checking status or sending a signal.
 - **It costs an extra backend.** Each call opens (and closes) a PostgreSQL
   connection, so it counts against `max_connections`. pg_durable caps these
     extra loopback sessions **per database** using advisory admission locks and
@@ -254,6 +296,17 @@ executed as a single statement on an autocommit connection, so a plain
 `df.start()` there is already independent of any caller transaction; `'new'`
 would buy nothing and consume an extra backend.
 
+### Waiting for Completion
+
+Call `df.await_instance()` in a separate `READ COMMITTED` transaction after
+the start commits. With the default `'caller'` mode, the worker cannot run
+the workflow until you commit. Waiting in the same transaction will time out,
+and the error can roll back the start.
+
+In `REPEATABLE READ` or `SERIALIZABLE`, polling cannot see a status change
+committed after the transaction's snapshot. The wait can return a terminal
+status already visible in that snapshot, but it cannot observe a later one.
+
 ---
 
 ## DSL Reference
@@ -272,7 +325,7 @@ df.sql('SELECT 1') ~> df.sql('SELECT 2')
 
 | Function | Description | Example |
 |----------|-------------|---------|
-| `df.sleep(seconds)` | Pause for N seconds | `df.sleep(60)` |
+| `df.sleep(seconds)` | Pause for 0 to 2,147,483,647 seconds | `df.sleep(60)` |
 | `df.wait_for_schedule(cron)` | Wait until cron matches | `df.wait_for_schedule('0 * * * *')` |
 | `df.http(url, method, body, headers, timeout)` | Make HTTP request | `df.http('https://api.example.com', 'POST', '{"key": "value"}')` |
 | `df.endpoint(server, path)` | Reference an endpoint destination | `df.http(df.endpoint('partner_api', '/v1/items'), 'GET')` |
@@ -296,8 +349,8 @@ df.sql('SELECT 1') ~> df.sql('SELECT 2')
 | `df.wait_for_signal(name)` | Wait for external signal | `df.wait_for_signal('approval')` |
 | `df.wait_for_signal(name, timeout)` | Wait with timeout (seconds) | `df.wait_for_signal('approval', 3600)` |
 | `df.signal(id, name, data)` | Send signal to instance | `df.signal('a1b2', 'go', '{}')` |
-| `df.await_instance(id)` | Block until instance completes (default 30s timeout) | `df.await_instance('a1b2c3d4')` |
-| `df.await_instance(id, timeout)` | Block until instance completes with explicit timeout in seconds | `df.await_instance('a1b2c3d4', 60)` |
+| `df.await_instance(id)` | [Wait for a terminal status](#waiting-for-completion) after commit (default 30s timeout) | `df.await_instance('a1b2c3d4')` |
+| `df.await_instance(id, timeout)` | [Wait after commit](#waiting-for-completion) with an explicit timeout in seconds | `df.await_instance('a1b2c3d4', 60)` |
 
 ### Operators
 
@@ -352,6 +405,13 @@ SELECT df.start(
     ~> 'SELECT $total * 2 as doubled'         -- use $total in next step
 );
 ```
+
+Each JOIN branch starts with the same named results. Only branches that
+assign a name can update it. If several do, the last assignment in branch
+order wins, regardless of completion order. Explicitly assigning the original
+value counts as an assignment; merely inheriting it does not. If a branch
+calls `df.break()`, results from other successful branches are still
+available after the loop.
 
 #### Dot-Notation (`$name.column`)
 
@@ -428,11 +488,32 @@ SELECT df.result('a1b2c3d4')::jsonb->'rows'->0->>'answer';
 
 **Special cases:**
 - A SQL query returning no rows produces: `{"rows": [], "row_count": 0}`
+- `numeric` results are strings, including `NaN`, `Infinity` and `-Infinity`.
+  Infinite `date`, `timestamp` and `timestamptz` values are the strings
+  `infinity` and `-infinity`. Non-finite floating-point values remain JSON `null`.
 - `df.sleep()` returns a top-level JSON object like `{"slept": true, "seconds": 60}`
 - `df.wait_for_schedule()` returns a top-level JSON object: `{"scheduled": true}`
 - `df.http()` and `df.http_multipart()` return a top-level JSON object with `status`, `body`, `encoding`, `headers`, `ok`, and `duration_ms` fields
 - `df.break('value')` stores the literal value as the loop result (not wrapped in `rows`)
 
+SQL steps check result column types and labels before executing the statement,
+even if it would return no rows. If columns share a label, pg_durable decodes
+only the last value. The label keeps its first position, so a bare `$name`
+still reads the first label. The types must match, except that `text`,
+`varchar`, `char(n)` and `name` can be mixed, as can `json` and `jsonb`.
+Give each column a distinct alias in `SELECT` or `RETURNING` to keep all
+values. Cast unsupported types to a supported type such as `text`. An error
+reading a particular value can still occur after the statement has committed.
+
+PostgreSQL `json` accepts `\u0000` in a key or string, but `jsonb` cannot
+store that character. The SQL step still succeeds and its writes stand.
+The worker logs a warning and leaves the node's stored `result` as SQL
+`NULL`, not a zero-row result. This also applies to other nodes such as
+`df.break()`. Return the `json` column as `text` to preserve its escapes.
+
+If a later step substitutes a literal U+0000 into SQL, that step fails before
+its statement runs. Look for `U+0000` in the failed node's `result` using
+`df.instance_nodes()`.
 
 ### Cron Expression Format
 
@@ -703,7 +784,11 @@ SELECT df.start(
 
 ## HTTP Requests
 
-Use `df.http()` to make HTTP requests to external APIs, webhooks, or services. HTTP requests are executed as durable activities - they survive crashes and can be retried.
+Use `df.http()` to make HTTP requests to external APIs, webhooks, or services.
+pg_durable does not automatically retry a failed request. After a restart, it
+reuses a recorded result instead of sending the request again. If the worker
+stops before recording the result, the service [can receive the same request
+more than once](#durability).
 
 ### df.http() Function
 
@@ -907,8 +992,9 @@ still fail without storing a body or including a body preview in the error.
 
 Each attempt inserts a fresh key rather than replacing another attempt's row.
 This prevents overlapping attempts with different responses from invalidating
-a recorded reference. A crash or cancellation after commit but before completion
-is recorded can leave an unreferenced row. Sink rows are not covered by
+a recorded reference. A timeout or connection loss during commit can leave
+an unreferenced row, as can a crash or cancellation after commit but before
+completion is recorded. Sink rows are not covered by
 pg_durable's history cleanup: manage their retention yourself, retaining rows
 while workflows still need them. Deleting or changing them can invalidate saved
 references.
@@ -952,10 +1038,11 @@ verbatim in a JSON envelope. pg_durable base64-encodes it and sets `"encoding": 
 {"status": 200, "body": "SUQzBAAAAAAA…", "encoding": "base64", "ok": true}
 ```
 
-A body is treated as text when the `Content-Type` is missing, `text/*`, a `+json` / `+xml`
-/ `+yaml` type, or one of the common application types (`application/json`,
-`application/xml`, `application/yaml`, `application/x-www-form-urlencoded`, and friends).
-Everything else is base64.
+For `text/*`, common text types such as `application/json`, and types ending
+in `+json`, `+xml` or `+yaml`, pg_durable decodes the body as text. If the
+decoded text contains U+0000, the response keeps its status and headers but
+returns the original body bytes as base64. For other or missing content
+types, the body is text only if it is valid UTF-8 without U+0000.
 
 To store the raw bytes, decode on the way in:
 
@@ -1228,10 +1315,18 @@ storage and endpoint-managed OAuth token acquisition are separate capabilities.
 
 ### Error Handling
 
+pg_durable does **not** automatically retry a failed HTTP step. Your workflow
+must request any retry after a 5xx response, timeout or network error.
+[Redelivery](#durability) is different: a step can run again automatically
+only if the worker loses track of the attempt before recording its outcome.
+The service may already have acted on the request. If it supports an
+idempotency key, send the same key on every attempt, for example
+`Idempotency-Key: {sys_instance_id}-notify` for one notification per instance.
+
 - **2xx responses**: Success - `ok` is `true`
 - **4xx responses**: Returned to user (not a failure) - handle in workflow
-- **5xx responses**: Activity fails and may be retried
-- **Timeouts/Network errors**: Activity fails and may be retried
+- **5xx responses**: The step fails without an automatic retry.
+- **Timeouts/Network errors**: The step fails without an automatic retry.
 
 ### HTTP Examples
 
@@ -1657,7 +1752,7 @@ SELECT df.start(
 
 ### Eternal Loops
 
-Use `@>` operator or `df.loop()` to create functions that run forever. Each iteration creates a new execution with fresh state (via continue-as-new).
+Use the `@>` operator or `df.loop()` to create functions that run forever. Each iteration starts a new execution and retains named results from previous iterations.
 
 ```sql
 -- Simple heartbeat every 30 seconds (using @> operator)
@@ -1847,10 +1942,12 @@ SELECT df.start(
 
 ### How Loops Execute
 
-Each loop iteration advances via *continue-as-new*, which restarts the loop with fresh state while preserving durability. Where that restart happens depends on whether the loop is the **root** of the function:
+Each loop iteration advances via *continue-as-new*. Named results carry over
+to the next iteration, whether the loop is the **root** of the function or
+not. Where the restart happens depends on the loop's position:
 
 - A fail-fast **root loop** (the function graph's outermost node, e.g. `df.start(df.loop(...))` or `df.start(@> 'SELECT work()')`) runs inline on the function's own orchestration. There is no surrounding work to preserve, so each iteration simply restarts the function. The `@>` operator does not make a loop root by itself: `df.seq('SELECT setup()', @> 'SELECT work()')` is non-root because the sequence is the graph root.
-- A fail-fast **non-root loop** (a loop with prefix/suffix nodes, or one nested inside a `df.if()`, JOIN (`&`), or RACE (`|`) branch) runs as its own **child sub-orchestration**. Only the loop body restarts on each iteration — any work *before* the loop runs exactly once and is never re-executed, and a loop nested in a parallel branch gets its own durable instance.
+- A fail-fast **non-root loop** (a loop with prefix/suffix nodes, or one nested inside a `df.if()`, JOIN (`&`), or RACE (`|`) branch) runs as its own **child sub-orchestration**. Starting a new iteration repeats the loop body, not the steps before the loop. Those steps still have [at-least-once delivery](#durability).
 - Fail-fast iterations execute inline within whichever orchestration hosts the loop. Explicit `continue_on_failure => false` keeps this placement; it does not force a non-root loop into the function's root orchestration.
 - A loop with `continue_on_failure => true` runs every body iteration in a child orchestration. After a successful body iteration, the child's results are merged into the parent result map before the optional condition is evaluated. After any error returned by a body SQL, HTTP, or multipart activity, the condition is skipped and the loop parent proceeds to the next iteration. Condition failures and unrecognized child, graph, protocol, orchestration, or runtime failures remain fatal.
 
@@ -1860,6 +1957,10 @@ appear in `df.list_instances()`, which lists only instances started with
 running and may show a failed iteration on its body-root or descendant nodes.
 Those node statuses are not permanent per-iteration history: a later iteration
 can supersede them with newer execution status.
+
+A root loop records all its named results in history on every restart, even
+when the values haven't changed. Large values can make the history of a
+long-running loop grow quickly. Capture just the columns you need.
 
 All loops have a finite backstop of 8,388,608 (`2^23`) iterations: about 80
 years at five-minute intervals, or a little over 97 days at the enforced
@@ -1878,6 +1979,18 @@ SELECT df.cancel('found_id', 'Stopping cron job');
 ```
 
 Cancellation cascades from the parent instance to active loop children. A loop cancelled because it lost a `df.race()` is shown as a terminal `failed` node with a cancellation reason in `df.instance_nodes()` / `df.explain()`; the parent instance can still complete through the winning branch. Cancelling the whole workflow with `df.cancel()` reports the parent instance as `cancelled`.
+
+`df.cancel()` waits for a concurrent status write before deciding whether to
+send the request. If the instance is already `completed`, `failed` or
+`cancelled`, the call reports that status and leaves it unchanged. If the
+engine finished successfully but the instance still looks active, the call
+restores `completed` and returns `Instance <id> had already completed`.
+If `completed_at` was missing, retention starts at the time of the repair,
+not the original completion. Existing installations need
+`ALTER EXTENSION pg_durable UPDATE` to record this timestamp.
+If a cancellation reaches the engine but your transaction rolls back,
+retrying can repair the local status. A failed request raises an SQL error
+instead of returning a failure message.
 
 ---
 
@@ -1902,7 +2015,7 @@ df.wait_for_signal('signal_name', 3600)  -- 1 hour timeout
 
 ### Sending a Signal
 
-Use `df.signal()` to send a signal to a running instance:
+Use `df.signal()` with the ID returned by `df.start()`:
 
 ```sql
 SELECT df.signal('instance_id', 'signal_name', '{"data": "value"}');
@@ -1934,6 +2047,26 @@ in PL/pgSQL.
 - `signal_name` - Name of the signal (must match what the instance is waiting for)
 - `signal_data` - Optional signal payload text (defaults to `'{}'`). Valid JSON is preserved as JSON; other text is delivered as a JSON string.
 
+### Signal Delivery
+
+**`OK` means the engine accepted the signal, not that a wait received it.**
+If the engine processes a signal before the workflow has subscribed to that
+name, it drops the signal. The event can remain in history, but the engine
+does not buffer it for the next wait. Even a
+[signal node marked `running`](#waiting-on-signals) may not be subscribed yet.
+You can also get `OK` for a completed, failed or cancelled instance.
+
+One signal can satisfy **every subscribed parallel branch** waiting for that
+name. Use different names for independent decisions. Delivery to child
+workflows is best effort. After sending to the root, pg_durable forwards
+the signal only to branches it finds running.
+
+If a missed signal matters, use a timeout and check `timed_out`. For a
+decision that must survive an early callback, store it in a table and check
+the table on timeout. If you resend, limit the number of attempts and
+stop when the workflow moves past the wait. Use a unique name for that
+wait: a duplicate can reach a later wait that reuses the name.
+
 ### Signal Result Format
 
 When a signal is received (or times out), the result is a JSON object:
@@ -1957,26 +2090,35 @@ If the signal times out:
 
 ### Example: Order Approval Workflow
 
+An expired wait is not a rejection. Check `timed_out` before reading the
+approver's decision.
+
 ```sql
 SELECT df.start(
-    'SELECT id, total FROM orders WHERE id = 1' |=> 'order'
-    ~> df.wait_for_signal('approval', 86400) |=> 'sig'  -- 24h timeout
+    'SELECT id FROM orders WHERE id = 1' |=> 'order'
+    ~> (df.wait_for_signal('approval', 86400) |=> 'sig')  -- 24h timeout
     ~> df.if(
-        'SELECT NOT ($sig::jsonb->>''timed_out'')::boolean 
-            AND ($sig::jsonb->''data''->>''approved'')::boolean',
-        'UPDATE orders SET status = ''approved'' WHERE id = $order.id',
-        'UPDATE orders SET status = ''rejected'' WHERE id = $order.id'
+        'SELECT ($sig::jsonb->>''timed_out'')::boolean',
+        'UPDATE orders SET status = ''expired'' WHERE id = $order.id',
+        df.if(
+            'SELECT ($sig::jsonb->''data''->>''approved'')::boolean',
+            'UPDATE orders SET status = ''approved'' WHERE id = $order.id',
+            'UPDATE orders SET status = ''rejected'' WHERE id = $order.id'
+        )
     ),
     'order-approval'
 );
 
--- Later, approve the order (using the instance ID returned by df.start)
+-- Once the workflow is waiting, use the ID returned by df.start().
 SELECT df.signal('a1b2c3d4', 'approval', '{"approved": true, "approver": "jane@acme.com"}');
 ```
 
 ### Example: Multi-Party Approval
 
-Wait for multiple approvals using `df.join3()`:
+Use distinct signal names so one approval cannot satisfy all three branches.
+This example treats receipt as approval; send a signal only for a positive
+decision. The waits have no timeout, so a missed signal can block the join
+indefinitely.
 
 ```sql
 SELECT df.start(
@@ -1990,15 +2132,18 @@ SELECT df.start(
     'multi-approval'
 );
 
--- Each approver sends their signal independently
-SELECT df.signal('abc123', 'legal_approval', '{"approved": true}');
-SELECT df.signal('abc123', 'tech_approval', '{"approved": true}');
-SELECT df.signal('abc123', 'mgmt_approval', '{"approved": true}');
+-- Send each approval after its branch has subscribed, using the same instance ID.
+SELECT df.signal('a1b2c3d4', 'legal_approval', '{"approved": true}');
+SELECT df.signal('a1b2c3d4', 'tech_approval', '{"approved": true}');
+SELECT df.signal('a1b2c3d4', 'mgmt_approval', '{"approved": true}');
 ```
 
 ### Example: Webhook Callback Pattern
 
-Start a job and wait for external callback:
+A timeout means the wait received no matching signal before its timer fired.
+The callback may have arrived early, with `df.signal()` returning `OK`
+even though the engine dropped the signal before subscription. Record a
+callback timeout rather than marking the external job as failed.
 
 ```sql
 SELECT df.start(
@@ -2007,7 +2152,7 @@ SELECT df.start(
     ~> df.if(
         'SELECT NOT ($result::jsonb->>''timed_out'')::boolean',
         'INSERT INTO completed_jobs VALUES ($job, $result)',
-        'INSERT INTO failed_jobs VALUES ($job, ''timeout'')'
+        'INSERT INTO callback_timeouts VALUES ($job, $result)'
     ),
     'webhook-job'
 );
@@ -2331,7 +2476,10 @@ SELECT * FROM df.list_instances(NULL, 100, 'nightly-report');
 
 **Paginated overload columns:** the six above plus `created_at`, `completed_at`, `next_cursor`
 
-`created_at` and `completed_at` are the submit/completion timestamps from `df.instances`. `completed_at` is `NULL` until the run reaches `completed` (it stays `NULL` for `failed`/`cancelled`). Rows are returned newest-first (`created_at DESC`, then `id` as a stable tiebreaker).
+`created_at` and `completed_at` are the submission and termination timestamps
+from `df.instances`. `completed_at` covers success, failure and cancellation.
+Older failures or cancellations can have a `NULL` timestamp. Rows are returned
+newest-first (`created_at DESC`, then `id` as a stable tiebreaker).
 
 #### Paginating large result sets (issue #146)
 
@@ -2349,7 +2497,15 @@ FROM df.list_instances(NULL, 50, NULL, '323032362d...');
 
 Filters (`status_filter`, `label_filter`) are sticky across pages — keep passing the same filter values along with the cursor. The cursor is opaque; pass it back verbatim. A malformed cursor raises an error rather than silently restarting from page 1.
 
-> **Note:** `next_cursor` advances over `df.instances` independently of the per-row execution-metadata lookup. In a brief start-up window a freshly-submitted instance can appear in `df.instances` before its execution metadata is queryable and is omitted from that page; in the rare case where *every* row of a non-final page is omitted, the page returns zero rows (so `next_cursor` can't be read) — retry shortly.
+Both overloads include instances waiting for their first dispatch. The engine
+registers an instance at dispatch, not at `df.start()`. Until then,
+`function_name`, `execution_count`, and `output` are `NULL`.
+
+If the monitoring connection or the engine metadata query fails, PostgreSQL
+emits a warning and these three fields are `NULL` for every row on the page.
+Even for a completed instance, `NULL` output in that case means the result
+could not be read. The paginated form still returns `next_cursor` when
+another page exists.
 
 > **Page-size limit:** `limit_count` is capped by the `pg_durable.list_instances_max_limit` GUC (default `1000`). A request for more rows than the cap raises an error instead of being silently truncated — lower `limit_count` or use the paginated overload (`after_cursor`/`next_cursor`) for larger result sets. A superuser can raise the cap at runtime (`ALTER SYSTEM SET pg_durable.list_instances_max_limit = …; SELECT pg_reload_conf();`); by default ordinary callers cannot change it. See [docs/api-reference.md](docs/api-reference.md#pg_durablelist_instances_max_limit).
 
@@ -2396,12 +2552,16 @@ SELECT * FROM df.instance_nodes('a1b2c3d4');
     this directly; it is what `inferred_status` is derived from.
 - **`inferred_status`** — the stored status reinterpreted top-down from the root
   node. It adds one derived value, **`skipped`**, and reconciles loop re-entry:
-  - `skipped` — a node on a branch that was decided against and will not (further)
-    run: the untaken arm of a completed `df.if()`, the right side of a failed
-    `df.then()`, or the abandoned arm of a resolved `df.race()`.
-  - a node from a previous loop iteration reads back as `pending` (it will re-run),
-    rather than showing the old iteration's terminal status.
-  - a node that physically ran keeps its stored `completed`/`failed`/`running`.
+  - `skipped` means the workflow no longer expects work from this node in
+    the current generation. An untaken `df.if()` arm may never have started;
+    a losing `df.race()` arm or a cancelled step may have been interrupted.
+    **This is not proof that nothing ran.** SQL may already have committed.
+  - A node from an earlier loop iteration can read `pending` when a new
+    iteration supersedes its stored outcome.
+  - If `df.cancel()` cancels the instance or the instance fails, nodes that
+    would otherwise read `running` or `pending` read `skipped`. Only
+    `completed` and `failed` outcomes from the current generation keep
+    those inferred statuses.
 - **`inferred_status_from_ancestor_id`** — when `inferred_status` was *derived*
   from an ancestor (a `skipped` branch, or a superseded loop node), this names the
   ancestor node that drove the inference; otherwise `NULL`.
@@ -2420,10 +2580,12 @@ stateDiagram-v2
     running --> completed: success (written)
     running --> failed: error (written)
 
-    pending --> skipped: ancestor failed / not taken / race lost (derived)
-    running --> skipped: ancestor failed / not taken / race lost (derived)
+    pending --> skipped: abandoned branch / df.cancel() / instance failure (derived)
+    running --> skipped: abandoned branch / df.cancel() / instance failure (derived)
     completed --> pending: superseded by newer execution (derived)
     failed --> pending: superseded by newer execution (derived)
+    completed --> skipped: earlier iteration, instance cancelled or failed (derived)
+    failed --> skipped: earlier iteration, instance cancelled or failed (derived)
 
     classDef physical fill:#dfd,stroke:#080;
     classDef derived stroke-dasharray: 5 5,fill:#eee;
@@ -2433,16 +2595,21 @@ stateDiagram-v2
     class pending hybrid
 ```
 
-Solid edges are **physical**: the worker writes them and they persist in
-`df.nodes.status` (the `status` column). Dashed edges are **derived**: nothing
-writes them — they are how `df.instance_nodes()` *reinterprets* a stored status
-(via `inferred_status`) when a node's `execution_id` no longer matches its live
-lineage. `pending` (drawn with a dashed border) is **both**: it is written once by
-`df.start()`, and it is *also* what the read path reports for a node superseded by a
-newer loop iteration. That terminal → `pending` edge is therefore not a write — it
-is what a previous iteration's stored `completed`/`failed` (or an in-flight
-`running`) *looks like* once a newer iteration supersedes it and has not yet
-re-reached the node.
+**Written** transitions change `df.nodes.status`. **Derived** transitions
+change only what `df.instance_nodes()` and `df.explain()` display.
+`df.start()` writes `pending`, but `pending` can also mean that a later loop
+iteration has not yet reached a node whose stored outcome belongs to an
+earlier iteration.
+
+An ancestor failure, an untaken branch or a lost race can leave a node
+`skipped`. After `df.cancel()` or instance failure, even an earlier loop
+outcome reads `skipped` instead of `pending`.
+
+The instance can also end without a final node update.
+In that case, even without a deciding ancestor or a change to `execution_id`,
+an unfinished node reads `skipped`. A stored `running` step may have been
+interrupted after its SQL committed; a stored `pending` step may never have
+started.
 
 ### Detecting What an Instance is Waiting On
 
@@ -2450,7 +2617,7 @@ An instance with status `'running'` may be actively processing or blocked waitin
 
 #### Waiting on Signals
 
-To check if an instance has active signal waits:
+To find signal nodes reported as running:
 
 ```sql
 SELECT n.node_id,
@@ -2461,11 +2628,10 @@ WHERE n.node_type = 'SIGNAL'
   AND n.inferred_status = 'running';
 ```
 
-**Key points:**
-- An instance can wait on **multiple signals simultaneously** (e.g., in parallel branches via `&` or `|`)
-- Each row represents one active signal wait
-- `inferred_status = 'running'` means the node is currently waiting (not completed or failed)
-- No rows means the instance is not currently blocked on any signals (it may still be `running` if other nodes are executing)
+Parallel branches can wait for several signals at once. This query is useful
+for diagnosis, **not as a readiness check**. The worker marks a node `running`
+before the engine registers the wait. Sending a signal as soon as the row
+appears can still miss the wait. See [Signal Delivery](#signal-delivery).
 
 #### Waiting on Schedules and Timers
 
@@ -2574,11 +2740,18 @@ SELECT started_at, last_seen_at,
 ```
 
 - `time_since_last_heartbeat` under three heartbeat intervals (15 seconds by default) → worker is alive
-- No rows in `df._worker_epoch` → worker hasn't initialized yet
+- No rows in `df._worker_epoch` → the worker hasn't published a heartbeat yet
 
 The background worker updates `last_seen_at` in control every
 `pg_durable.heartbeat_interval` seconds (5 by default). An empty satellite
 `df._worker_epoch` is normal; satellites do not have separate workers.
+
+A stale timestamp can also mean the heartbeat could not update the row.
+Check the PostgreSQL log for heartbeat errors. A timeout or connection error
+does not stop the runtime; the worker tries again at the next heartbeat.
+If the initial write fails, the worker still checks its identity and detects
+extension replacement, but the timestamp can remain missing or stale until
+the next initialization.
 
 Each heartbeat commits a small write, even when no workflows are running. To
 reduce that load on an idle server, raise the interval and scale your liveness
@@ -2652,6 +2825,12 @@ Confirmed removed/replaced registrations are eventually deleted only when no
 matching engine instances, executions, history, queues or locks remain. Concurrent
 activity registration is serialized with that deletion.
 
+With reconciliation enabled, the first scan is due one interval or 60 seconds
+after worker startup, whichever comes first. Connection retries count toward
+that time. Reinitializing the runtime in the same worker process keeps the
+scheduled deadline. If it has passed, the worker starts a new scan once the
+runtime is ready.
+
 Two Postmaster-context GUCs govern it (set in `postgresql.conf`, restart to apply):
 
 ```ini
@@ -2679,10 +2858,12 @@ it is eligible for removal.
 
 Notes:
 
-- "Age" is measured from `completed_at` when set (instances that reached
-  `completed`), otherwise from `created_at`. `updated_at` is intentionally **not**
-  used, because it is user-writable and would let a low-privilege user influence
-  what is removed.
+- Age is measured from `completed_at` when set, otherwise from `created_at`.
+  If a status update repairs a completion without supplying a timestamp,
+  retention starts at repair time. Run `ALTER EXTENSION pg_durable UPDATE`
+  in each existing installation to record future cancellations and repairs.
+  `updated_at` is not used because callers can change it and would otherwise
+  be able to influence what is removed.
 - In control and satellite databases, retention skips locked instances and
   checks each workflow and its descendants together. A running execution,
   queued work other than timers, or an outstanding dispatch token defers
@@ -3239,6 +3420,18 @@ until the engine records their failure and retained capacity until reconciliatio
 removes their engine state and accounting. Quota counts can therefore exceed the
 number of visible `df.instances` rows.
 
+When workflow SQL calls `df.start()`, the nested call waits in PostgreSQL's
+lock queue for up to 1.5 seconds, or less if `lock_timeout` is shorter and
+nonzero. If another transaction by the same role in the same database holds
+the quota lock longer, `df.start()` raises `55P03` (`lock_not_available`)
+before submitting the child. An uncaught timeout fails the SQL step, and
+pg_durable does not retry it. The 1.5-second cap does not apply to ordinary
+client sessions.
+
+Keep transactions that call `df.start()` short. Avoid starting many children
+from parallel branches in one long SQL statement: the first branch to acquire
+the lock keeps it until its transaction ends.
+
 Perform business-table updates before starting workflows when possible, and
 avoid leaving submitting transactions idle. Consider PostgreSQL
 `idle_in_transaction_session_timeout` as well as `lock_timeout`. Applications
@@ -3284,8 +3477,8 @@ The main connection categories are:
 |----------|---------|-----|---------|
 | **Management pool** | Control metadata, origin lookup and registration | `pg_durable.max_management_connections` | 6 |
 | **Origin routes** | Satellite metadata connections, shared by activities and maintenance | `pg_durable.max_origin_connections` | 12 |
-| **Duroxide pool** | Orchestration state, history deletion, LISTEN/NOTIFY for work dispatch | `pg_durable.max_duroxide_connections` | 10 |
-| **User-execution** | SQL execution and HTTP credential catalog reads, authenticated as the submitting user | `pg_durable.max_user_connections` | 10 |
+| **Duroxide pool** | Orchestration history, work queues and history deletion | `pg_durable.max_duroxide_connections` | 10 |
+| **User-execution** | SQL steps, HTTP credential lookups and response sink writes as the submitting user | `pg_durable.max_user_connections` | 10 |
 | **New-start loopback** | Extra launch sessions in the caller's database, capped per database | `pg_durable.max_new_transaction_starts` | 2 |
 
 The worker also has a dedicated one-connection control polling pool. Backend API
@@ -3310,16 +3503,14 @@ pg_durable.max_management_connections = 6
 # Range: 2..1000. Each active route reserves 1 metadata slot.
 pg_durable.max_origin_connections = 12
 
-# Duroxide provider pool: orchestration state + LISTEN/NOTIFY
-# Minimum: 2 (1 reserved for listener). Worker refuses to start if < 2.
+# Duroxide provider pool: the worker requires at least 2 connections.
 pg_durable.max_duroxide_connections = 10
 
-# Maximum concurrent SQL execution and HTTP catalog connections
-# Additional executions queue until a slot frees up or timeout expires.
+# Limit on connections as submitting users. The two activity slots
+# currently make values above 2 equivalent to 2.
 pg_durable.max_user_connections = 10
 
-# How long (seconds) SQL execution or HTTP catalog lookup waits for a slot
-# before failing with an error.
+# Seconds an activity waits for a user connection slot, not time in the engine queue.
 pg_durable.execution_acquire_timeout = 30
 
 # Maximum concurrent transaction_mode => 'new' launch sessions PER DATABASE.
@@ -3335,57 +3526,81 @@ pg_durable.new_transaction_start_timeout = 5
 
 ### Connection Budget Formula
 
-Budget the worker's configured ceilings separately from backend API calls and
-per-database launch sessions:
+Budget the worker's connections separately from backend API calls and
+per-database launch sessions. Each of the two activity slots can hold at
+most one user connection at a time:
 
 ```
 Worker ceiling = max_management_connections
     + max_origin_connections
-      + max_duroxide_connections
-      + max_user_connections
+    + max_duroxide_connections
+    + min(max_user_connections, 2)
     + 1 (dedicated polling connection)
 
 Additional = sum of active new-start loopbacks across databases
          + backend control-client/readiness connections
 ```
 
-The configured steady-epoch worker ceiling is `6 + 12 + 10 + 10 + 1 = 39`, not an idle allocation.
+With the default settings, the budget for one running worker is
+`6 + 12 + 10 + 2 + 1 = 31` connections. This is a ceiling, not a reservation.
 Each database can additionally admit up to two new-start loopbacks by default.
 Allow headroom for backend API connections as well as ordinary application sessions.
 This formula does not certify old-task quiescence during control-runtime replacement;
-see the [deferred lifetime guarantees](docs/multi-database-installation.md#release-blockers).
+see the [deferred lifetime guarantees](docs/multi-database-installation.md#deferred-lifetime-guarantees).
 
 > **Tip**: Ensure PostgreSQL's `max_connections` is large enough to accommodate pg_durable's budget plus your application's direct connections.
 
 ### Backpressure Behavior
 
-Origin routes and maintenance share a semaphore. Admission waits up to 30 seconds
-for origin slots before returning an error. Increasing
+Origin routes and maintenance share a semaphore. The transaction-aware graph
+probe checks for a free origin slot without waiting. If all slots are busy,
+the workflow stays pending and a durable timer schedules another probe.
+This leaves the worker free for other activities and does not spend the
+retry budget for database errors. Other activities and maintenance wait up
+to 30 seconds for a slot per admission attempt. Increasing
 `max_management_connections` does not raise this satellite budget.
 
-Origin metadata queries have a 1.5-second lock timeout and a 5-second statement
-timeout. These limits bound metadata contention and cancellation cleanup; they
-do not limit user SQL or HTTP duration. Remote control-state probes have 1.5-second
-server deadlines and a 5-second overall deadline. An unavailable control
-installation returns an error instead of reusing stale readiness.
+After graph admission, the worker retries temporary failures in origin
+routing, SQL connection validation, HTTP privilege checks and node status
+writes up to three times with backoff. Terminal instance updates use the
+workflow's durable retry schedule instead of retrying routing in the worker.
+A denied user privilege or a confirmed installation replacement stops the step.
+These retries do not repeat the workflow's SQL or HTTP request. A persistent
+write failure can still leave `df.result()` unavailable even if the step
+succeeded.
 
-SQL execution and HTTP credential lookup share user-execution slots. When all slots
-are occupied, additional work **queues** before opening a caller connection. The
-semaphore-based backpressure ensures:
+Cancellation is not immediate. The worker checks the activity's cancellation
+token during retries and just before dispatch. The runtime signals the token
+when it cannot renew the activity lock, normally checked every 25 seconds.
+SQL or HTTP can still start in that window after `df.cancel()` returns.
 
-- Queued executions proceed as slots free up
-- If the wait exceeds `execution_acquire_timeout`, the waiting node fails with:
-  ```
-  pg_durable: connection limit reached (max_user_connections=10).
-  Timed out after 30s waiting for an available execution slot.
-  ```
-- The failed node causes the workflow to enter `failed` status
-- Other nodes in the same workflow that have already acquired slots continue normally
+Origin metadata queries normally have a 1.5-second lock timeout and a 5-second
+statement timeout. Graph probes limit lock waits to 150 ms and use a durable
+timer to try again. These limits bound metadata contention and cancellation
+cleanup; they do not limit user SQL or HTTP duration. Remote control-state
+probes have 1.5-second server deadlines and a 5-second overall deadline. An
+unavailable control installation returns an error instead of reusing stale
+readiness.
 
-An HTTP request uses at most one catalog connection for its endpoint and named
-bindings, and releases that slot before sending the request. Network transfer does
-not occupy a database slot. Raw HTTP and literal forms without credential references
-do not acquire a slot.
+All roles share **two worker activity slots**. When both are busy, other
+activities wait in the engine queue. `pg_durable.execution_acquire_timeout`
+does not apply to that wait. Two long SQL steps can therefore delay work for
+every role, even when PostgreSQL has connections available.
+
+`pg_durable.max_user_connections` limits connections **within** running
+activities. Values above `2` currently have no effect on concurrency.
+SQL steps hold a connection as the submitting user. HTTP activities release
+the credential lookup connection before sending the request and acquire a
+separate connection only if they write the response to a sink.
+
+With `max_user_connections = 1`, the second activity can wait for the
+first to release its user connection slot. This is the wait that
+`execution_acquire_timeout` limits. With the default 30-second timeout,
+the waiting step fails with:
+
+```text
+pg_durable: connection limit reached (max_user_connections=1). Timed out after 30s waiting for an available execution slot.
+```
 
 For `df.start(..., transaction_mode => 'new')`, admission control applies
 *before* the loopback session is opened:
@@ -3406,7 +3621,10 @@ For `df.start(..., transaction_mode => 'new')`, admission control applies
 
 The background worker validates GUC values at startup:
 
-- `max_duroxide_connections < 2` → worker **refuses to start** (logs error and exits)
+- PostgreSQL accepts `max_duroxide_connections = 1`, but the worker exits
+  with an error. The postmaster restarts it every five seconds. Set
+  `pg_durable.max_duroxide_connections` to at least `2` and restart
+  PostgreSQL to apply the change.
 - `max_management_connections = 1` → worker starts but logs a **warning**
 - `max_origin_connections` accepts `2` through `1000` (default `12`)
 - Invalid values are caught before any connections are created
@@ -3422,31 +3640,130 @@ For pg_durable, this means:
 
 If you use per-role connection limits, ensure each role's limit accounts for pg_durable's usage.
 
+On PostgreSQL 14 and later, user-execution connections set
+`client_connection_check_interval` to one second unless a faster check is
+already configured. PostgreSQL can then interrupt a long statement if the
+worker disconnects. Cancelling a workflow or losing a race does not immediately
+close the connection, and the check cannot undo a commit.
+
+If the inherited interval is longer than one second but no more than 30
+seconds, the first check can still use that interval. Only for intervals
+over 30 seconds does the worker reconnect before running user SQL to apply
+the one-second setting from the start. It retries briefly if PostgreSQL
+still counts the closing session against a connection limit.
+
 ### Example Configurations
 
 **Small deployment** (single app, few concurrent workflows):
 ```ini
 pg_durable.max_management_connections = 3
 pg_durable.max_duroxide_connections = 5
-pg_durable.max_user_connections = 5
-# Worker ceiling including default origin budget and polling: 3 + 12 + 5 + 5 + 1 = 26
+pg_durable.max_user_connections = 2
+# Worker ceiling including default origin budget and polling: 3 + 12 + 5 + 2 + 1 = 23
 # Add per-database loopbacks and backend API/application connections.
 ```
 
 **Medium deployment** (defaults — suitable for most workloads):
 ```ini
-# Default worker ceiling: 39; add loopbacks and backend API/application connections.
+# Default worker ceiling: 31; add loopbacks and backend API/application connections.
 ```
 
-**Large deployment** (high concurrency, many parallel workflows):
+**Large deployment** (more capacity for metadata and provider queries, still two activity slots):
 ```ini
 pg_durable.max_management_connections = 10
 pg_durable.max_duroxide_connections = 15
-pg_durable.max_user_connections = 50
-pg_durable.execution_acquire_timeout = 60
-# Worker ceiling including default origin budget and polling: 10 + 12 + 15 + 50 + 1 = 88
+pg_durable.max_user_connections = 2
+# Worker ceiling including default origin budget and polling: 10 + 12 + 15 + 2 + 1 = 40
 # Add per-database loopbacks and backend API/application connections.
 ```
+
+---
+
+## Backup and Restore
+
+Use a **physical backup of the PostgreSQL cluster** to preserve workflows,
+including their execution history and pending work. If the original server
+stays online, both it and a clone can continue the same workflows that were
+unfinished at the recovery point. Both can send HTTP requests or run SQL
+that writes to other systems through `postgres_fdw` or `dblink`.
+
+**Before starting a clone for inspection**, remove `pg_durable` from the
+clone's effective `shared_preload_libraries` setting. Leave other libraries
+in place. If it was the only entry, set `shared_preload_libraries = ''`.
+Check for overrides in `postgresql.auto.conf` and the startup command.
+The worker starts as soon as recovery finishes, so waiting until the server
+is up to cancel work is too late. Without preloading, you can inspect the
+tables directly, but functions that load the extension library are unavailable.
+Only re-enable preloading and restart the clone when it is safe to resume work.
+
+**Do not use a logical dump to resume workflows.** `pg_dump` normally omits
+the rows of extension-owned tables, including `df.instances`, `df.nodes` and
+`df.vars`. In the control database, it does include the engine tables that
+the worker created separately. Restoring those queues and histories can
+restart work that has no corresponding `df.instances` row. Restoring a
+satellite also creates a new installation identity.
+
+### Migrate application data without workflow history
+
+1. Stop new submissions in the control database and all satellites. Let
+   workflows finish or stop them, including scheduled loops. Check that
+   their work has stopped before dumping. Save any variables or workflow
+   records you need separately. Protect those records and the dump as
+   [sensitive data](#variables-and-secrets).
+2. Use the same pg_durable release on the source and destination. Before
+   dumping, run the following as the extension owner in the source control
+   database and then in each source satellite:
+
+   ```sql
+   ALTER EXTENSION pg_durable UPDATE;
+   ```
+
+   Installing the new binary alone does not update the SQL schema.
+   `pg_dump` records function grants but does not pin the extension version.
+   If the source still grants access to functions that the destination's
+   default version no longer provides, those grants can abort the restore.
+
+   Before dumping, run `SELECT df.grant_usage('app_role');` for each role
+   that relies on legacy `PUBLIC` grants on `df` objects from v0.1.1, since
+   `pg_dump` omits those grants.
+3. In the source control database, run `SELECT df.duroxide_schema();` to
+   identify the engine schema. Exclude it from the dump. The example uses
+   `_duroxide`; substitute `duroxide` if the function returns that name.
+
+   ```sh
+   pg_dump --format=custom --exclude-schema=_duroxide --file=control.dump --dbname=postgres
+   pg_restore --list control.dump > control.list
+   ```
+
+4. Inspect `control.list` before restoring. `pg_dump` can retain privileges
+   on the extension-owned schema even when you exclude its contents. If
+   the source used `duroxide` and the destination will create `_duroxide`,
+   comment out the obsolete `ACL - SCHEMA duroxide` entry by putting `;`
+   at the start of that line. Otherwise the restore can fail when it tries
+   to grant privileges on a schema that no longer exists. Keep other grants.
+5. Copy `control.dump` and `control.list` to the destination. Install
+   pg_durable and provision the required roles before
+   [preloading the extension and restarting PostgreSQL](#prerequisites).
+   Restore into an empty control database **without** pre-creating the
+   extension. The example assumes `postgres` is the control database on
+   each server.
+
+   ```sh
+   pg_restore --single-transaction --use-list=control.list --dbname=postgres control.dump
+   ```
+
+   The single transaction keeps `CREATE EXTENSION` invisible to the worker
+   until the restore commits. Otherwise the worker can start migrations
+   while `pg_restore` is still creating objects.
+6. If you use a [dedicated worker role](#dedicated-worker-role), restore its
+   metadata grants, `CONNECT` and `CREATE` on the control database, and
+   ownership of the destination provider schema (`_duroxide` on a fresh
+   install). The worker needs these privileges to initialize. Do not repeat
+   `CREATE EXTENSION`.
+7. [Check that the control worker is running](#worker-liveness). Restore
+   each satellite from its own dump using `--single-transaction`; satellites
+   have no engine schema to exclude. Check grants, reapply variables as their
+   owners, and start new workflows as needed. The old instances are not restored.
 
 ---
 
@@ -3575,7 +3892,7 @@ wait for control readiness before starting new work or installing satellites.
 
 **Symptom**: A superuser calling `df.start()` gets an error like:
 ```
-pg_durable: superuser instances are disabled. current_user "postgres" is a superuser, but pg_durable.enable_superuser_instances is off. Set pg_durable.enable_superuser_instances = on to allow this.
+pg_durable: superuser instances are disabled. current_user "postgres" is a superuser, but pg_durable.enable_superuser_instances is off. To allow this, set pg_durable.enable_superuser_instances = on and restart PostgreSQL.
 ```
 
 **Cause**: By default, `pg_durable.enable_superuser_instances` is `false`. This is a security safeguard — superuser-submitted workflows bypass RLS and run with full privileges, which could be dangerous in shared environments.
@@ -3624,13 +3941,17 @@ SELECT df.status('a1b2c3d4');
 
 If the status is `Failed`, proceed to the next steps. If it's `Completed` but results are wrong, skip to Step 3.
 
-#### Step 2: Check the Overall Result
+#### Step 2: Check Failed Nodes
 
 ```sql
-SELECT df.result('a1b2c3d4');
+SELECT node_id, node_type, result
+FROM df.instance_nodes('a1b2c3d4')
+WHERE status = 'failed';
 ```
 
-For failed instances, this often contains an error message from the runtime. Look for clues like connection errors, permission denied, or SQL syntax errors.
+The failed node's `result` can contain an error message, such as a permission
+error or a `U+0000` substitution error. `df.result()` only returns the stored
+result of a completed root node.
 
 #### Step 3: Visualize the Execution Tree
 
@@ -3641,9 +3962,9 @@ SELECT df.explain('a1b2c3d4');
 This shows the graph structure with status markers on each node:
 - `✓ Completed` — node finished successfully
 - `✗ Failed` — node encountered an error
-- `⏳ Running` — node was in progress when the instance failed or was inspected
-- `⊘ Skipped` — branch was decided away (untaken `if` arm, right side of a failed `then`, or race loser) so the node will never run
-- `○ Pending` — node never started
+- `⏳ Running` — node is in progress
+- `⊘ Skipped` — no further work is expected in this generation; the node may have been bypassed or interrupted
+- `○ Pending` — the current generation has no recorded outcome yet
 
 The markers reflect the same derived status as the `inferred_status` column of `df.instance_nodes()`, so the tree view and the node table always agree.
 
@@ -3663,11 +3984,12 @@ This shows every node in the graph with its status and result. Key things to loo
 | What to check | What it means |
 |---------------|---------------|
 | A node with `status = 'failed'` | This is the node that caused the failure |
-| A node with `result = NULL` and `status = 'completed'` | The SQL returned no rows |
-| A node with `inferred_status = 'skipped'` | The node was on a branch that was decided against (untaken `df.if()` arm, right side of a failed `df.then()`, or losing `df.race()` arm) and never (further) ran |
-| `inferred_status = 'pending'` on a node that previously completed | The node belongs to an earlier loop iteration and will re-run |
+| A completed node with `result IS NULL` | No result was stored. For example, the worker discarded a value containing U+0000. |
+| A SQL result with `"row_count": 0` and `"rows": []` | The statement returned no rows. |
+| A node with `inferred_status = 'skipped'` | Check the stored `status` and generation. A `pending` node may never have started; a `running` node may have been interrupted after its SQL committed. Check the target data before retrying. |
+| `inferred_status = 'pending'` on a node that previously completed | The stored completion belongs to an earlier loop iteration. |
 | Result contains `{"jsonb": null}` | Possible type extraction issue — see "Known Limitations" below |
-| A `running` node with no result | Execution was interrupted at this node |
+| A stored `running` node with no result | If the instance has ended, the node may have been interrupted. |
 
 #### Step 5: Trace Variable Flow
 
@@ -3701,13 +4023,13 @@ WHERE result_name = 'total';
 #### Known Limitations of Node Inspection
 
 - **Template SQL only**: The `query` column shows the SQL template with `$name` placeholders, not the substituted SQL that actually ran. If variable substitution caused the bug, you won't see the final SQL.
-- **No per-node error messages**: When a node fails, the error details are in the PostgreSQL server logs, not in the nodes table. The `result` column for a failed node may be NULL.
+- **Missing error details**: If a failed node's `result` is `NULL`, check the PostgreSQL server logs for details.
 
 #### Debugging Checklist
 
-1. **Status is `Failed`?** → Check `df.result()` for the error, then `df.instance_nodes()` to find which node failed
+1. **Status is `Failed`?** → Check the failed node's `result` in `df.instance_nodes()`
 2. **Status is `Completed` but wrong results?** → Trace variable flow through `df.instance_nodes()`, check each named result
-3. **Status stuck on `Pending` or `Running`?** → Check that the background worker is alive (see "Extension Exists But Workflows Don't Start")
+3. **Status stuck on `Pending` or `Running`?** → Check [worker liveness](#worker-liveness). For a [signal wait](#waiting-on-signals), check the signal name and timing: an early signal can be dropped even if `df.signal()` returned `OK`.
 4. **Variable has unexpected value?** → Check the producing node's `result` column; remember results are JSON objects, not bare values
 5. **Still stuck?** → Check PostgreSQL server logs for lines starting with `pg_durable:` (see below)
 

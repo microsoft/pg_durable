@@ -136,6 +136,25 @@ END $$;
 
 DROP TABLE _test_state;
 
+CREATE TEMP TABLE _utf8_explain AS
+    SELECT df.start('SELECT repeat(''🚀'', 20) AS x', 'utf8-explain') AS id;
+DO $$
+DECLARE
+    inst_id TEXT := (SELECT id FROM _utf8_explain);
+    preview TEXT;
+BEGIN
+    PERFORM df.await_instance(inst_id);
+    FOR attempt IN 1..100 LOOP
+        preview := split_part(split_part(df.explain(inst_id), 'Output:   ', 2), E'\n', 1);
+        EXIT WHEN preview <> '';
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF preview IS NULL OR preview NOT LIKE '%🚀...' OR octet_length(preview) > 60 THEN
+        RAISE EXCEPTION 'TEST FAILED: unexpected UTF-8 output preview: %', preview;
+    END IF;
+END $$;
+DROP TABLE _utf8_explain;
+
 -- Test live RACE explain shows the skipped losing branch
 CREATE TEMP TABLE _test_race_explain_state (instance_id TEXT);
 
@@ -295,6 +314,34 @@ BEGIN
 END $multi$;
 
 DROP TABLE _multi_state;
+
+-- Local rows are visible before the engine registers them at first dispatch.
+BEGIN;
+INSERT INTO df.instances (id, root_node, submitted_by, label)
+VALUES ('f0456001', 'f0456001', current_user::regrole, 'awaiting-dispatch'),
+       ('f0456002', 'f0456002', current_user::regrole, 'awaiting-dispatch');
+DO $$
+DECLARE
+    first_page RECORD;
+    second_page RECORD;
+BEGIN
+    IF (SELECT count(*) FROM df.list_instances('pending', 100)
+        WHERE label = 'awaiting-dispatch' AND function_name IS NULL
+            AND execution_count IS NULL AND output IS NULL) <> 2 THEN
+        RAISE EXCEPTION 'TEST FAILED: missing basic listing before dispatch';
+    END IF;
+    SELECT * INTO STRICT first_page FROM df.list_instances('pending', 1, 'awaiting-dispatch');
+    IF first_page.instance_id <> 'f0456001' OR first_page.next_cursor IS NULL
+        OR first_page.function_name IS NOT NULL OR first_page.execution_count IS NOT NULL
+        OR first_page.output IS NOT NULL THEN
+        RAISE EXCEPTION 'TEST FAILED: missing pending page metadata: %', first_page;
+    END IF;
+    SELECT * INTO STRICT second_page FROM df.list_instances('pending', 1, 'awaiting-dispatch', first_page.next_cursor);
+    IF second_page.instance_id <> 'f0456002' OR second_page.next_cursor IS NOT NULL THEN
+        RAISE EXCEPTION 'TEST FAILED: pending cursor lost its final page: %', second_page;
+    END IF;
+END $$;
+ROLLBACK;
 
 -- === Test: PR4 — label_filter, timestamps, and keyset pagination (issues #87/#146) ===
 -- Start five instances that all share one label ('pr4-page') so the label filter
@@ -465,12 +512,7 @@ END $page$;
 
 DROP TABLE _page_state;
 
--- === Test: PR4 — completed_at is NULL for a non-completed (failed) instance ===
--- df.instances.completed_at is set only on successful completion (it stays NULL
--- for failed/cancelled instances). The pr4-page block above covers the completed
--- case; this block covers the failed case so the timestamp column's contract is
--- asserted in both directions. 'SELECT 1/0' fails the SQL node -> the instance
--- ends 'failed'.
+-- Failed and cancelled instances get a retention window after termination.
 CREATE TEMP TABLE _fail_state (instance_id TEXT);
 INSERT INTO _fail_state SELECT df.start('SELECT 1/0', 'pr4-fail');
 
@@ -510,14 +552,34 @@ BEGIN
     IF fcreated <> 1 THEN
         RAISE EXCEPTION 'TEST FAILED: failed instance created_at not populated (count=%)', fcreated;
     END IF;
-    IF fcompleted <> 0 THEN
-        RAISE EXCEPTION 'TEST FAILED: failed instance has completed_at set (count=%), expected NULL', fcompleted;
+    IF fcompleted <> 1 THEN
+        RAISE EXCEPTION 'TEST FAILED: failed instance missing completed_at';
     END IF;
-
-    RAISE NOTICE 'TEST PASSED: completed_at is NULL for failed instance';
 END $fail$;
 
 DROP TABLE _fail_state;
+
+CREATE TEMP TABLE _cancel_state AS SELECT df.start(df.sleep(300), 'pr4-cancel') AS id;
+DO $$
+DECLARE
+    inst_id TEXT := (SELECT id FROM _cancel_state);
+    before_cancel TIMESTAMPTZ := clock_timestamp();
+    cancelled_at TIMESTAMPTZ;
+BEGIN
+    IF has_column_privilege('df.instances', 'completed_at', 'UPDATE') THEN
+        RAISE EXCEPTION 'TEST FAILED: submitter can set completed_at directly';
+    END IF;
+    PERFORM df.cancel(inst_id);
+    SELECT completed_at INTO cancelled_at FROM df.instances WHERE id = inst_id;
+    IF cancelled_at IS NULL OR cancelled_at < before_cancel THEN
+        RAISE EXCEPTION 'TEST FAILED: wrong cancellation time: %', cancelled_at;
+    END IF;
+    PERFORM df.cancel(inst_id);
+    IF (SELECT completed_at FROM df.instances WHERE id = inst_id) IS DISTINCT FROM cancelled_at THEN
+        RAISE EXCEPTION 'TEST FAILED: repeated cancellation changed completed_at';
+    END IF;
+END $$;
+DROP TABLE _cancel_state;
 
 RESET SESSION AUTHORIZATION;
 

@@ -28,7 +28,9 @@ Use variable substitution in workflow SQL where applicable.
 ## Error handling
 
 - Handle 4xx in SQL branch logic (bad payload, auth issues).
-- Allow 5xx/network failures to fail activity and rely on durable retry behavior.
+- A 5xx response, timeout or network error fails the HTTP step before the
+  SQL branch runs. This workflow stops without retrying. If you add retries,
+  [make repeated requests safe](../../../USER_GUIDE.md#durability).
 - Persist concise diagnostics in an audit/log table if needed.
 
 ## SQL files
