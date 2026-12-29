@@ -322,7 +322,12 @@ need nor delays a conflicting `DROP`. The row still reserves its ID. After the
 engine commit, the worker reconnects and deletes the row if it has not changed.
 
 If a row has changed, or the satellite delete fails after the engine commit,
-the rows remain without engine history until a later slice or scan removes them.
+the rows remain without engine history. A later slice or scan removes a row only
+while its status is still terminal and it is past a retention limit. If the
+submitting role sets `status` back to `pending` or `running` during the delete,
+retention never selects that row again and its submission record stays. To
+recover, call `df.cancel()` on it. With no engine record or queued start left,
+that marks the row `cancelled`, and a later scan removes it.
 
 Legacy Failed candidates exclude `pgdf-` roots and children in SQL and use keyset
 pages before materialization. Registration cleanup separately scans even origins
