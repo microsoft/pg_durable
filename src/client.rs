@@ -20,7 +20,7 @@ use pgrx::prelude::*;
 use sqlx::Connection;
 use tokio::runtime::Runtime;
 
-use crate::activities::load_function_graph::{self, TransactionGraphProbe};
+use crate::activities::load_function_graph;
 use crate::orchestrations::execute_function_graph;
 use crate::types::{
     backend_control_connection_options, connect_as_user_for_new_transaction, new_backend_provider,
@@ -302,47 +302,18 @@ async fn loaded_signal_graph(
     instance: &str,
     execution: i64,
 ) -> Result<Option<String>, String> {
-    // Correlate the completion with its schedule: another activity's result
-    // must never be mistaken for a graph. A probe can have earlier retries.
-    let query = format!(
-        "WITH history AS NOT MATERIALIZED (
-             SELECT event_id, event_data::pg_catalog.json AS event
-             FROM {schema}.history
-             WHERE instance_id OPERATOR(pg_catalog.=) $1
-               AND execution_id OPERATOR(pg_catalog.=) $2
-               AND event_id OPERATOR(pg_catalog.>) 1
-               AND event_id OPERATOR(pg_catalog.<=) $5
-         )
-         SELECT s.event OPERATOR(pg_catalog.->>) 'name',
-                c.event OPERATOR(pg_catalog.->>) 'result'
-         FROM history c JOIN history s
-           ON s.event_id OPERATOR(pg_catalog.=)
-              (c.event OPERATOR(pg_catalog.->>) 'source_event_id')::pg_catalog.int8
-         WHERE (c.event OPERATOR(pg_catalog.->>) 'type') OPERATOR(pg_catalog.=) 'ActivityCompleted'
-           AND (s.event OPERATOR(pg_catalog.->>) 'type') OPERATOR(pg_catalog.=) 'ActivityScheduled'
-           AND (s.event OPERATOR(pg_catalog.->>) 'name')
-               OPERATOR(pg_catalog.=) ANY (ARRAY[$3, $4]::pg_catalog.text[])
-         ORDER BY c.event_id DESC LIMIT 1"
-    );
+    let query = load_function_graph::recorded_load_sql(schema, "$1", "$2", "$3");
     let mut end = GRAPH_LOAD_PREFIX;
     loop {
-        let load: Option<(String, Option<String>)> = sqlx::query_as(&query)
+        let result: Option<String> = sqlx::query_scalar(&query)
             .bind(instance)
             .bind(execution)
-            .bind(load_function_graph::NAME)
-            .bind(load_function_graph::TRANSACTION_AWARE_NAME)
             .bind(end)
             .fetch_optional(&mut *connection)
             .await
             .map_err(|e| format!("Failed to inspect recorded graph: {e}"))?;
-        match load {
-            Some((name, result)) if name == load_function_graph::NAME => return Ok(result),
-            Some((_, Some(result))) => match serde_json::from_str(&result) {
-                Ok(TransactionGraphProbe::Ready { graph }) => return Ok(Some(graph)),
-                Ok(TransactionGraphProbe::InProgress | TransactionGraphProbe::Retry) => {}
-                _ => return Ok(None),
-            },
-            _ => {}
+        if let Some(result) = result {
+            return Ok(Some(load_function_graph::recorded_graph(result)));
         }
 
         // Signals received during admission also take event IDs. Widen the
@@ -1300,7 +1271,7 @@ mod tests {
             )
             .bind(&ids[0])
             .bind(load_function_graph::TRANSACTION_AWARE_NAME)
-            .bind(serde_json::to_string(&TransactionGraphProbe::Ready { graph: graph.to_string() }).unwrap())
+            .bind(serde_json::to_string(&load_function_graph::TransactionGraphProbe::Ready { graph: graph.to_string() }).unwrap())
             .execute(pool).await.unwrap();
             sqlx::query(
                 "INSERT INTO signal_tree_test.history(instance_id, execution_id, event_id,
@@ -1310,6 +1281,11 @@ mod tests {
             )
             .bind(&ids[0])
             .execute(pool).await.unwrap();
+            // PostgreSQL cannot read a field from an event with an escaped NUL.
+            // This one follows the graph load here and precedes it further down.
+            sqlx::query("UPDATE signal_tree_test.history SET event_data = $2 WHERE instance_id = $1 AND event_id = 4")
+                .bind(&ids[0]).bind(r#"{"type":"ActivityFailed","details":"a\u0000b"}"#)
+                .execute(pool).await.unwrap();
             // Count start and history projections separately, not wall-clock time.
             sqlx::raw_sql(
                 "INSERT INTO signal_tree_test.executions(instance_id, execution_id, status, started_at)
