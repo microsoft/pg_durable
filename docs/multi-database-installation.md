@@ -287,8 +287,8 @@ an exact transactional reference count.
 
 Idle scans follow `pg_durable.reconcile_interval`; pending pages continue after a
 100 ms yield. Maintenance tracks independent control-retention, legacy-orphan,
-satellite-retention, satellite-engine and registration-cleanup scans so an
-exhausted scan is not restarted on every continuation. Satellite retention takes
+satellite-retention, satellite-engine, registration-cleanup and status-repair
+scans so an exhausted scan is not restarted on every continuation. Satellite retention takes
 one bounded page per origin, rotates to peers, and resumes saved per-origin
 cursors on subsequent rounds. Origins that finish or cannot make progress stay exhausted
 for the entire maintenance cycle, including while other scans continue. They are
@@ -299,7 +299,11 @@ of ranking the entire terminal population. This bounds result size, not
 the number of rows PostgreSQL examines. An unreachable origin is never
 proof of removal.
 
-The 15-second satellite slice covers routing, selection and preparation of
+Each visit to a satellite first checks up to 100 active rows for a missed final
+status, then retires one page. The two have separate cursors and 15 seconds each,
+so a slow retention page cannot use up the time for repairs.
+
+Retention's 15-second slice covers routing, selection and preparation of
 one page of up to 1,000 candidates. The worker locks the page's unchanged
 satellite rows, then commits the removal of up to 10,000 unused timers in a
 short control transaction. A full batch schedules another slice for the same
