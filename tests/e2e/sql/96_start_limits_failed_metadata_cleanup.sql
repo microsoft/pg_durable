@@ -89,8 +89,8 @@ BEGIN
         END IF;
         EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.instances WHERE instance_id = $1)',
                        df.duroxide_schema()) INTO present USING origin_key || instance;
-        IF present THEN
-            RAISE EXCEPTION 'TEST FAILED: engine retirement did not precede failed metadata cleanup';
+        IF present IS DISTINCT FROM (database_name = current_database()) THEN
+            RAISE EXCEPTION 'TEST FAILED: only control retention should roll back engine retirement (%)', database_name;
         END IF;
         EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I._submissions WHERE instance_id = $1)',
                        df.duroxide_schema()) INTO present USING origin_key || instance;

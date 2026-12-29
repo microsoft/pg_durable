@@ -95,6 +95,37 @@ END $$;
 
 DROP TABLE _orphan;
 
+-- An early signal leaves a losing timer, but not a live workflow.
+CREATE TEMP TABLE _early_signal AS
+    SELECT df.start(df.wait_for_signal('early', 86400), 'early-signal') AS id;
+DO $$
+DECLARE
+    target text := (SELECT id FROM _early_signal);
+    queued boolean;
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        EXECUTE format('SELECT EXISTS (SELECT FROM %I.orchestrator_queue
+            WHERE instance_id=$1 AND work_item::jsonb ? ''TimerFired'' AND visible_at>now())',
+            df.duroxide_schema()) INTO queued USING target;
+        EXIT WHEN queued;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT queued THEN RAISE EXCEPTION 'TEST FAILED: no signal timeout queued'; END IF;
+    PERFORM df.signal(target, 'early');
+END $$;
+DO $$
+DECLARE target text := (SELECT id FROM _early_signal);
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        IF NOT EXISTS (SELECT FROM df.instances WHERE id=target) AND NOT pg_temp.duroxide_has(target) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: losing timer prevented retirement of %', target;
+END $$;
+DROP TABLE _early_signal;
+
 -- ===========================================================================
 -- Scenario 2: a live, df-backed instance is left alone (reconciliation is not so
 -- aggressive that it touches instances pg_durable still tracks). A signal wait
@@ -137,33 +168,63 @@ BEGIN
     RAISE NOTICE 'PASSED [live_kept]: reconciliation left the live df-backed instance intact';
 END $$;
 
--- Release the survivor and wait until it leaves the Running state, so no live
--- engine orchestration lingers past this phase. A Running orchestration left in
--- the shared data directory would be resumed by the next server started against
--- it (e.g. the upgrade tests) and run activities against that server's schema.
+-- Keep df.signal's KEY SHARE lock while the target completes and becomes
+-- eligible for retention. Retiring a later peer proves a pass has run.
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT df.duroxide_schema() AS engine_schema \gset
+CREATE TEMP VIEW _signal_history AS SELECT instance_id FROM :"engine_schema".history;
+BEGIN;
 SELECT df.signal((SELECT id FROM _keep), 'keep-go');
 
 DO $$
 DECLARE
-    kid      TEXT;
-    status   TEXT;
-    attempts INT := 0;
+    held text := (SELECT id FROM _keep);
+    peer text;
 BEGIN
-    SELECT id INTO kid FROM _keep;
-    LOOP
-        SELECT s INTO status FROM df.status(kid) s;
-        -- Terminal, or already removed by the retention_days=0 pass.
-        EXIT WHEN status IS NULL
-              OR lower(status) IN ('completed', 'failed', 'cancelled')
-              OR attempts > 300;
-        PERFORM pg_sleep(0.1);
-        attempts := attempts + 1;
-    END LOOP;
-    IF status IS NOT NULL AND lower(status) = 'running' THEN
-        RAISE EXCEPTION 'TEST FAILED [live_kept]: survivor % never left running after signal', kid;
+    IF df.await_instance(held, 30) IS DISTINCT FROM 'completed' THEN
+        RAISE EXCEPTION 'TEST FAILED: signal lock prevented completion';
     END IF;
+    SELECT id INTO STRICT peer FROM dblink(
+        format('host=localhost port=%s dbname=%L user=postgres', current_setting('port'), current_database()),
+        $query$SELECT df.start('SELECT 1', 'signal-retention-peer')$query$
+    ) AS started(id text);
+
+    FOR attempt IN 1..300 LOOP
+        IF df.status(held) IS DISTINCT FROM 'completed' THEN
+            RAISE EXCEPTION 'TEST FAILED: retention removed the signal target';
+        END IF;
+        IF NOT EXISTS (SELECT FROM df.instances WHERE id = peer)
+            AND NOT pg_temp.duroxide_has(peer)
+            AND NOT EXISTS (SELECT FROM _signal_history WHERE instance_id = peer) THEN
+            IF NOT pg_temp.duroxide_has(held)
+                OR NOT EXISTS (SELECT FROM _signal_history WHERE instance_id = held) THEN
+                RAISE EXCEPTION 'TEST FAILED: retention skipped metadata but removed engine history';
+            END IF;
+            RAISE NOTICE 'PASSED: retention removed the peer and kept the locked target and history';
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: did not observe a retention pass while signalling';
+END $$;
+COMMIT;
+
+DO $$
+DECLARE
+    held text := (SELECT id FROM _keep);
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        IF NOT EXISTS (SELECT FROM df.instances WHERE id = held)
+            AND NOT pg_temp.duroxide_has(held)
+            AND NOT EXISTS (SELECT FROM _signal_history WHERE instance_id = held) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: retention did not remove the released signal target';
 END $$;
 
+DROP VIEW _signal_history;
 DROP TABLE _keep;
 
 -- Scenario 3: the engine gives up on the final activity but completes the

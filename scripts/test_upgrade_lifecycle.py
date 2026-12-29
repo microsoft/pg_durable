@@ -37,6 +37,8 @@ def case(shape="seq", waiting=False):
         "listed": True, "subscribed": waiting,
         "result": result,
         "marks": marks,
+        "continuations": [{"loop_iteration": n, "graph": '{"nodes":{}}'}
+                          for n in ([1] if waiting else [1, 2])] if shape == "root-restart" else None,
         "race_loser_id": "test::1::loser" if shape == "race" else None,
         "race_loser_status": "running" if waiting else "failed",
         "race_loser_timer_created": shape == "race",
@@ -131,6 +133,51 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("incorrect marker values at r.0",
                       "; ".join(lifecycle.case_problems(value, {})))
 
+    def test_rejects_new_named_result_behavior_on_legacy_histories(self):
+        for shape in ("join-rebind", "join-break-rebind", "root-restart"):
+            value = case(shape)
+            next(m for m in value["marks"] if m["path"] in ("r.after", "r.iter"))["value"] = 99
+            with self.subTest(shape=shape):
+                self.assertTrue(any("incorrect marker values" in problem
+                                    for problem in lifecycle.case_problems(value, {})))
+
+    def test_legacy_root_continuations_omit_new_fields_even_after_resume(self):
+        for change in ({"results": {}}, {"graph": '{"named_results_version":"v1"}'}, {"graph": None}):
+            value = case("root-restart")
+            value["continuations"][1].update(change)
+            with self.subTest(change=change):
+                self.assertTrue(any("legacy root continuation" in problem
+                                    for problem in lifecycle.case_problems(value, {})))
+        value = case("root-restart")
+        value["continuations"].pop()
+        self.assertIn("incorrect root-loop continuation sequence", lifecycle.case_problems(value, {}))
+
+    def test_named_result_expectations_follow_the_release_that_created_the_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = lifecycle.Cluster(Path(directory), Path(directory), 0)
+            for waiting in (True, False):
+                observations = [case(shape, waiting) for shape in
+                                ("join-rebind", "join-break-rebind", "root-restart")]
+                for value in observations:
+                    value["name"] = value["shape"]
+                    for mark in value["marks"]:
+                        mark["value"] = (7, 99, 7)[mark["occurrence"] - 1] if mark["path"] == "r.iter" else 2
+                root = observations[-1]
+                for item, carried in zip(root["continuations"], (7, 99)):
+                    item["graph"] = '{"nodes":{},"named_results_version":"v1"}'
+                    item["results"] = {"previous": json.dumps({"rows": [{"value": carried}], "row_count": 1})}
+                names = [value["name"] for value in observations]
+                cluster.state = Mock(return_value=observations)
+                with self.subTest(waiting=waiting):
+                    self.assertEqual(cluster.validate(names, {}, "0.2.10"), observations)
+                    with self.assertRaisesRegex(RuntimeError, "incorrect marker values"):
+                        cluster.validate(names, {}, "0.2.9")
+                    for key in ("graph", "results"):
+                        removed = root["continuations"][-1].pop(key)
+                        with self.assertRaisesRegex(RuntimeError, "v1 root continuation"):
+                            cluster.validate(names, {}, "0.2.11")
+                        root["continuations"][-1][key] = removed
+
     def test_quoting_requires_exact_values_before_and_after_resume(self):
         for waiting in (True, False):
             for invalid in (None, 0):
@@ -174,7 +221,7 @@ class ValidationTests(unittest.TestCase):
             cluster.state = Mock(side_effect=[[pending], [terminal]])
             completed = {}
             with patch.object(lifecycle.time, "sleep"):
-                self.assertEqual(cluster.validate(["test"], completed), [terminal])
+                self.assertEqual(cluster.validate(["test"], completed, "0.2.9"), [terminal])
             self.assertEqual(cluster.state.call_count, 2)
             self.assertEqual(completed, {"test": terminal["result"]})
 
@@ -214,7 +261,7 @@ class ValidationTests(unittest.TestCase):
             cluster = lifecycle.Cluster(Path(directory), Path(directory), 1)
             cluster.state = Mock(return_value=[])
             with self.assertRaisesRegex(RuntimeError, "Expected"):
-                cluster.validate(["required"], {})
+                cluster.validate(["required"], {}, "0.2.9")
 
     def test_failed_instance_is_not_retried_until_timeout(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -223,7 +270,7 @@ class ValidationTests(unittest.TestCase):
             value["engine_status"] = "failed"
             cluster.state = Mock(return_value=[value])
             with self.assertRaisesRegex(RuntimeError, "Instance failed"):
-                cluster.validate(["test"], {})
+                cluster.validate(["test"], {}, "0.2.9")
             cluster.state.assert_called_once()
 
 
@@ -281,7 +328,8 @@ class LifecycleTests(unittest.TestCase):
             cluster = Mock(prefix=output, schema="_duroxide")
             cluster.sql.return_value = "999"
             cohorts = []
-            def validate(names, completed):
+            def validate(names, completed, previous_version):
+                self.assertEqual(previous_version, "0.2.8")
                 cohorts.append(set(names))
                 return []
             cluster.validate.side_effect = validate
