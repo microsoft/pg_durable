@@ -3816,7 +3816,7 @@ mod tests {
     }
 
     #[pg_test]
-    fn long_satellite_deletes_leave_a_slot_for_status_writes() {
+    fn long_satellite_deletes_release_the_row_and_connection() {
         let admin = Spi::get_one::<String>("SELECT current_user::text")
             .unwrap()
             .unwrap();
@@ -3838,20 +3838,14 @@ mod tests {
                      WHERE d.datname = current_database()",
                 ).fetch_one(&mut observer).await.unwrap();
                 let origin = Origin { database_oid: u32::try_from(database_oid).unwrap(), installation_id };
-                sqlx::raw_sql(&format!(
+                sqlx::raw_sql(
                     "BEGIN;
                      SET CONSTRAINTS ALL DEFERRED;
-                     INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
-                     VALUES ('00000001','00000001',current_user::regrole,'completed',now()-interval '60 days',now()-interval '60 days'),
-                            ('00000002','00000002',current_user::regrole,'running',now(),NULL);
+                     INSERT INTO df.instances(id,root_node,submitted_by,status)
+                     VALUES ('0000000a','0000000a',current_user::regrole,'running');
                      INSERT INTO df.nodes(id,instance_id,node_type,query,status,submitted_by)
-                     VALUES ('00000001','00000001','SQL','SELECT 1','completed',current_user::regrole),
-                            ('00000002','00000002','SQL','SELECT 2','running',current_user::regrole);
+                     VALUES ('0000000a','0000000a','SQL','SELECT 2','running',current_user::regrole);
                      COMMIT;
-                     INSERT INTO retention_engine.instances(instance_id,orchestration_name,created_at,updated_at)
-                     VALUES ('{engine_id}','retention-test',now(),now());
-                     INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at,completed_at)
-                     VALUES ('{engine_id}',1,'Completed',now(),now());
                      CREATE FUNCTION public.large_history() RETURNS trigger LANGUAGE plpgsql AS $$
                      BEGIN
                          WHILE NOT pg_try_advisory_xact_lock(1) LOOP PERFORM pg_sleep(0.01); END LOOP;
@@ -3859,10 +3853,8 @@ mod tests {
                      END $$;
                      CREATE TRIGGER large_history BEFORE DELETE ON retention_engine.instances
                      FOR EACH ROW EXECUTE FUNCTION public.large_history();
-                     SELECT pg_advisory_lock(1);
                      SET lock_timeout = '1s';",
-                    engine_id = origin.engine_id("00000001"),
-                )).execute(&mut observer).await.unwrap();
+                ).execute(&mut observer).await.unwrap();
 
                 // The smallest budget has two slots. A long activity holds one.
                 let _others = crate::origin::acquire_connections(
@@ -3873,39 +3865,66 @@ mod tests {
                         .connect_with(options.clone()).await.map_err(|error| error.to_string())?;
                     Ok(Route::for_test(&pool, Some(permit)))
                 };
-                let during_delete = async {
-                    tokio::time::timeout(Duration::from_secs(10), async {
-                        while !sqlx::query_scalar::<_, bool>(
-                            "SELECT EXISTS (SELECT FROM pg_stat_activity
-                             WHERE datname = current_database() AND wait_event = 'PgSleep')",
-                        ).fetch_one(&mut observer).await.unwrap() {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    }).await.expect("the history delete must start");
-                    let route = tokio::time::timeout(Duration::from_secs(5), connect()).await
-                        .expect("a status write had to wait for the history delete").unwrap();
-                    sqlx::query("UPDATE df.nodes SET status = 'completed', result = '2' WHERE instance_id = '00000002'")
-                        .execute(route.pool.as_ref()).await.unwrap();
-                    route.close().await;
-                    // This also changes the row's version.
-                    sqlx::query("UPDATE df.instances SET updated_at = now() WHERE id = '00000001'")
-                        .execute(&mut observer).await.expect("the satellite row must not stay locked");
-                    sqlx::query("SELECT pg_advisory_unlock(1)").execute(&mut observer).await.unwrap();
-                };
+                // The submitting role can update both of these columns. Neither
+                // update may wait for the delete. Each changes the row's version,
+                // so this pass keeps the row. Later passes look only at rows that
+                // still look finished.
                 let mut next = None;
-                let (retired, ()) = tokio::join!(
-                    retire_origin_instances(&connect, store.pool(), "retention_engine", &origin, 30, &mut next),
-                    during_delete,
-                );
-                assert_eq!(retired.unwrap().deleted_ids, [] as [String; 0], "a changed row must wait for the next pass");
-                assert!(next.is_none());
-                let remaining: (i64, i64) = sqlx::query_as(
-                    "SELECT (SELECT count(*) FROM retention_engine.instances),(SELECT count(*) FROM df.instances)")
-                    .fetch_one(&mut observer).await.unwrap();
-                assert_eq!(remaining, (0, 2));
+                for (id, change, found_again) in [
+                    ("00000001", "updated_at = now()", true),
+                    ("00000002", "status = 'running'", false),
+                ] {
+                    sqlx::raw_sql(&format!(
+                        "BEGIN;
+                         SET CONSTRAINTS ALL DEFERRED;
+                         INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
+                         VALUES ('{id}','{id}',current_user::regrole,'completed',now()-interval '60 days',now()-interval '60 days');
+                         INSERT INTO df.nodes(id,instance_id,node_type,query,status,submitted_by)
+                         VALUES ('{id}','{id}','SQL','SELECT 1','completed',current_user::regrole);
+                         COMMIT;
+                         INSERT INTO retention_engine.instances(instance_id,orchestration_name,created_at,updated_at)
+                         VALUES ('{engine_id}','retention-test',now(),now());
+                         INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at,completed_at)
+                         VALUES ('{engine_id}',1,'Completed',now(),now());
+                         SELECT pg_advisory_lock(1);",
+                        engine_id = origin.engine_id(id),
+                    )).execute(&mut observer).await.unwrap();
+                    let during_delete = async {
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            while !sqlx::query_scalar::<_, bool>(
+                                "SELECT EXISTS (SELECT FROM pg_stat_activity
+                                 WHERE datname = current_database() AND wait_event = 'PgSleep')",
+                            ).fetch_one(&mut observer).await.unwrap() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }).await.expect("the history delete must start");
+                        let route = tokio::time::timeout(Duration::from_secs(5), connect()).await
+                            .expect("a status write had to wait for the history delete").unwrap();
+                        sqlx::query("UPDATE df.nodes SET status = 'completed', result = '2' WHERE instance_id = '0000000a'")
+                            .execute(route.pool.as_ref()).await.unwrap();
+                        route.close().await;
+                        sqlx::query(&format!("UPDATE df.instances SET {change} WHERE id = '{id}'"))
+                            .execute(&mut observer).await.expect("the satellite row must not stay locked");
+                        sqlx::query("SELECT pg_advisory_unlock(1)").execute(&mut observer).await.unwrap();
+                    };
+                    let (retired, ()) = tokio::join!(
+                        retire_origin_instances(&connect, store.pool(), "retention_engine", &origin, 30, &mut next),
+                        during_delete,
+                    );
+                    assert_eq!(retired.unwrap().deleted_ids, [] as [&str; 0], "{change}: this pass must keep the row");
+                    let engine_records: i64 = sqlx::query_scalar("SELECT count(*) FROM retention_engine.instances")
+                        .fetch_one(&mut observer).await.unwrap();
+                    assert_eq!(engine_records, 0);
+                    let retired = retire_origin_instances(&connect, store.pool(), "retention_engine", &origin, 30, &mut next)
+                        .await.unwrap();
+                    assert_eq!(retired.deleted_ids, if found_again { vec![id] } else { vec![] }, "{change}: next pass");
+                }
+                // df.cancel() marks such a row cancelled, so retention finds it.
+                sqlx::query("UPDATE df.instances SET status = 'cancelled' WHERE id = '00000002'")
+                    .execute(&mut observer).await.unwrap();
                 let retired = retire_origin_instances(&connect, store.pool(), "retention_engine", &origin, 30, &mut next)
                     .await.unwrap();
-                assert_eq!(retired.deleted_ids, ["00000001"]);
+                assert_eq!(retired.deleted_ids, ["00000002"]);
                 observer.close().await.unwrap();
                 store.cleanup_schema().await.unwrap();
             }).await;
