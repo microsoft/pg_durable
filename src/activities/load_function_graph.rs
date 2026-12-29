@@ -71,6 +71,66 @@ pub enum TransactionGraphProbe {
     CommittedMissing,
 }
 
+/// SQL for the result of the activity that loaded an execution's graph, if it
+/// completed among events 2 to `end`. The last three arguments are SQL
+/// expressions.
+///
+/// Signals that arrive first take event IDs too, and their payloads are
+/// arbitrary. So match the completion to its schedule, and skip probes that
+/// had to wait.
+///
+/// `OFFSET 0` makes PostgreSQL parse events one at a time, in order, and stop
+/// at the load. Otherwise it can parse every step result in the range, even
+/// once per event. Only completions are parsed, because reading a field fails
+/// if any string in the event contains `\u0000`. A payload that mentions the
+/// type has escaped quotes, so it does not match.
+pub(crate) fn recorded_load_sql(
+    schema: &str,
+    instance: &str,
+    execution: &str,
+    end: &str,
+) -> String {
+    let [in_progress, retry] = [
+        TransactionGraphProbe::InProgress,
+        TransactionGraphProbe::Retry,
+    ]
+    .map(|probe| serde_json::to_string(&probe).expect("a probe outcome serializes"));
+    format!(
+        "SELECT done.result
+         FROM (
+             SELECT event_id, event_data FROM {schema}.history
+             WHERE instance_id OPERATOR(pg_catalog.=) {instance}
+               AND execution_id OPERATOR(pg_catalog.=) {execution}
+               AND event_id OPERATOR(pg_catalog.>) 1
+               AND event_id OPERATOR(pg_catalog.<=) {end}
+             ORDER BY event_id OFFSET 0
+         ) h
+         CROSS JOIN LATERAL pg_catalog.json_to_record(
+             CASE WHEN pg_catalog.strpos(h.event_data, '\"ActivityCompleted\"') OPERATOR(pg_catalog.>) 0
+                  THEN h.event_data::pg_catalog.json END
+         ) AS done(type pg_catalog.text, source_event_id pg_catalog.int8, result pg_catalog.text)
+         WHERE done.type OPERATOR(pg_catalog.=) 'ActivityCompleted'
+           AND done.result OPERATOR(pg_catalog.<>)
+               ALL (ARRAY['{in_progress}', '{retry}']::pg_catalog.text[])
+           AND (SELECT s.event_data::pg_catalog.json OPERATOR(pg_catalog.->>) 'name'
+                FROM {schema}.history s
+                WHERE s.instance_id OPERATOR(pg_catalog.=) {instance}
+                  AND s.execution_id OPERATOR(pg_catalog.=) {execution}
+                  AND s.event_id OPERATOR(pg_catalog.=) done.source_event_id)
+               OPERATOR(pg_catalog.=) ANY (ARRAY['{NAME}', '{TRANSACTION_AWARE_NAME}']::pg_catalog.text[])
+         ORDER BY h.event_id LIMIT 1"
+    )
+}
+
+/// The graph in a result found by `recorded_load_sql`. The legacy activity
+/// returned the graph itself.
+pub(crate) fn recorded_graph(result: String) -> String {
+    match serde_json::from_str(&result) {
+        Ok(TransactionGraphProbe::Ready { graph }) => graph,
+        _ => result,
+    }
+}
+
 #[derive(Debug)]
 enum LoadGraphError {
     Locked(String),

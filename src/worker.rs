@@ -1543,6 +1543,7 @@ struct TerminalExecution {
     completed_at: DateTime<Utc>,
     started: Option<String>,
     graph_loaded: Option<String>,
+    more_history: bool,
     failure: Option<String>,
 }
 
@@ -1576,30 +1577,29 @@ impl TerminalExecution {
         (input.instance_id == self.id).then_some(input)
     }
 
-    fn recorded_root(&self, inline: Option<String>) -> Option<String> {
+    fn recorded_root(&self, graph: &str) -> Option<String> {
         #[derive(serde::Deserialize)]
         struct GraphIdentity {
             instance_id: String,
             root_node_id: String,
         }
-        // Continued loops carry the graph inline. Otherwise the first
-        // successful load recorded it, directly or inside a Ready probe.
-        let graph = inline.or_else(|| {
-            let duroxide::EventKind::ActivityCompleted { result } =
-                serde_json::from_str(self.graph_loaded.as_deref()?).ok()?
-            else {
-                return None;
-            };
-            match serde_json::from_str(&result) {
-                Ok(crate::activities::load_function_graph::TransactionGraphProbe::Ready {
-                    graph,
-                }) => Some(graph),
-                _ => Some(result),
-            }
-        })?;
-        let graph: GraphIdentity = serde_json::from_str(&graph).ok()?;
+        let graph: GraphIdentity = serde_json::from_str(graph).ok()?;
         (graph.instance_id == self.id).then_some(graph.root_node_id)
     }
+}
+
+/// `begin_metadata`, safe to drop on the shared control pool. A satellite's
+/// pool closes with its route, so an open transaction cannot outlive it.
+async fn begin_status_repair(
+    pool: &sqlx::PgPool,
+    origin: Option<&Origin>,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    if origin.is_some() {
+        return crate::origin::begin_metadata(pool, origin).await;
+    }
+    let mut tx = begin_cancel_safe(pool, "BEGIN").await?;
+    crate::origin::configure_metadata_transaction(&mut tx).await?;
+    Ok(tx)
 }
 
 /// The engine can finish without running the orchestration's final status
@@ -1612,11 +1612,8 @@ async fn reconcile_terminal_instances(
     origin: Option<&Origin>,
     after_id: &mut Option<String>,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = crate::origin::begin_metadata(pool, origin).await?;
-    if origin.is_none() {
-        crate::origin::configure_metadata_transaction(&mut tx).await?;
-    }
-    let ids: Vec<String> = sqlx::query_scalar(
+    let mut tx = begin_status_repair(pool, origin).await?;
+    let mut ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM df.instances
          WHERE status OPERATOR(pg_catalog.=) ANY (ARRAY['pending', 'running'])
            AND ($1::pg_catalog.text IS NULL OR id OPERATOR(pg_catalog.>) $1)
@@ -1631,14 +1628,33 @@ async fn reconcile_terminal_instances(
         .last()
         .filter(|_| ids.len() == ORIGIN_ENGINE_BATCH as usize)
         .cloned();
-    if ids.is_empty() {
-        return Ok(());
+
+    // Early signals can push the graph load arbitrarily far into a history.
+    // Each step commits what it repairs, so if a long search times out, only
+    // the workflows it was still looking for wait for the next scan.
+    let mut end = crate::client::GRAPH_LOAD_PREFIX;
+    while !ids.is_empty() {
+        ids = repair_terminal_instances(pool, control, schema, origin, &ids, end).await?;
+        end = end.saturating_mul(2);
     }
+    Ok(())
+}
+
+/// Looks for each instance's graph load among the first `end` events. Returns
+/// the instances whose load can only be further on.
+async fn repair_terminal_instances(
+    pool: &sqlx::PgPool,
+    control: &sqlx::PgPool,
+    schema: &str,
+    origin: Option<&Origin>,
+    ids: &[String],
+    end: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    use crate::activities::load_function_graph::{recorded_graph, recorded_load_sql};
 
     let prefix = crate::origin::engine_id_for_origin(origin, "");
-    // A satellite's deadline can drop this start on the shared pool.
-    let mut tx = begin_cancel_safe(control, "BEGIN").await?;
-    crate::origin::configure_metadata_transaction(&mut tx).await?;
+    let graph_load = recorded_load_sql(schema, "i.instance_id", "e.execution_id", "$3");
+    let mut tx = begin_status_repair(control, None).await?;
     let rows = sqlx::query_as::<_, TerminalExecution>(
         &format!(
             "SELECT requested.id, e.status, i.created_at, e.completed_at,
@@ -1646,15 +1662,11 @@ async fn reconcile_terminal_instances(
                      WHERE h.instance_id OPERATOR(pg_catalog.=) i.instance_id
                        AND h.execution_id OPERATOR(pg_catalog.=) e.execution_id
                        AND h.event_id OPERATOR(pg_catalog.=) 1) AS started,
-                    (SELECT h.event_data FROM {schema}.history h
-                     WHERE h.instance_id OPERATOR(pg_catalog.=) i.instance_id
-                       AND h.execution_id OPERATOR(pg_catalog.=) e.execution_id
-                       AND h.event_id OPERATOR(pg_catalog.>) 1
-                       -- Admission compacts after 64 probes. Do not search
-                       -- arbitrary step history for a missing graph.
-                       AND h.event_id OPERATOR(pg_catalog.<=) 512
-                       AND h.event_data OPERATOR(pg_catalog.~~) '%ActivityCompleted%root_node_id%'
-                     ORDER BY h.event_id LIMIT 1) AS graph_loaded,
+                    ({graph_load}) AS graph_loaded,
+                    EXISTS (SELECT FROM {schema}.history h
+                            WHERE h.instance_id OPERATOR(pg_catalog.=) i.instance_id
+                              AND h.execution_id OPERATOR(pg_catalog.=) e.execution_id
+                              AND h.event_id OPERATOR(pg_catalog.>) $3) AS more_history,
                     CASE WHEN e.status OPERATOR(pg_catalog.=) 'Failed' THEN
                         (SELECT h.event_data FROM {schema}.history h
                          WHERE h.instance_id OPERATOR(pg_catalog.=) i.instance_id
@@ -1674,19 +1686,21 @@ async fn reconcile_terminal_instances(
                    (pg_catalog.now() OPERATOR(pg_catalog.-) pg_catalog.make_interval(secs => 60))"
         ),
     )
-    .bind(&ids)
+    .bind(ids)
     .bind(&prefix)
+    .bind(end)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
 
+    let mut unresolved = Vec::new();
     let mut local_ids = Vec::new();
     let mut statuses = Vec::new();
     let mut created = Vec::new();
     let mut completed = Vec::new();
     let mut roots = Vec::new();
     let mut xids = Vec::new();
-    for row in rows {
+    for mut row in rows {
         let Some(status) = row.outcome() else {
             continue;
         };
@@ -1696,7 +1710,16 @@ async fn reconcile_terminal_instances(
             .and_then(|input| input.origin_xid.as_ref())
             .filter(|xid| xid.parse::<u64>().is_ok())
             .cloned();
-        let root = row.recorded_root(input.and_then(|input| input.graph));
+        // Continued loops carry the graph inline. Otherwise the activity that
+        // loaded it recorded it.
+        let graph = input
+            .and_then(|input| input.graph)
+            .or_else(|| row.graph_loaded.take().map(recorded_graph));
+        if graph.is_none() && row.more_history {
+            unresolved.push(row.id);
+            continue;
+        }
+        let root = graph.and_then(|graph| row.recorded_root(&graph));
         if xid.is_none() && root.is_none() {
             continue;
         }
@@ -1708,12 +1731,9 @@ async fn reconcile_terminal_instances(
         completed.push(row.completed_at);
     }
     if local_ids.is_empty() {
-        return Ok(());
+        return Ok(unresolved);
     }
-    let mut tx = crate::origin::begin_metadata(pool, origin).await?;
-    if origin.is_none() {
-        crate::origin::configure_metadata_transaction(&mut tx).await?;
-    }
+    let mut tx = begin_status_repair(pool, origin).await?;
     // created_at is transaction start, not proof of identity. Require the
     // recorded graph root or, before a graph load, the submitting transaction
     // on the untouched row. An old or ambiguous match must stay untouched.
@@ -1753,7 +1773,7 @@ async fn reconcile_terminal_instances(
     for (id, status, completed_at) in repaired {
         log!("pg_durable: repaired instance {prefix}{id}: status={status}, engine_completed_at={completed_at}");
     }
-    Ok(())
+    Ok(unresolved)
 }
 
 async fn reconcile_control_statuses(
@@ -2389,6 +2409,8 @@ async fn origin_reclaim_candidates(
         .map_err(|error| error.to_string())?;
     let candidates: Vec<(String, String, bool)> = sqlx::query_as(&format!(
         "SELECT i.instance_id, e.status, i.instance_id OPERATOR(pg_catalog.~~) ANY ($3::pg_catalog.text[])
+             OR EXISTS (SELECT FROM {schema}._submissions s
+                        WHERE s.instance_id OPERATOR(pg_catalog.=) i.instance_id)
          FROM {schema}.instances i
          JOIN {schema}.executions e ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
              AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
@@ -2422,8 +2444,10 @@ async fn origin_reclaim_candidates(
     } else {
         String::new()
     };
-    // The first submission can precede the installation commit. Isolate
-    // each check so unreadable recorded history only defers its own root.
+    // Until a submission commits, nobody else can see its metadata, or a new
+    // installation it depends on. Roots without a ledger entry predate the
+    // ledger, so their submissions have ended. Isolate each check so
+    // unreadable recorded history only defers its own root.
     // The first probe assigns this transaction's full XID after selecting
     // the page. It bounds all submissions we could have seen, even while
     // older transactions remain open. Restored history can contain later IDs.
@@ -2446,8 +2470,8 @@ async fn origin_reclaim_candidates(
          FROM submission"
     );
     let mut eligible = Vec::with_capacity(candidates.len());
-    for (id, status, removed) in candidates {
-        if removed {
+    for (id, status, can_be_open) in candidates {
+        if can_be_open {
             let mut probe = sqlx::Acquire::begin(&mut tx)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -3666,6 +3690,21 @@ mod tests {
             assert_eq!(active.len(),1,"active origins should only page failed roots");
             assert!(active[0].0.ends_with("00000dac"),"new failures must not consume the page");
             assert!(cursor.after_id.is_empty());
+            // With a ledger entry, its submission can still be open.
+            let mut submitting = connection.begin().await.unwrap();
+            let xid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text").fetch_one(&mut *submitting).await.unwrap();
+            sqlx::query("WITH submission AS (INSERT INTO maintenance_candidate_test._submissions VALUES ($1))
+                         INSERT INTO maintenance_candidate_test.history
+                         SELECT $1,1,1,json_build_object('input',json_build_object('origin_xid',$2::text)::text)::text")
+                .bind(&active[0].0).bind(xid).execute(&pool).await.unwrap();
+            let open = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&[],retention).await.unwrap();
+            assert!(open.is_empty(),"an uncommitted submission is not an orphan");
+            assert_eq!((cursor.open,cursor.unreadable),(1,0));
+            submitting.commit().await.unwrap();
+            let ended = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&[],retention).await.unwrap();
+            assert_eq!(ended,active);
+            cursor = OriginReclaimCursor::default();
+            sqlx::query("DELETE FROM maintenance_candidate_test.history").execute(&pool).await.unwrap();
             let removed = ["pgdf-42-00000000000000000000000000000001-%".to_owned()];
             sqlx::query("INSERT INTO maintenance_candidate_test.history
                          SELECT instance_id,1,1,json_build_object('input',
@@ -3839,8 +3878,10 @@ mod tests {
                          'input',json_build_object('instance_id',instance_id,'origin_xid',pg_current_xact_id()::text)::text)::text
                      FROM repair_engine.instances WHERE instance_id IN ('00000006','00000007');
                      INSERT INTO repair_engine.history(instance_id,execution_id,event_id,event_type,created_at,event_data)
-                     VALUES ('00000007',1,3,'Event',pg_catalog.now(),json_build_object('type','ActivityCompleted','result',
-                         json_build_object('instance_id','00000007','root_node_id','deadbeef')::text)::text);
+                     VALUES ('00000007',1,2,'Event',pg_catalog.now(),json_build_object('type','ActivityScheduled',
+                         'name','pg_durable::activity::load-function-graph')::text),
+                         ('00000007',1,3,'Event',pg_catalog.now(),json_build_object('type','ActivityCompleted','source_event_id',2,
+                         'result',json_build_object('instance_id','00000007','root_node_id','deadbeef')::text)::text);
                      COMMIT;"
                 ).execute(&pool).await.unwrap();
                 sqlx::raw_sql(
@@ -3903,6 +3944,104 @@ mod tests {
                 locked.rollback().await.unwrap();
                 assert!(!reconcile_control_statuses(&pool,"repair_engine",&mut cursor).await);
                 assert!(cursor.is_none(),"the next scheduled cycle must finish the second page");
+                store.cleanup_schema().await.unwrap();
+                pool.close().await;
+            }).await;
+        });
+    }
+
+    #[pg_test]
+    fn terminal_reconciliation_finds_graph_loads_behind_early_signals() {
+        use crate::activities::load_function_graph::{
+            TransactionGraphProbe, NAME, TRANSACTION_AWARE_NAME,
+        };
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let database = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        let test_admin = admin.clone();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            crate::origin::with_metadata_test_database(&admin, &database, move |database| async move {
+                let options = sqlx::postgres::PgConnectOptions::from_str(&postgres_connection_string())
+                    .unwrap().username(&test_admin).database(&database);
+                let url = sqlx::ConnectOptions::to_url_lossy(&options);
+                let mut config = crate::types::backend_provider_config(url.as_str(), "repair_engine");
+                config.migration_policy = duroxide_pg::MigrationPolicy::ApplyAll;
+                let store = PostgresProvider::new_with_config(config).await.unwrap();
+                let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1)
+                    .connect_with(options).await.unwrap();
+
+                let scheduled = |name: &str| serde_json::json!({"type":"ActivityScheduled","name":name,"input":"{}"}).to_string();
+                let completed = |source: i64, result: &str| serde_json::json!(
+                    {"type":"ActivityCompleted","source_event_id":source,"result":result}).to_string();
+                let graph = |id: &str, root: &str| serde_json::json!({"instance_id":id,"root_node_id":root}).to_string();
+                let ready = |id: &str| serde_json::to_string(
+                    &TransactionGraphProbe::Ready { graph: graph(id,id) }).unwrap();
+                // Before the graph loads, the engine records both kinds of each signal.
+                let signals = |count: usize, data: &str| vec![["ExternalEvent","ExternalEventPersistent"].map(|kind|
+                    serde_json::json!({"type":kind,"name":"early","data":data}).to_string()); count].concat();
+                // Without a submitting transaction, only the recorded graph
+                // can identify these workflows.
+                let finish = async |id: &str, status: &str, events: Vec<String>| {
+                    let mut tx = pool.begin().await.unwrap();
+                    sqlx::raw_sql(&format!(
+                        "INSERT INTO df.instances(id,root_node,submitted_by,status)
+                         VALUES ('{id}','{id}',current_user::regrole,'running');
+                         INSERT INTO df.nodes(id,instance_id,node_type,query,submitted_by)
+                         VALUES ('{id}','{id}','SQL','SELECT 1',current_user::regrole);
+                         INSERT INTO repair_engine.instances(instance_id,orchestration_name,created_at,updated_at)
+                         VALUES ('{id}','test',now(),now());
+                         INSERT INTO repair_engine.executions(instance_id,execution_id,status,started_at,completed_at)
+                         VALUES ('{id}',1,'{status}',now(),now()-interval '2 minutes');"
+                    )).execute(&mut *tx).await.unwrap();
+                    let started = serde_json::json!({"type":"OrchestrationStarted","name":"test","version":"1",
+                        "input":serde_json::json!({"instance_id":id}).to_string()}).to_string();
+                    sqlx::query(
+                        "INSERT INTO repair_engine.history(instance_id,execution_id,event_id,event_type,created_at,event_data)
+                         SELECT $1,1,n,'Event',now(),event FROM unnest($2::text[]) WITH ORDINALITY AS t(event,n)",
+                    ).bind(id).bind([vec![started],events].concat()).execute(&mut *tx).await.unwrap();
+                    tx.commit().await.unwrap();
+                };
+
+                let waiting = serde_json::to_string(&TransactionGraphProbe::InProgress).unwrap();
+                finish("00000001","Completed",[
+                    vec![scheduled(TRANSACTION_AWARE_NAME),completed(2,&waiting),scheduled(TRANSACTION_AWARE_NAME)],
+                    signals(300,"{}"),
+                    vec![completed(4,&ready("00000001"))],
+                ].concat()).await;
+                // A payload can imitate the completion of the pending load.
+                finish("00000002","Completed",[
+                    vec![scheduled(TRANSACTION_AWARE_NAME)],
+                    signals(1,&completed(2,&graph("00000002","deadbeef"))),
+                    vec![completed(2,&ready("00000002"))],
+                ].concat()).await;
+                // The result of a step does not identify its workflow.
+                finish("00000003","Completed",vec![
+                    scheduled("pg_durable::activity::execute-sql"),completed(2,&graph("00000003","00000003")),
+                ]).await;
+                // PostgreSQL cannot read fields from an event with a NUL.
+                let failure = |kind: &str| serde_json::json!({"type":kind,"source_event_id":4,"details":{"Application":{
+                    "kind":"OrchestrationFailed","message":"HTTP 500: a\0b","retryable":false}}}).to_string();
+                finish("00000004","Failed",vec![
+                    scheduled(NAME),completed(2,&graph("00000004","00000004")),scheduled("pg_durable::activity::execute-http"),
+                    failure("ActivityFailed"),failure("OrchestrationFailed"),
+                ]).await;
+                reconcile_terminal_instances(&pool,&pool,"repair_engine",None,&mut None).await.unwrap();
+                let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM df.instances ORDER BY id")
+                    .fetch_all(&pool).await.unwrap();
+                assert_eq!(statuses,["completed","completed","running","failed"]);
+
+                // A search that fails further on must not undo its page.
+                finish("00000005","Completed",[
+                    vec![scheduled(TRANSACTION_AWARE_NAME)],signals(150,"{}"),vec!["corrupt \"ActivityCompleted\"".into()],
+                ].concat()).await;
+                finish("00000006","Completed",vec![scheduled(TRANSACTION_AWARE_NAME),completed(2,&ready("00000006"))]).await;
+                reconcile_terminal_instances(&pool,&pool,"repair_engine",None,&mut None).await.unwrap_err();
+                let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM df.instances WHERE id>'00000004' ORDER BY id")
+                    .fetch_all(&pool).await.unwrap();
+                assert_eq!(statuses,["running","completed"]);
                 store.cleanup_schema().await.unwrap();
                 pool.close().await;
             }).await;
@@ -4445,8 +4584,30 @@ mod tests {
         .await
     }
 
+    /// A connection left in a transaction would not commit this insert.
+    async fn assert_autocommits(
+        pool: &sqlx::PgPool,
+        observer: &mut sqlx::PgConnection,
+        polls: i64,
+    ) {
+        sqlx::query("INSERT INTO public.autocommitted VALUES ($1)")
+            .bind(polls)
+            .execute(pool)
+            .await
+            .unwrap();
+        let committed = sqlx::query("DELETE FROM public.autocommitted")
+            .execute(observer)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(
+            committed, 1,
+            "a scan dropped after {polls} polls left a transaction open"
+        );
+    }
+
     #[pg_test]
-    fn dropped_satellite_slices_leave_no_transaction_open() {
+    fn dropped_maintenance_leaves_no_transaction_open() {
         let admin = Spi::get_one::<String>("SELECT current_user::text")
             .unwrap()
             .unwrap();
@@ -4478,30 +4639,35 @@ mod tests {
                      VALUES ('{engine_id}','retention-test',now(),now());
                      INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at,completed_at)
                      VALUES ('{engine_id}',1,'Completed',now(),now());
+                     INSERT INTO df.instances(id,root_node,submitted_by)
+                     VALUES ('00000002','00000002',current_user::regrole);
+                     INSERT INTO df.nodes(id,instance_id,node_type,query,submitted_by)
+                     VALUES ('00000002','00000002','SQL','SELECT 1',current_user::regrole);
+                     INSERT INTO retention_engine.instances(instance_id,orchestration_name,created_at,updated_at)
+                     VALUES ('00000002','repair-test',now(),now());
+                     INSERT INTO retention_engine.executions(instance_id,execution_id,status,started_at,completed_at)
+                     VALUES ('00000002',1,'Completed',now(),now()-interval '2 minutes');
+                     INSERT INTO retention_engine.history(instance_id,execution_id,event_id,event_type,created_at,event_data)
+                     VALUES ('00000002',1,1,'Event',now(),json_build_object('type','OrchestrationStarted','name','test','version','1',
+                         'input',json_build_object('instance_id','00000002','origin_xid',pg_current_xact_id()::text)::text)::text);
                      CREATE TABLE public.autocommitted(polls bigint);",
                     engine_id = origin.engine_id("00000001"),
                 )).execute(&mut observer).await.unwrap();
 
                 // A deadline can drop the slice at any await, so stop at each
                 // in turn. Both pools then have to reuse their only connection.
+                let one_connection = sqlx::postgres::PgPoolOptions::new().max_connections(1);
                 for polls in 1.. {
                     let mut pools = Vec::new();
                     for _ in 0..2 {
-                        pools.push(sqlx::postgres::PgPoolOptions::new().max_connections(1)
-                            .connect_with(options.clone()).await.unwrap());
+                        pools.push(one_connection.clone().connect_with(options.clone()).await.unwrap());
                     }
                     let mut next = None;
                     let finished = drop_after_polls(polls, retire_origin_instances(
                         async || Ok(Route::for_test(&pools[0], None)), &pools[1], "retention_engine", &origin, 30, &mut next,
                     )).await;
-                    for pool in &pools {
-                        sqlx::query("INSERT INTO public.autocommitted VALUES ($1)")
-                            .bind(polls).execute(pool).await.unwrap();
-                    }
-                    let committed: i64 = sqlx::query_scalar("SELECT count(*) FROM public.autocommitted WHERE polls=$1")
-                        .bind(polls).fetch_one(&mut observer).await.unwrap();
-                    assert_eq!(committed,2,"a slice dropped after {polls} polls left a transaction open");
                     for pool in pools {
+                        assert_autocommits(&pool,&mut observer,polls).await;
                         pool.close().await;
                     }
                     if let Some(result) = finished {
@@ -4509,9 +4675,24 @@ mod tests {
                         break;
                     }
                 }
-                let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM df.instances")
-                    .fetch_one(&mut observer).await.unwrap();
-                assert_eq!(remaining,0,"the last slice must run to completion");
+
+                // Shutdown or a lost epoch drops control repair the same way,
+                // and its pool goes on to serve the next runtime.
+                for polls in 1.. {
+                    let pool = one_connection.clone().connect_with(options.clone()).await.unwrap();
+                    let finished = drop_after_polls(polls, reconcile_terminal_instances(
+                        &pool, &pool, "retention_engine", None, &mut None,
+                    )).await;
+                    assert_autocommits(&pool,&mut observer,polls).await;
+                    pool.close().await;
+                    if let Some(result) = finished {
+                        result.unwrap();
+                        break;
+                    }
+                }
+                let remaining: Vec<(String, String)> = sqlx::query_as("SELECT id, status FROM df.instances")
+                    .fetch_all(&mut observer).await.unwrap();
+                assert_eq!(remaining,[("00000002".into(),"completed".into())],"the last scans must run to completion");
                 observer.close().await.unwrap();
                 store.cleanup_schema().await.unwrap();
             }).await;

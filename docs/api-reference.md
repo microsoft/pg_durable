@@ -603,11 +603,13 @@ the upgrade drops a signal that no wait has subscribed to. See
 
 Requires a read-write transaction and `UPDATE` on at least one column of
 `df.instances` for the `FOR KEY SHARE` lock. Standard grants include this;
-`SELECT` alone yields SQLSTATE `42501`. Signalling a finished workflow needs
-neither and raises `55000` first. A caller whose snapshot still shows it as
-`running` needs both and gets `55000` too. Rolling back the caller does not
-retract an enqueued signal. See
-[Sending a Signal](../USER_GUIDE.md#sending-a-signal).
+`SELECT` alone yields SQLSTATE `42501`. If `df.instances` already shows the
+caller a finished workflow, the call needs neither and raises `55000` first. A
+caller that still sees it as `running`, through an older snapshot or a reset
+status, needs both and then gets `55000` too. Rolling back the caller does not
+retract an enqueued signal. If another session has locked the engine's queue
+table, `df.signal()` waits up to 30 seconds, then fails without queuing the
+signal. See [Sending a Signal](../USER_GUIDE.md#sending-a-signal).
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|

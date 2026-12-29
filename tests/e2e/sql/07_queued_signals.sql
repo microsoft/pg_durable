@@ -300,4 +300,54 @@ END $$;
 
 DROP TABLE _early, _gates, _loop, _parallel, _child, _race, test_signal_iterations;
 RESET SESSION AUTHORIZATION;
+
+-- After 64 attempts to load its graph, a workflow continues as new. Signals
+-- that arrived before that are still unmatched and must be carried forward.
+-- Fire the timer between attempts at once, instead of waiting five minutes.
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT dblink_connect('starter', format('host=localhost port=%s dbname=%L user=postgres',
+    current_setting('port'), current_database()));
+SELECT dblink_exec('starter', 'BEGIN');
+SELECT id AS slow FROM dblink('starter', $remote$
+    SELECT df.start((df.wait_for_signal('next', 5) |=> 'first') ~> (df.wait_for_signal('next', 5) |=> 'second')
+        ~> 'SELECT ($first::jsonb->>''data'')::int AS a, ($second::jsonb->>''data'')::int AS b')
+$remote$) AS started(id text) \gset
+SELECT reply FROM dblink('starter', format(
+    'SELECT df.signal(%L, ''next'', n::text) FROM generate_series(9, 10) n', :'slow')) AS sent(reply text);
+CREATE FUNCTION public.fire_timer_now() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.visible_at := statement_timestamp();
+    RETURN NEW;
+END $$;
+CREATE TRIGGER fire_timer_now BEFORE INSERT ON :"engine_schema".orchestrator_queue
+    FOR EACH ROW WHEN (NEW.instance_id = :'slow' AND NEW.work_item::jsonb ? 'TimerFired')
+    EXECUTE FUNCTION public.fire_timer_now();
+CREATE TEMP VIEW _slow AS
+SELECT i.current_execution_id AS execution, (
+    SELECT array_agg(h.event_data::json->>'data' ORDER BY h.event_id)
+    FROM :"engine_schema".history h
+    WHERE h.instance_id = i.instance_id AND h.execution_id = 1
+        AND h.event_data::json->>'type' = 'ExternalEventPersistent') AS queued
+FROM :"engine_schema".instances i WHERE i.instance_id = :'slow';
+DO $$
+BEGIN
+    FOR attempt IN 1..600 LOOP
+        EXIT WHEN (SELECT execution > 1 FROM _slow);
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF (SELECT execution > 1 AND queued = ARRAY['9', '10'] FROM _slow) IS NOT TRUE THEN
+        RAISE EXCEPTION 'TEST FAILED: signals did not precede a restart during admission: %', (SELECT _slow FROM _slow);
+    END IF;
+END $$;
+DROP TRIGGER fire_timer_now ON :"engine_schema".orchestrator_queue;
+DROP FUNCTION public.fire_timer_now();
+SELECT dblink_exec('starter', 'COMMIT');
+SELECT dblink_disconnect('starter');
+SELECT df.await_instance(:'slow', 30) = 'completed'
+    AND df.result(:'slow')::jsonb #> '{rows,0}' = '{"a":9,"b":10}' AS carried \gset
+\if :carried
+\else
+DO $$ BEGIN RAISE EXCEPTION 'TEST FAILED: signals did not survive a restart during admission'; END $$;
+\endif
+DROP VIEW _slow;
 SELECT 'TEST PASSED' AS result;

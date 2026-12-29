@@ -178,19 +178,23 @@ SELECT df.start(
    remove it during the send. It does not check whether the workflow has
    subscribed.
 4. [`raise_external_event()`](../src/client.rs) uses the recorded graph to
-   choose recipients: the root and each active descendant that can still wait
-   on the name, except ancestors of another recipient. Descendants include
-   parallel branches and non-root loops. It then checks the root's current
+   choose recipients: the root and each active descendant whose part of the
+   graph waits on the name, even if it has already passed that wait. It leaves
+   out ancestors of another recipient. Descendants include parallel branches
+   and non-root loops. It then checks the root's current
    engine execution and enqueues every copy in one transaction. It sends
    nothing if the engine has finished the workflow or does not know it. If
    the graph contains the wait but no active recipient matches, it warns
    and `df.signal()` still returns `OK`.
 
 Each recipient consumes its copies in order by name. An unmatched copy waits
-for a later subscription. At a loop restart, each recipient keeps the oldest
-100 unmatched messages across all names. In a workflow loaded before the
-upgrade, a copy matches only a subscription that already exists. Otherwise it
-can remain in the orchestration history, but the engine does not buffer it.
+for a later subscription. At a restart, each recipient keeps the oldest 100
+unmatched messages across all names. Loops restart between iterations. Any
+workflow also restarts after 64 attempts to load its graph, or about five
+minutes if the transaction that started it stays open. In a workflow loaded
+before the upgrade, a copy matches only a subscription that already exists.
+Otherwise it can remain in the orchestration history, but the engine does not
+buffer it.
 
 ## Error Handling
 
@@ -198,6 +202,7 @@ can remain in the orchestration history, but the engine does not buffer it.
 |----------|----------|
 | Missing or inaccessible instance | `df.signal()` raises `Instance not found or access denied: <id>`. |
 | Engine rejects the send to the root | `df.signal()` raises an error. |
+| Engine's queue stays locked for 30 seconds | `df.signal()` raises an error and queues nothing. |
 | Completed, failed or cancelled instance | `df.signal()` raises SQLSTATE `55000`, even if the caller's snapshot still shows the instance as `running`. |
 | Instance finishes after the check | `df.signal()` returns `OK`, but the signal is not delivered. |
 | No matching subscription yet | The signal stays queued for a later wait on that name. A workflow loaded before the upgrade drops it. |
@@ -213,6 +218,6 @@ can remain in the orchestration history, but the engine does not buffer it.
 - [Signal E2E tests](../tests/e2e/sql/07_signals.sql) cover delivery, timeouts
   and payloads. The basic test resends, as callers of older workflows do.
 - [Queued signal E2E tests](../tests/e2e/sql/07_queued_signals.sql) cover early
-  signals, loop restarts and parallel branches.
+  signals, loop restarts, restarts before loading and parallel branches.
 - [Race E2E test](../tests/e2e/sql/23_signal_in_race.sql) exercises delivery
   to a parallel branch.
