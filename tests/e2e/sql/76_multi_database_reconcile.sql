@@ -216,13 +216,18 @@ DO $$ BEGIN
     END IF;
 END $$;
 SELECT dblink_exec('_e2e73_peer', 'COMMIT');
+-- Its engine records let the worker repair the status once it is visible.
+DO $$ BEGIN
+    EXECUTE format('UPDATE %I.executions SET completed_at = now() - interval ''2 minutes''
+        WHERE instance_id = $1', df.duroxide_schema())
+        USING (SELECT engine_id FROM _e2e73_ids WHERE scenario = 'open');
+END $$;
 SELECT dblink_exec('_e2e73_peer', $remote$
-    DO $cancel$ BEGIN
-        IF df.status((SELECT local_id FROM test_state)) IS DISTINCT FROM 'pending' THEN
-            RAISE EXCEPTION 'TEST FAILED: the rolled-back cancellation changed the local status';
+    DO $repaired$ BEGIN
+        IF df.await_instance((SELECT local_id FROM test_state), 30) IS DISTINCT FROM 'cancelled' THEN
+            RAISE EXCEPTION 'TEST FAILED: the committed start kept the wrong status';
         END IF;
-        PERFORM df.cancel((SELECT local_id FROM test_state));
-    END $cancel$;
+    END $repaired$;
     DELETE FROM test_state;
 $remote$);
 SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids;
