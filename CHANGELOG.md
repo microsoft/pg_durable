@@ -138,6 +138,7 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   locking other candidates for the duration.
 - **Satellite retention:** The worker skips locked instances before deleting
   engine history and preserves local metadata for queued starts and cancellations.
+  It keeps the engine records of a start until its transaction ends.
   It removes unused timers separately and lets a history delete finish even
   when it takes longer than the satellite's maintenance slice, without keeping
   the satellite row locked or its connection open. It handles up to 1,000
@@ -148,7 +149,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   as `running` gets the same error. Its `FOR KEY SHARE` lock requires a
   read-write transaction and `UPDATE` on at least one column of `df.instances`
   (included in standard grants). The lock lasts until the transaction ends, but
-  a workflow can still finish between the check and delivery.
+  a workflow can still finish between the check and delivery. If another session
+  keeps the engine's queue locked, the call fails after 30 seconds without
+  sending anything.
 - **Early signals (#456):** Newly loaded graphs queue signals by name.
   Matching parallel branches each receive a copy, but their parent does
   not also get a copy for a later wait. All copies are enqueued atomically.
