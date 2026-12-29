@@ -186,6 +186,48 @@ $remote$);
 SELECT pg_temp.assert_engine_gone(engine_id) FROM _e2e73_ids;
 DELETE FROM _e2e73_ids;
 
+-- Undo a cancellation that has already reached the engine, but keep the start
+-- uncommitted. The ledger leads the worker to this new installation, where
+-- the workflow is not visible yet. It must not look like an orphan.
+SELECT dblink_exec('_e2e73_peer', 'BEGIN');
+SELECT dblink_exec('_e2e73_peer', $remote$
+    INSERT INTO test_state VALUES ('open', df.start('SELECT 73', 'e2e73-open'));
+    SAVEPOINT before_cancel;
+    DO $cancel$ BEGIN PERFORM df.cancel((SELECT local_id FROM test_state)); END $cancel$;
+    ROLLBACK TO before_cancel;
+$remote$);
+SELECT pg_temp.capture_ids('_e2e73_peer');
+SELECT pg_temp.wait_engine(engine_id, 'Failed') FROM _e2e73_ids;
+-- The same scan has to reclaim this orphan, which has no submission.
+INSERT INTO _e2e73_ids
+SELECT origin, 'orphan', 'ffffffff', left(engine_id, -8) || 'ffffffff' FROM _e2e73_ids;
+DO $$
+DECLARE orphan TEXT := (SELECT engine_id FROM _e2e73_ids WHERE scenario = 'orphan');
+BEGIN
+    EXECUTE format('INSERT INTO %I.instances (instance_id, orchestration_name, created_at, updated_at)
+        VALUES ($1, ''reclaim-peer'', now(), now())', df.duroxide_schema()) USING orphan;
+    EXECUTE format('INSERT INTO %I.executions (instance_id, execution_id, status, started_at, completed_at)
+        VALUES ($1, 1, ''Failed'', now(), now() - interval ''1 minute'')', df.duroxide_schema()) USING orphan;
+END $$;
+SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids WHERE scenario = 'orphan';
+DO $$ BEGIN
+    IF (SELECT pg_temp.engine_status(engine_id) FROM _e2e73_ids WHERE scenario = 'open') IS DISTINCT FROM 'Failed' THEN
+        RAISE EXCEPTION 'TEST FAILED: reclamation deleted the engine records of an uncommitted start';
+    END IF;
+END $$;
+SELECT dblink_exec('_e2e73_peer', 'COMMIT');
+SELECT dblink_exec('_e2e73_peer', $remote$
+    DO $cancel$ BEGIN
+        IF df.status((SELECT local_id FROM test_state)) IS DISTINCT FROM 'pending' THEN
+            RAISE EXCEPTION 'TEST FAILED: the rolled-back cancellation changed the local status';
+        END IF;
+        PERFORM df.cancel((SELECT local_id FROM test_state));
+    END $cancel$;
+    DELETE FROM test_state;
+$remote$);
+SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids;
+DELETE FROM _e2e73_ids;
+
 SELECT dblink_exec('_e2e73_origin', $remote$
     INSERT INTO test_state VALUES ('completed', df.start(
         df.wait_for_signal('early', 86400) ~> 'SELECT 73', 'e2e73-held-completed'));

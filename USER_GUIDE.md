@@ -2025,8 +2025,10 @@ Call `df.signal()` in a read-write transaction. It locks the instance row
 `FOR KEY SHARE` until the transaction ends so retention cannot remove the
 target during the send. This requires `UPDATE` on at least one column of
 `df.instances`. `df.grant_usage()` includes it; a role with only `SELECT`
-on the table gets SQLSTATE `42501`. None of this applies to a finished
-workflow: the call fails with `55000` first, even for a role with only `SELECT`.
+on the table gets SQLSTATE `42501`. If `df.instances` already shows you a
+finished workflow, the call raises `55000` before any of this applies. If you
+still see it as `running`, because your snapshot is older or the status was
+reset, the lock comes first and a role with only `SELECT` gets `42501`.
 
 `df.signal()` raises SQLSTATE `55000` if the workflow has already completed,
 failed or been cancelled. It checks both `df.instances` and the engine, so you
@@ -2034,7 +2036,9 @@ can get this error while your transaction still sees the instance as `running`:
 under `REPEATABLE READ`, for example, the workflow may have finished after your
 snapshot was taken. The workflow can also finish between the check and delivery,
 so `OK` does not confirm consumption. The signal is enqueued separately:
-rolling back the caller's transaction does not retract it.
+rolling back the caller's transaction does not retract it. If another session
+has locked the engine's queue table, the call waits up to 30 seconds, then
+raises an error without queuing the signal.
 
 If one statement signals several instances, the first `55000` stops the
 statement. Earlier sends stay enqueued and later instances get nothing.
@@ -2063,6 +2067,12 @@ beyond that limit, even if `df.signal()` returned `OK` for each one.
 In rare cases, a signal sent while a loop is restarting is also lost after
 `OK`. If the workflow is still waiting for it, send it again.
 
+**A workflow without loops can restart too, before it loads.** If it cannot
+load for about five minutes, usually because the transaction that started it is
+still open, it restarts, and does so again about every five minutes until it
+loads. The same limit and the same rare loss apply to each restart. Before a
+workflow loads, every signal counts as unmatched.
+
 If two active parallel branches can wait on `approval`, each gets one copy.
 Their parent does not also get a copy for a later `approval` wait. All
 copies are enqueued in one transaction.
@@ -2071,7 +2081,8 @@ copies are enqueued in one transaction.
 `df.race()` branches, non-root loops and the bodies of `continue_on_failure`
 loops run as child workflows. A signal sent before a child exists cannot
 reach it. Wait until the
-[branch's signal node is running](#waiting-on-signals) before sending.
+[branch's signal node is running](#waiting-on-signals) before sending. For a
+`df.race()` branch inside a loop, that does not guarantee delivery.
 
 If a child waits for one decision and its parent later waits for another,
 **each decision must have a unique signal name**. Otherwise an early signal
@@ -2660,10 +2671,14 @@ WHERE n.node_type = 'SIGNAL'
 ```
 
 Parallel branches can wait for several signals at once. In a newly loaded
-workflow, a row here means that the branch has started and can receive its
-signal. In a workflow loaded before the upgrade, this is **not a readiness
-check**: the worker marks a node `running` before the engine registers the
-wait, so a signal sent as soon as the row appears can still miss it. See
+workflow, a row here normally means that the branch has started and can receive
+its signal. A `df.race()` inside a loop is an exception: a branch that lost an
+earlier iteration can still show `running` before the next iteration's branch
+exists. A signal sent then reaches neither, so use a timeout and resend.
+
+In a workflow loaded before the upgrade, this is **not a readiness check**: the
+worker marks a node `running` before the engine registers the wait, so a signal
+sent as soon as the row appears can still miss it. See
 [Signal Delivery](#signal-delivery).
 
 #### Waiting on Schedules and Timers

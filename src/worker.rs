@@ -2282,6 +2282,8 @@ async fn origin_reclaim_candidates(
         .map_err(|error| error.to_string())?;
     let candidates: Vec<(String, String, bool)> = sqlx::query_as(&format!(
         "SELECT i.instance_id, e.status, i.instance_id OPERATOR(pg_catalog.~~) ANY ($3::pg_catalog.text[])
+             OR EXISTS (SELECT FROM {schema}._submissions s
+                        WHERE s.instance_id OPERATOR(pg_catalog.=) i.instance_id)
          FROM {schema}.instances i
          JOIN {schema}.executions e ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
              AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
@@ -2315,8 +2317,10 @@ async fn origin_reclaim_candidates(
     } else {
         String::new()
     };
-    // The first submission can precede the installation commit. Isolate
-    // each check so unreadable recorded history only defers its own root.
+    // Until a submission commits, nobody else can see its metadata, or a new
+    // installation it depends on. Roots without a ledger entry predate the
+    // ledger, so their submissions have ended. Isolate each check so
+    // unreadable recorded history only defers its own root.
     // The first probe assigns this transaction's full XID after selecting
     // the page. It bounds all submissions we could have seen, even while
     // older transactions remain open. Restored history can contain later IDs.
@@ -2339,8 +2343,8 @@ async fn origin_reclaim_candidates(
          FROM submission"
     );
     let mut eligible = Vec::with_capacity(candidates.len());
-    for (id, status, removed) in candidates {
-        if removed {
+    for (id, status, can_be_open) in candidates {
+        if can_be_open {
             let mut probe = sqlx::Acquire::begin(&mut tx)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -3559,6 +3563,21 @@ mod tests {
             assert_eq!(active.len(),1,"active origins should only page failed roots");
             assert!(active[0].0.ends_with("00000dac"),"new failures must not consume the page");
             assert!(cursor.after_id.is_empty());
+            // With a ledger entry, its submission can still be open.
+            let mut submitting = connection.begin().await.unwrap();
+            let xid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text").fetch_one(&mut *submitting).await.unwrap();
+            sqlx::query("WITH submission AS (INSERT INTO maintenance_candidate_test._submissions VALUES ($1))
+                         INSERT INTO maintenance_candidate_test.history
+                         SELECT $1,1,1,json_build_object('input',json_build_object('origin_xid',$2::text)::text)::text")
+                .bind(&active[0].0).bind(xid).execute(&pool).await.unwrap();
+            let open = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&[],retention).await.unwrap();
+            assert!(open.is_empty(),"an uncommitted submission is not an orphan");
+            assert_eq!((cursor.open,cursor.unreadable),(1,0));
+            submitting.commit().await.unwrap();
+            let ended = origin_reclaim_candidates(&pool,"maintenance_candidate_test",&mut cursor,&[],retention).await.unwrap();
+            assert_eq!(ended,active);
+            cursor = OriginReclaimCursor::default();
+            sqlx::query("DELETE FROM maintenance_candidate_test.history").execute(&pool).await.unwrap();
             let removed = ["pgdf-42-00000000000000000000000000000001-%".to_owned()];
             sqlx::query("INSERT INTO maintenance_candidate_test.history
                          SELECT instance_id,1,1,json_build_object('input',
