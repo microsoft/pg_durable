@@ -35,9 +35,10 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   to 1,000 finished workflows at a time instead of one, so large backlogs
   clear faster.
 - **Retention limits:** The worker keeps up to 10,000 terminal instances per
-  submitting role, then the newest 100,000 survivors per database. It computes
-  the cutoffs once per scan, excluding active and queued work, and can still
-  remove old instances if ranking times out.
+  submitting role, then the newest 100,000 survivors per database, instead of
+  the newest 10,000 across all roles. One role's completions no longer push out
+  another role's history below the database limit. The worker computes the
+  cutoffs once per scan, and removes instances only by age if ranking times out.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

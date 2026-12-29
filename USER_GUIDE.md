@@ -2612,7 +2612,7 @@ later scan, without blocking cleanup of later eligible instances.
 Once a scan begins, unfinished pages continue after a 100 ms yield rather than
 waiting for another `reconcile_interval`. Each slice visits one registered origin
 for at most one 1,000-candidate page, then other origins get a turn before a busy
-origin resumes. Only age-expired or over-cap rows consume the retention
+origin resumes. Only age-expired or over-limit rows consume the retention
 candidate budget. Legacy orphan candidates exclude satellite roots and children
 in SQL before their bounded page is loaded into memory.
 The worker also discovers satellite installations from their submissions,
@@ -2656,17 +2656,13 @@ Retention combines the age window with two fixed limits:
 A run beyond either limit is eligible for removal even if it ended only
 minutes ago. `retention_days` still applies below both limits. The worker
 sets the age and count cutoffs once per database scan, so later completions
-do not displace history between pages. It checks engine activity and queues
-before ranking. Instance IDs break timestamp ties, with larger IDs kept first.
+do not displace history between pages. An instance counts as soon as
+`df.instances` shows that it finished, even while the engine still has work
+for it. Instance IDs break timestamp ties, with larger IDs kept first.
 Legacy rows with neither a completion nor a creation time rank last.
 
-The worker saves a cutoff only for a role that reaches 10,000 eligible
-instances. If more than 4,096 roles reach that limit, or ranking times out,
-the worker checks only age for that database until the next scan. This
-also applies if a satellite's activity lookup times out or returns more
-than 100,000 active roots. Waiting too long for a lock counts as a timeout.
-An unused timer on a finished workflow does not count as active work when
-setting the cutoffs, even if it is due.
+If more than 4,096 roles reach 10,000 instances, or the worker runs out of
+time to rank them, it checks only age for that database until the next scan.
 
 Notes:
 

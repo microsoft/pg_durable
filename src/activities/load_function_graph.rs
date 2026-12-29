@@ -154,8 +154,7 @@ pub(crate) fn routing_error_outcome(
     error: crate::origin::RoutingError,
 ) -> Result<String, String> {
     match error {
-        crate::origin::RoutingError::TimedOut(message)
-        | crate::origin::RoutingError::Retryable(message) => {
+        crate::origin::RoutingError::Retryable(message) => {
             retry_probe(ctx, "origin routing", ctx.instance_id(), message)
         }
         crate::origin::RoutingError::Permanent(message) => Err(message),

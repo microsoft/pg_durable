@@ -288,49 +288,34 @@ Idle scans follow `pg_durable.reconcile_interval`; pending pages continue after 
 satellite-retention, satellite-engine and registration-cleanup scans so an
 exhausted scan is not restarted on every continuation. Satellite retention takes
 one bounded page per origin, rotates to peers, and resumes saved per-origin
-cursors on subsequent rounds. If a deadline or lock timeout stops the slice
-before candidate processing, the worker gives age-only cleanup one more slice.
-If either interrupts row locking, timer cleanup or readiness checks, the worker
-retries the page with half as many candidates and the saved cutoffs. A
-candidate already on its own gets one retry before the worker moves on. An
-exhausted origin waits for the next scheduled cycle; a replacement installation
-UUID has its own independent cursor state.
+cursors on subsequent rounds. Origins that finish or cannot make progress stay exhausted
+for the entire maintenance cycle, including while other scans continue. They are
+eligible again at the next scheduled cycle; a replacement installation UUID has
+its own independent cursor state. An unreachable origin is never proof of removal.
 
 Once per scan, the worker finds the cutoff for each role's newest 10,000
-terminal instances, then the cutoff for the newest 100,000 survivors in
-that database. Control ranking reads the local history and engine activity
-in one statement. For a satellite the worker takes a repeatable-read
-snapshot of local metadata before reading engine activity, so a concurrent
-submission cannot displace history even if cancelled immediately.
-
-The ranking statement gets up to 30 seconds in control. It runs on the
-provider pool, so graph admission and status writes keep their management
-connections. A satellite shares the first 10 seconds of its 15-second slice
-between connection setup, activity lookup and ranking. The worker shortens the
-ranking timeout as that budget runs down, leaving time to check age alone.
-Ordinary page queries retain their usual timeout. Each page compares
+terminal instances, then the cutoff for the newest 100,000 survivors in that
+database. It ranks `df.instances` alone, so an instance counts as soon as it
+finishes there, even if the engine still has work for it. Each page compares
 timestamps and IDs with the saved cutoffs before limiting the result to 1,000
-candidates. The worker reads satellite pages without row locks, then locks the
-rows and checks their versions in a separate transaction. A concurrent change
-defers only that row.
+candidates.
 
-The worker falls back to age alone for this scan if ranking times out,
-including while waiting for a lock, or more than 4,096 roles reach the
-per-role limit. Smaller roles need no cutoff key and do not count against that
-limit. The same fallback applies if the satellite activity lookup times out or
-more than 100,000 active roots need to be excluded. These limits bound the
-lists returned to the worker, not the rows or roles PostgreSQL examines. The
-log identifies the affected database. An unreachable origin is never proof of
-removal.
+The ranking statement gets up to 30 seconds in control. It runs on the provider
+pool, so graph admission and status writes keep their management connections. In
+a satellite, connection setup and ranking share the first 10 seconds of the
+15-second slice. That leaves time to check age alone if ranking times out or
+fails, or if more than 4,096 roles reach the per-role limit. Smaller roles need
+no cutoff and do not count against that limit. The log identifies the affected
+database. These limits bound the lists returned to the worker, not the rows or
+roles PostgreSQL examines.
 
 The 15-second satellite slice covers routing, selection and preparation of
 one page of up to 1,000 candidates. The worker locks the page's unchanged
 satellite rows, then commits the removal of up to 10,000 unused timers in a
 short control transaction. A full batch schedules another slice for the same
-page. This preserves the cutoffs and does not consume the retry for an
-interrupted candidate. Before deleting history, the worker rechecks every tree
-in the page in a fresh provider transaction. Any remaining queue entry,
-including a timer held by a dispatcher, defers that tree but not the others.
+page and cutoffs. Before deleting history, the worker rechecks every tree in the page in
+a fresh provider transaction. Any remaining queue entry, including a timer
+held by a dispatcher, defers that tree but not the others.
 
 Once deletion starts, the worker lets it finish even if the slice expires.
 It commits the engine delete first and then the satellite metadata delete,
