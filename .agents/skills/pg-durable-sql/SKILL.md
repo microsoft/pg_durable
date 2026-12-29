@@ -52,15 +52,33 @@ df.wait_for_schedule(cron_expr TEXT) → TEXT
 -- Cron format: 'minute hour day_of_month month day_of_week'
 -- Examples: '* * * * *' (every min), '0 * * * *' (hourly), '0 0 * * *' (daily midnight)
 
--- HTTP request
+-- HTTP request (accepts TEXT URL or df.http_endpoint from df.endpoint())
 df.http(
-    url TEXT,                           -- Required
+    url TEXT | df.http_endpoint,        -- Required: URL or df.endpoint('server', '/path')
     method TEXT DEFAULT 'POST',         -- GET, POST, PUT, DELETE, PATCH
     body TEXT DEFAULT NULL,             -- JSON body (supports $var substitution)
-    headers JSONB DEFAULT NULL,         -- Custom headers
+    headers JSONB DEFAULT NULL,         -- Non-secret headers only (use pg_durable_fdw for credentials)
     timeout_seconds INT DEFAULT 30      -- Timeout
 ) → TEXT
--- Returns JSON: {"status":200, "body":"...", "headers":{}, "ok":true, "duration_ms":245}
+-- Returns JSON: {"status":200, "body":"...", "encoding":"text"|"base64", "headers":{}, "ok":true, "duration_ms":245}
+-- 4xx responses are returned in the envelope (ok=false); 5xx, timeouts, and network
+-- errors fail the node immediately without automatic retries.
+-- In restricted HTTP mode (pg_durable.http_security = 'restricted'), destinations
+-- must match pg_durable.http_allowed_domains.
+
+-- Multipart upload (supports base64 parts, including binary body from prior df.http())
+df.http_multipart(
+    url TEXT | df.http_endpoint,
+    method TEXT DEFAULT 'POST',
+    parts JSONB DEFAULT '[]',           -- [{"name":"file","filename":"a.bin","data_b64":"..."}]
+    headers JSONB DEFAULT NULL,
+    timeout_seconds INT DEFAULT 30
+) → TEXT
+
+-- Typed endpoint reference & explicit secret bindings (resolved from pg_durable_fdw at request time)
+df.endpoint(server TEXT, path TEXT) → df.http_endpoint
+df.secret(server TEXT, key TEXT) → JSONB
+df.with_http_options(fut TEXT, options JSONB) → TEXT
 
 -- Wait for external signal
 df.wait_for_signal(
@@ -68,6 +86,7 @@ df.wait_for_signal(
     timeout_seconds INT DEFAULT NULL    -- NULL = wait forever
 ) → TEXT
 -- Returns JSON: {"signal_name":"...", "timed_out":false, "data":{...}}
+-- On timeout:   {"signal_name":"...", "timed_out":true,  "data":null}
 ```
 
 ### Control Flow
@@ -152,6 +171,16 @@ Use a JSON object when workflow SQL expects structured fields; use plain text fo
 -- Query status
 df.status(instance_id TEXT) → TEXT      -- 'pending', 'running', 'completed', 'failed', 'cancelled' (lowercase)
 
+-- Block caller session until terminal state (cannot be called inside a workflow)
+df.await_instance(
+    instance_id TEXT,
+    timeout_seconds INT DEFAULT 30
+) → TEXT                                -- 'completed', 'failed', or 'cancelled'
+-- WARNING: Do NOT call df.await_instance() on workflows running CREATE/DROP/REINDEX
+-- CONCURRENTLY or VACUUM — its open transaction snapshot blocks concurrent DDL until
+-- timeout. Poll with separate df.status() calls instead.
+-- Note: df.wait_for_completion() is a deprecated alias; use df.await_instance().
+
 -- Get result
 df.result(instance_id TEXT) → TEXT      -- JSON result from final node
 
@@ -172,8 +201,18 @@ df.clearvars() → TEXT
 ### Monitoring
 
 ```sql
+-- Basic overload (0–2 args, 6 columns):
 df.list_instances(status_filter TEXT DEFAULT NULL, limit_count INT DEFAULT 100)
 -- Columns: instance_id, label, function_name, status, execution_count, output
+
+-- Paginated overload (3–4 args, 9 columns — pass NULL to skip unused filters):
+df.list_instances(
+    status_filter TEXT,
+    limit_count INT,
+    label_filter TEXT,
+    after_cursor TEXT DEFAULT NULL
+)
+-- Columns: instance_id, label, function_name, status, execution_count, output, created_at, completed_at, next_cursor
 
 df.instance_info(instance_id TEXT)
 -- Columns: instance_id, label, function_name, function_version, current_execution_id, status, output
@@ -211,21 +250,22 @@ SELECT df.start(
 
 ### 2. Durable Function Variables: `{name}` (from `df.setvar()`)
 
-Pre-configured values captured when `df.start()` is called:
+Pre-configured **non-secret** configuration values captured when `df.start()` is called:
 
 ```sql
-SELECT df.setvar('api_url', 'https://api.example.com');
-SELECT df.setvar('api_key', 'secret123');
+SELECT df.setvar('api_base', 'https://api.example.com');
+SELECT df.setvar('page_size', '50');
 
 SELECT df.start(
-    df.http('{api_url}/data', 'GET', NULL, '{"Authorization": "Bearer {api_key}"}'::jsonb)
+    df.http('{api_base}/items?limit={page_size}', 'GET')
 );
 ```
 
 - Set by: `df.setvar()` BEFORE `df.start()`
-- Syntax in SQL: `{name}`
+- Syntax in SQL: `{name}` (raw text substitution — never use for untrusted input)
 - Captured: Snapshot taken at `df.start()` time
 - Immutable: Cannot be changed during execution
+- **Never store API keys, tokens, or secrets in `df.setvar()` or inline `df.http()` headers** — both persist plaintext credentials into `df.vars` / `df.nodes` and durable execution history. Use `pg_durable_fdw` instead (below).
 
 ### 3. System Variables: `{sys_*}`
 
@@ -233,6 +273,44 @@ Automatically available during execution:
 
 - `{sys_instance_id}` — Current instance ID (8-char hex)
 - `{sys_label}` — Instance label (if provided to `df.start()`)
+
+## HTTP Authentication & Secrets (`pg_durable_fdw`)
+
+Store HTTP credentials in PostgreSQL foreign server user mappings using `pg_durable_fdw` so secrets are resolved at request time and never written to `df.nodes` or durable execution history:
+
+```sql
+-- Non-owners need: GRANT USAGE ON FOREIGN DATA WRAPPER pg_durable_fdw TO <role>;
+CREATE SERVER partner_api
+    FOREIGN DATA WRAPPER pg_durable_fdw
+    OPTIONS (
+        base_url 'https://api.example.com',
+        auth_scheme 'bearer'             -- also: 'header', 'query', 'none'
+    );
+
+CREATE USER MAPPING FOR CURRENT_USER SERVER partner_api
+    OPTIONS (token '<credential>');
+
+-- Call using df.endpoint() — no credentials in the workflow graph or history
+SELECT df.start(
+    df.http(df.endpoint('partner_api', '/v1/data'), 'GET')
+);
+```
+
+For explicit header/query/form secret bindings (e.g., `api-key` headers on raw URLs or endpoints), store `"secret.<key>"` options on the user mapping and bind via `df.with_http_options()` + `df.secret('server', 'key')`:
+
+```sql
+SELECT df.start(
+    df.with_http_options(
+        df.http('https://api.example.com/v1/items', 'GET'),
+        jsonb_build_object('secret_bindings', jsonb_build_object(
+            'headers', jsonb_build_object('X-Api-Key', df.secret('partner_api', 'api_key'))
+        ))
+    )
+);
+```
+
+- Calling **Entra ID-only (`disableLocalAuth = true`) Azure endpoints** before native `managed-identity` ships: use `auth_scheme 'bearer'` with a short-lived Entra access token rotated via `ALTER USER MAPPING ... OPTIONS (SET token '...')`. Note the ~1-hour TTL and that `restricted` mode blocks IMDS/`login.microsoftonline.com` from inside workflows.
+- User mappings remain plaintext in PostgreSQL catalogs, WAL, and backups; prefer short-lived, narrowly scoped credentials.
 
 ## Condition Evaluation (Truthiness)
 
@@ -426,7 +504,7 @@ SELECT df.start(
     'INSERT INTO logs (msg) VALUES (''Requesting approval'')'
     ~> df.wait_for_signal('approval', 3600) |=> 'decision'
     ~> df.if(
-        'SELECT ($decision::jsonb->>''approved'')::boolean',
+        'SELECT NOT ($decision::jsonb->>''timed_out'')::boolean AND ($decision::jsonb->''data''->>''approved'')::boolean',
         'UPDATE orders SET status = ''approved''',
         'UPDATE orders SET status = ''rejected'''
     ),
@@ -508,3 +586,32 @@ SELECT df.start('SELECT 1', database => 'other_db');
    -- Use df.status() or df.await_instance() to check progress
    SELECT df.start('long running query');  -- Returns instantly
    ```
+
+8. **Putting API keys or tokens in `df.setvar()` or inline `df.http()` headers:**
+   ```sql
+   -- WRONG: persists plaintext secrets in df.vars / df.nodes / durable history
+   SELECT df.setvar('api_key', 'secret123');
+   SELECT df.start(df.http('https://api.example.com/data', 'GET', NULL, '{"Authorization": "Bearer {api_key}"}'::jsonb));
+
+   -- CORRECT: use pg_durable_fdw with df.endpoint() or df.secret()
+   SELECT df.start(df.http(df.endpoint('partner_api', '/data'), 'GET'));
+   ```
+
+9. **Calling `df.await_instance()` on workflows with `CONCURRENTLY` DDL or `VACUUM`:**
+   ```sql
+   -- WRONG: holds an open transaction snapshot that blocks CREATE/DROP/REINDEX CONCURRENTLY
+   SELECT df.start('CREATE INDEX CONCURRENTLY idx_x ON t (c)') AS id;
+   SELECT df.await_instance('<id>');
+
+   -- CORRECT: poll with separate short df.status() calls instead
+   SELECT df.status('<id>');
+   ```
+
+10. **Reading signal fields at the top level instead of under `->'data'`:**
+    ```sql
+    -- WRONG: df.wait_for_signal() wraps payloads in {"signal_name", "timed_out", "data"}
+    'SELECT ($decision::jsonb->>''approved'')::boolean'
+
+    -- CORRECT: check timed_out and read from ->'data'
+    'SELECT NOT ($decision::jsonb->>''timed_out'')::boolean AND ($decision::jsonb->''data''->>''approved'')::boolean'
+    ```

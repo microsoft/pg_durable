@@ -281,6 +281,22 @@ df.wait_for_signal('approval')         -- wait forever
 df.wait_for_signal('approval', 3600)   -- 1 hour timeout
 ```
 
+Returns a JSON envelope:
+
+- When received: `{"signal_name": "<name>", "timed_out": false, "data": <payload>}`
+- On timeout: `{"signal_name": "<name>", "timed_out": true, "data": null}`
+
+Extract payload fields from `->'data'` after checking `timed_out`:
+
+```sql
+df.wait_for_signal('approval', 3600) |=> 'decision'
+~> df.if(
+    'SELECT NOT ($decision::jsonb->>''timed_out'')::boolean AND ($decision::jsonb->''data''->>''approved'')::boolean',
+    'UPDATE orders SET status = ''approved''',
+    'UPDATE orders SET status = ''rejected'''
+)
+```
+
 ---
 
 ### df.http(url [, method, body, headers, timeout])
@@ -296,13 +312,13 @@ The same policy applies to `df.http_multipart()`.
 | `url` | TEXT or `df.http_endpoint` | ❌ Literal | Request URL or `df.endpoint(...)` value (path supports workflow substitution) |
 | `method` | TEXT | ❌ Literal | HTTP method (default: POST) |
 | `body` | TEXT | ❌ Literal | Request body JSON (supports `$var`) |
-| `headers` | JSONB | ❌ Literal | Request headers |
+| `headers` | JSONB | ❌ Literal | Non-secret request headers (use `df.endpoint()` or `df.with_http_options()` with `df.secret()` for credentials) |
 | `timeout` | INTEGER | ❌ Literal | Timeout in seconds (default: 30) |
 
 ```sql
 df.http('https://api.example.com/users', 'GET')
 df.http('https://api.example.com', 'POST', '{"key": "$value"}')
-df.http(url, 'GET', NULL, '{"Auth": "Bearer token"}'::jsonb, 60)
+df.http(df.endpoint('partner_api', '/v1/items'), 'GET', NULL, '{"Accept": "application/json"}'::jsonb, 60)
 ```
 
 Returns a JSON envelope: `status`, `body`, `encoding`, `headers`, `ok`, `duration_ms`.
@@ -312,6 +328,12 @@ Address its fields directly with dot notation:
 df.http('https://api.example.com/thing', 'GET') |=> 'resp'
 ~> df.if('SELECT $resp.ok', 'SELECT ''hooray''', 'SELECT ''oh no''')
 ```
+
+Error behavior:
+
+- **2xx responses**: Returned with `"ok": true`.
+- **4xx responses**: Returned in the JSON envelope (`"ok": false`) without failing the node; handle them in workflow logic.
+- **5xx responses, timeouts, and network errors**: Fail the node immediately (not retried automatically; handle retries explicitly in your workflow if needed, for example with `df.loop(..., continue_on_failure => true)`).
 
 `encoding` is `text` when the response `Content-Type` is textual, and `base64` when it is
 not — in which case `body` holds the base64 of the raw bytes. See
@@ -630,6 +652,28 @@ WHERE label = 'my-job';
 ```
 
 If you reuse a label across runs, multiple instances can match — pass the specific `instance_id` you want.
+
+---
+
+### df.await_instance(instance_id [, timeout_seconds])
+
+Blocks the calling SQL session until the target instance reaches a terminal state (`'completed'`, `'failed'`, or `'cancelled'`), polling every 100 ms, and returns that lowercase status string.
+
+| Parameter | Type | Auto-wrap | Description |
+|-----------|------|-----------|-------------|
+| `instance_id` | TEXT | ❌ Literal | Target instance ID from `df.start()` (not a label) |
+| `timeout_seconds` | INTEGER | ❌ Literal | Maximum wait time in seconds (default: `30`; must be positive) |
+
+```sql
+SELECT df.await_instance('a1b2c3d4');      -- default 30s timeout
+SELECT df.await_instance('a1b2c3d4', 120); -- wait up to 2 minutes
+```
+
+Raises an error if called inside a workflow (which would block a worker thread or self-deadlock), if `timeout_seconds <= 0`, if the instance is not found, or if the timeout elapses before a terminal state is reached.
+
+> **Warning (`CONCURRENTLY` / `VACUUM`):** Do **not** call `df.await_instance()` on workflows that run `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX CONCURRENTLY`, or `VACUUM`. Because `df.await_instance()` runs inside an open SQL statement and holds an active transaction snapshot until it returns or times out, PostgreSQL waits for that snapshot before completing concurrent DDL. Poll with separate short `df.status(instance_id)` calls instead.
+
+> **Deprecation:** `df.wait_for_completion(instance_id [, timeout_seconds])` is a deprecated alias for `df.await_instance()` retained for older schemas; use `df.await_instance()` in new code.
 
 ---
 
