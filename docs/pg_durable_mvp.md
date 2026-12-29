@@ -70,7 +70,7 @@ SELECT durable.start(
 3. Insert both counts into a stats table
 
 **Why it's useful:**
-- Each step is checkpointed — if the runtime crashes after step 2, it resumes at step 3
+- If the runtime crashes after recording the result of step 2, it resumes at step 3
 - The function survives database restarts (state is in tables)
 - No external job scheduler needed
 
@@ -225,6 +225,10 @@ SELECT * FROM durable.list_instances();
 ---
 
 ## Architecture
+
+> **Historical MVP sketch:** The diagram shows the original `durable` schema
+> and SQLite store. The current extension uses `df` and stores
+> [replay history](#durability-via-replay) in PostgreSQL.
 
 ```
 ┌────────────────────────────────────────────────────────────────┐
@@ -403,11 +407,7 @@ async fn execute_node(node_id: &str, ctx: &mut Context) -> Result<Value> {
 
 ### Durability via Replay
 
-Each activity execution is checkpointed to SQLite:
-
-1. **First execution**: Activity runs, result stored in SQLite
-2. **On crash**: PostgreSQL restarts, background worker resumes
-3. **Replay**: Duroxide replays from SQLite - completed activities return cached results
-4. **Continue**: Execution resumes from where it left off
-
-This is why durable functions survive crashes without re-executing completed steps.
+On restart, Duroxide replays recorded activity results. The current extension
+stores that history in PostgreSQL. A step whose effects committed before its
+result was recorded can run again. See [Durability](../USER_GUIDE.md#durability)
+for the delivery guarantees and an example of handling duplicate attempts.

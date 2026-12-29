@@ -90,8 +90,12 @@ BEGIN
 END
 $$;
 
--- A transient management-connection failure while probing an uncommitted graph
--- must be retried durably rather than recorded as a terminal activity failure.
+-- Keep the graph locked across commit. A connection failure must use the
+-- transient retry budget, but waiting for the transaction or lock must not.
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT dblink_connect('graph_ddl', format('host=localhost dbname=%L port=%s user=postgres application_name=graph_ddl',
+    current_database(), current_setting('port')));
+SELECT dblink_exec('graph_ddl', 'BEGIN');
 BEGIN;
 LOCK TABLE df.instances IN ACCESS EXCLUSIVE MODE;
 INSERT INTO _long_tx_state
@@ -101,16 +105,46 @@ SELECT df.start(
     'graph-probe-transient-retry'
 ), 'transient-retry';
 
+SELECT dblink_send_query('graph_ddl', 'LOCK TABLE df.instances IN ACCESS EXCLUSIVE MODE');
+DO $$
+DECLARE
+    waiting BOOLEAN;
+    id TEXT := (SELECT instance_id FROM _long_tx_state WHERE scenario = 'transient-retry');
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXECUTE format('SELECT EXISTS (SELECT FROM %I.history
+            WHERE instance_id = $1 AND event_data::jsonb->>''type'' = ''ActivityCompleted''
+              AND event_data::jsonb->>''result'' LIKE ''%%in_progress%%'')', df.duroxide_schema())
+            INTO waiting USING id;
+        IF waiting AND EXISTS (SELECT FROM pg_stat_activity
+            WHERE application_name = 'graph_ddl' AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: no caller wait observed with DDL queued';
+END $$;
+COMMIT;
+SELECT * FROM dblink_get_result('graph_ddl') AS ddl(status text);
+SELECT * FROM dblink_get_result('graph_ddl') AS ddl(status text);
+
 DO $$
 DECLARE
     v_instance_id TEXT;
     engine_status TEXT;
-    first_pid INT;
-    first_query_start TIMESTAMPTZ;
-    second_pid INT;
-    second_query_start TIMESTAMPTZ;
-    third_pid INT;
-    third_query_start TIMESTAMPTZ;
+    probe_pid INT;
+    probe_start TIMESTAMPTZ;
+    terminated_at TIMESTAMPTZ;
+    retry_before BIGINT;
+    retry_id BIGINT;
+    wait_id BIGINT;
+    deadline TIMESTAMPTZ;
+    probe_event TEXT := format($query$
+        SELECT max(event_id) FROM %I.history
+        WHERE instance_id = $1 AND event_data::jsonb->>'type' = 'ActivityCompleted'
+          AND (event_data::jsonb->>'result')::jsonb->>'state' = $2
+    $query$, df.duroxide_schema());
     attempts INT := 0;
 BEGIN
     SELECT s.instance_id INTO v_instance_id
@@ -130,124 +164,56 @@ BEGIN
             engine_status;
     END IF;
 
-    -- Identify the graph-probe backend by the query it is actually running
-    -- (not just any lock-waiting management-pool backend, which could match
-    -- an unrelated query) so we can recognize a genuinely new attempt.
-    -- Match on the graph-probe's exact leading text ("SELECT root_node, ...
-    -- AS submitted_by") rather than the generic "FROM df.instances"
-    -- substring: the worker's periodic terminal-instance retention/cleanup
-    -- query also reads df.instances and also blocks on this same lock, so a
-    -- loose substring match can pick that unrelated backend instead.
-    --
-    -- We identify a genuinely NEW retry attempt by query_start advancing,
-    -- not by the backend pid changing: the management pool may legitimately
-    -- reuse the same physical connection across retries (a client-side
-    -- timeout abandons a query without necessarily evicting/reopening the
-    -- pooled connection), so requiring a different pid would wrongly fail
-    -- even when the retry path is working correctly. query_start is set
-    -- fresh each time a backend begins a new query - even one that
-    -- immediately blocks acquiring a lock - so an advancing query_start on a
-    -- matching row unambiguously proves a new attempt was submitted.
-    --
-    -- We key off state = 'active' rather than wait_event_type = 'Lock': a
-    -- backend parked in the heavyweight lock manager only reports
-    -- wait_event_type = 'Lock' for the brief instant it first enters the
-    -- wait - PostgreSQL's periodic deadlock-check wakeup clears it back to
-    -- NULL for most of the actual wait even though the backend is still
-    -- blocked making no progress (state stays 'active', the query text is
-    -- unchanged). Since our own transaction holds an ACCESS EXCLUSIVE lock
-    -- on df.instances for this whole scenario, no backend anywhere can be
-    -- genuinely, successfully executing this query against df.instances
-    -- while we hold it, so "state = active" plus matching application_name
-    -- and query text is an unambiguous, race-free signal that a backend is
-    -- blocked behind our lock.
-    -- pg_stat_activity's backing function takes a snapshot of all backend
-    -- statuses that is cached for the lifetime of the current transaction;
-    -- repeated reads within the same transaction (which this whole DO block
-    -- runs in, since it holds the ACCESS EXCLUSIVE lock throughout) would
-    -- otherwise silently return the same frozen point-in-time view forever.
-    -- pg_stat_clear_snapshot() must be called before every poll so each
-    -- iteration observes genuinely live backend state.
-    attempts := 0;
+    -- The short lock timeout can beat pg_terminate_backend. Target only
+    -- graph reads, not other management queries blocked by the same DDL.
+    EXECUTE probe_event INTO retry_before USING v_instance_id, 'retry';
+    deadline := clock_timestamp() + interval '30 seconds';
     LOOP
+        IF terminated_at IS NOT NULL THEN
+            EXECUTE probe_event INTO retry_id USING v_instance_id, 'retry';
+            EXIT WHEN retry_id > COALESCE(retry_before, -1);
+        END IF;
+        IF clock_timestamp() > deadline THEN
+            RAISE EXCEPTION 'TEST FAILED: no retry recorded after disconnecting a graph probe';
+        END IF;
         PERFORM pg_stat_clear_snapshot();
-        SELECT pid, query_start INTO first_pid, first_query_start
+        SELECT pid, query_start INTO probe_pid, probe_start
         FROM pg_stat_activity
         WHERE application_name = 'pg_durable:worker:management'
+          AND datname = current_database()
           AND state = 'active'
           AND query ILIKE 'SELECT root_node,%submitted_by%FROM df.instances%'
+          AND (terminated_at IS NULL OR query_start > terminated_at)
         ORDER BY query_start
         LIMIT 1;
-        EXIT WHEN first_pid IS NOT NULL OR attempts >= 400;
-        PERFORM pg_sleep(0.05);
-        attempts := attempts + 1;
+        IF probe_pid IS NOT NULL AND pg_terminate_backend(probe_pid) THEN
+            terminated_at := probe_start;
+        END IF;
+        PERFORM pg_sleep(0.025);
     END LOOP;
-    IF first_pid IS NULL THEN
-        RAISE EXCEPTION
-            'TEST FAILED [transient retry]: no blocked graph-probe backend found';
-    END IF;
-    IF NOT pg_terminate_backend(first_pid) THEN
-        RAISE EXCEPTION
-            'TEST FAILED [transient retry]: could not terminate graph-probe backend %',
-            first_pid;
-    END IF;
 
-    -- Prove the connection-failure retry path actually ran: a fresh attempt
-    -- with a later query_start must appear. Nothing else can make this
-    -- query progress while the ACCESS EXCLUSIVE lock is held, so a new
-    -- query_start can only appear because the terminated connection's error
-    -- was classified transient and retried by the orchestration - not
-    -- treated as a terminal activity failure.
-    attempts := 0;
+    -- A later lock wait must not consume another retry. Intermediate
+    -- attempts can be missed by the observer or reuse the same connection.
+    deadline := clock_timestamp() + interval '20 seconds';
     LOOP
+        EXECUTE probe_event INTO wait_id USING v_instance_id, 'in_progress';
+        EXIT WHEN wait_id > retry_id;
+        IF clock_timestamp() > deadline THEN
+            RAISE EXCEPTION 'TEST FAILED: no lock wait recorded after retry event %', retry_id;
+        END IF;
         PERFORM pg_stat_clear_snapshot();
-        SELECT pid, query_start INTO second_pid, second_query_start
-        FROM pg_stat_activity
-        WHERE application_name = 'pg_durable:worker:management'
-          AND state = 'active'
-          AND query ILIKE 'SELECT root_node,%submitted_by%FROM df.instances%'
-          AND query_start > first_query_start
-        ORDER BY query_start
-        LIMIT 1;
-        EXIT WHEN second_pid IS NOT NULL OR attempts >= 400;
+        IF EXISTS (SELECT FROM pg_stat_activity
+                   WHERE application_name = 'pg_durable:worker:management'
+                     AND datname = current_database() AND state = 'active'
+                     AND query ILIKE 'SELECT root_node,%submitted_by%FROM df.instances%'
+                     AND clock_timestamp() - query_start > interval '750 ms') THEN
+            RAISE EXCEPTION 'TEST FAILED: blocked graph probe held a worker slot too long';
+        END IF;
         PERFORM pg_sleep(0.05);
-        attempts := attempts + 1;
     END LOOP;
-    IF second_pid IS NULL THEN
-        RAISE EXCEPTION
-            'TEST FAILED [transient retry]: no retry attempt observed after terminating %; the connection-failure retry path did not execute',
-            first_pid;
-    END IF;
-
-    -- Prove the *timeout* path also runs, independent of our explicit kill:
-    -- nothing else can terminate the second attempt, so a third, later
-    -- query_start can only appear once that attempt's own bounded
-    -- client-side query timeout elapsed and the orchestration rescheduled
-    -- it - proof that the timeout-retry path (not just the kill-retry path)
-    -- actually executes before we release the lock.
-    attempts := 0;
-    LOOP
-        PERFORM pg_stat_clear_snapshot();
-        SELECT pid, query_start INTO third_pid, third_query_start
-        FROM pg_stat_activity
-        WHERE application_name = 'pg_durable:worker:management'
-          AND state = 'active'
-          AND query ILIKE 'SELECT root_node,%submitted_by%FROM df.instances%'
-          AND query_start > second_query_start
-        ORDER BY query_start
-        LIMIT 1;
-        EXIT WHEN third_pid IS NOT NULL OR attempts >= 400;
-        PERFORM pg_sleep(0.05);
-        attempts := attempts + 1;
-    END LOOP;
-    IF third_pid IS NULL THEN
-        RAISE EXCEPTION
-            'TEST FAILED [transient retry]: no timeout-driven retry observed after %; the bounded query-timeout path did not execute',
-            second_pid;
-    END IF;
 END
 $$;
-COMMIT;
+SELECT dblink_exec('graph_ddl', 'ROLLBACK');
 
 DO $$
 DECLARE
@@ -274,6 +240,7 @@ $$;
 
 -- A whole-transaction rollback has an aborted originating xid. It must fail
 -- without running SQL and without leaving a df.instances row.
+SELECT dblink_exec('graph_ddl', 'BEGIN');
 BEGIN;
 INSERT INTO _long_tx_state
 SELECT df.start(
@@ -312,9 +279,46 @@ BEGIN
     PERFORM pg_sleep(6);
 END
 $$;
+SELECT dblink_send_query('graph_ddl', 'LOCK TABLE df.instances IN ACCESS EXCLUSIVE MODE');
+DO $$
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        PERFORM pg_stat_clear_snapshot();
+        IF EXISTS (SELECT FROM pg_stat_activity WHERE application_name = 'graph_ddl'
+                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED: rollback test did not queue DDL';
+END $$;
 ROLLBACK;
 
+SELECT * FROM dblink_get_result('graph_ddl') AS ddl(status text);
+SELECT * FROM dblink_get_result('graph_ddl') AS ddl(status text);
 INSERT INTO _long_tx_state VALUES (:'whole_rollback_id', 'whole-rollback');
+
+-- Finalization itself may need the table. Observe the probe outcome before
+-- releasing the lock so a graph-first probe cannot pass by waiting it out.
+DO $$
+DECLARE
+    aborted BOOLEAN;
+    id TEXT := (SELECT instance_id FROM _long_tx_state WHERE scenario = 'whole-rollback');
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        EXECUTE format('SELECT EXISTS (SELECT FROM %I.history
+            WHERE instance_id = $1 AND event_data::jsonb->>''type'' = ''ActivityCompleted''
+              AND (event_data::jsonb->>''result'')::jsonb->>''state'' = ''aborted'')', df.duroxide_schema())
+            INTO aborted USING id;
+        EXIT WHEN aborted;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+    IF NOT aborted THEN
+        RAISE EXCEPTION 'TEST FAILED: graph lock concealed an aborted transaction';
+    END IF;
+END $$;
+SELECT dblink_exec('graph_ddl', 'ROLLBACK');
+SELECT dblink_disconnect('graph_ddl');
 
 DO $$
 DECLARE

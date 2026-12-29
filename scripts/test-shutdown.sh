@@ -12,8 +12,8 @@
 #   A — Idle worker:  worker ready, no running functions, clean stop
 #   B — Active work:  worker mid-execution, clean stop
 #   C — Rapid cycle:  back-to-back stop/start to detect postmaster.pid conflicts
-#   D — Starting up:  stop before worker pool connection, provider
-#                     construction, and epoch revalidation
+#   D — Connections:  stop before worker pool connection, provider
+#                     construction, epoch revalidation and heartbeat acquisition
 #
 # Builds with the `test-hooks` feature for Scenario D's pauses. The hooks do
 # nothing unless their environment variables are set.
@@ -117,11 +117,12 @@ pg_durable.enable_superuser_instances = on
 EOF
 }
 
-# The postmaster passes these optional startup pauses (in ms) to the worker.
+# The postmaster passes these optional pauses (in ms) to the worker.
 start_server() {
     PG_DURABLE_TEST_PAUSE_BEFORE_POOL_MS="${1:-}" \
     PG_DURABLE_TEST_PAUSE_BEFORE_PROVIDER_MS="${2:-}" \
     PG_DURABLE_TEST_PAUSE_BEFORE_READY_MS="${3:-}" \
+    PG_DURABLE_TEST_PAUSE_BEFORE_HEARTBEAT_MS="${4:-}" \
         "$PG_CTL" -D "$DATA_DIR" -l "$LOG_FILE" start >/dev/null 2>&1
     local attempts=0
     until "$PG_ISREADY" -h localhost -p "$PG_PORT" -U postgres -q >/dev/null 2>&1; do
@@ -322,26 +323,29 @@ for cycle in $(seq 1 "$CYCLES"); do
 done
 
 # ---------------------------------------------------------------------------
-# Scenario D: Stop during startup — the worker must not wait out connection
-# retries against a server that is shutting down
+# Scenario D: The worker must not wait out connection retries against a
+# server that is shutting down, even after startup.
 # ---------------------------------------------------------------------------
 
 info ""
-info "=== Scenario D: stop during worker startup ($CYCLES cycles per pause point) ==="
+info "=== Scenario D: stop during startup or a heartbeat ($CYCLES cycles per pause point) ==="
 
-# Scenario C leaves the extension installed. A stop during startup can wait
-# out a 5 s worker pool timeout, the provider's 30 s timeout, or 5 s per query.
-STARTUP_PAUSE_MS=5000
-for point in pool provider ready; do
+# Scenario C leaves the extension installed. The pauses end on shutdown,
+# so the 3 s limit catches a worker waiting out the 5 s pool acquire timeout.
+PAUSE_MS=5000
+for point in pool provider ready heartbeat; do
     if [ "$point" = pool ]; then
-        pauses=("$STARTUP_PAUSE_MS" "" "")
+        pauses=("$PAUSE_MS")
         where="before worker pool connection"
     elif [ "$point" = provider ]; then
-        pauses=("" "$STARTUP_PAUSE_MS" "")
+        pauses=("" "$PAUSE_MS")
         where="before provider construction"
-    else
-        pauses=("" "" "$STARTUP_PAUSE_MS")
+    elif [ "$point" = ready ]; then
+        pauses=("" "" "$PAUSE_MS")
         where="before epoch revalidation"
+    else
+        pauses=("" "" "" "$PAUSE_MS")
+        where="before heartbeat connection acquisition"
     fi
 
     for cycle in $(seq 1 "$CYCLES"); do
@@ -350,13 +354,13 @@ for point in pool provider ready; do
             sleep 1
         fi
 
-        info "  Cycle $cycle: starting server with a ${STARTUP_PAUSE_MS}ms pause $where..."
+        info "  Cycle $cycle: starting server with a ${PAUSE_MS}ms pause $where..."
         LOG_MARK=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
         if ! start_server "${pauses[@]}"; then
             fail "Scenario D ($where) cycle $cycle: server did not start"
             continue
         fi
-        if ! wait_for_log "TEST hook — pausing ${STARTUP_PAUSE_MS}ms $where" "$LOG_MARK" 30; then
+        if ! wait_for_log "TEST hook — pausing ${PAUSE_MS}ms $where" "$LOG_MARK" 30; then
             fail "Scenario D ($where) cycle $cycle: worker never reached the pause (is the test-hooks feature enabled?)"
             continue
         fi
@@ -367,10 +371,13 @@ for point in pool provider ready; do
             log "    stop took ${elapsed}s (limit ${SHUTDOWN_LATENCY_LIMIT}s)"
         fi
 
-        if [ "$clean" = true ] && [ "$elapsed_ms" -le "$((SHUTDOWN_LATENCY_LIMIT * 1000))" ]; then
-            ok "Scenario D ($where) cycle $cycle: clean stop in ${elapsed}s"
-        else
+        if [ "$clean" != true ] || [ "$elapsed_ms" -gt "$((SHUTDOWN_LATENCY_LIMIT * 1000))" ]; then
             fail "Scenario D ($where) cycle $cycle: stop took ${elapsed}s or required immediate fallback"
+        elif [ "$point" = heartbeat ] &&
+             log_since "$LOG_MARK" | grep -E 'pg_durable: (heartbeat|worker health check) failed' >/dev/null; then
+            fail "Scenario D ($where) cycle $cycle: shutdown was reported as a heartbeat failure"
+        else
+            ok "Scenario D ($where) cycle $cycle: clean stop in ${elapsed}s"
         fi
 
         sleep 1
