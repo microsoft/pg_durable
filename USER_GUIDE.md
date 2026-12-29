@@ -753,7 +753,11 @@ SELECT df.start(
 
 ## HTTP Requests
 
-Use `df.http()` to make HTTP requests to external APIs, webhooks, or services. HTTP requests are executed as durable activities - they survive crashes and can be retried.
+Use `df.http()` to make HTTP requests to external APIs, webhooks, or services.
+pg_durable does not automatically retry a failed request. After a restart, it
+reuses a recorded result instead of sending the request again. If the worker
+stops before recording the result, the service [can receive the same request
+more than once](#durability).
 
 ### df.http() Function
 
@@ -1288,8 +1292,8 @@ idempotency key, send the same key on every attempt, for example
 
 - **2xx responses**: Success - `ok` is `true`
 - **4xx responses**: Returned to user (not a failure) - handle in workflow
-- **5xx responses**: Activity fails and may be retried
-- **Timeouts/Network errors**: Activity fails and may be retried
+- **5xx responses**: The step fails without an automatic retry.
+- **Timeouts/Network errors**: The step fails without an automatic retry.
 
 ### HTTP Examples
 
