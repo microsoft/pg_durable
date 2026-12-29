@@ -185,31 +185,35 @@ def exercise_worker_lock_waits(cluster: Cluster) -> None:
         print(f"PASS: {cluster.worker_role or 'postgres'} waits for {relation} "
               "without losing status, resetting the epoch, or repeating SQL", flush=True)
 
-    instance = cluster.sql("SELECT df.start(df.wait_for_signal('provider-lock'));",
-                           role="df_e2e_user")
-    wait_for(cluster, f"SELECT EXISTS (SELECT FROM {cluster.schema}.history "
-             f"WHERE instance_id={literal(instance)} "
-             "AND event_data::jsonb->>'type'='ExternalSubscribed' "
-             "AND event_data::jsonb->>'name'='provider-lock');")
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        signal = None
-        try:
-            with table_lock(cluster, f"{cluster.schema}.orchestrator_queue"):
-                signal = executor.submit(
-                    cluster.sql,
-                    f"SELECT df.signal({literal(instance)}, 'provider-lock', '{{}}');",
-                    role="df_e2e_user")
-                assert_write_blocked(
-                    cluster, f"{cluster.schema}.orchestrator_queue",
-                    "pg_durable:backend:duroxide")
-        finally:
-            if signal is not None:
-                signal.result(timeout=cluster.timeout)
-    wait_for(cluster, f"SELECT df.status({literal(instance)})='completed';")
+    queue = f"{cluster.schema}.orchestrator_queue"
+    for function, arguments, status, engine_status in (
+        ("df.signal", ", 'provider-lock', '{}'", "completed", "Completed"),
+        ("df.cancel", "", "cancelled", "Failed"),
+    ):
+        instance = cluster.sql("SELECT df.start(df.wait_for_signal('provider-lock'));",
+                               role="df_e2e_user")
+        wait_for(cluster, f"SELECT EXISTS (SELECT FROM {cluster.schema}.history "
+                 f"WHERE instance_id={literal(instance)} "
+                 "AND event_data::jsonb->>'type'='ExternalSubscribed' "
+                 "AND event_data::jsonb->>'name'='provider-lock');")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            request = None
+            try:
+                with table_lock(cluster, queue):
+                    request = executor.submit(
+                        cluster.sql, f"SELECT {function}({literal(instance)}{arguments});",
+                        role="df_e2e_user")
+                    assert_write_blocked(cluster, queue, "pg_durable:backend:duroxide")
+            finally:
+                if request is not None:
+                    request.result(timeout=cluster.timeout)
+        wait_for(cluster, f"SELECT df.status({literal(instance)})={literal(status)} AND EXISTS ("
+                 f"SELECT FROM {cluster.schema}.executions WHERE instance_id={literal(instance)} "
+                 f"AND status={literal(engine_status)});")
+        print(f"PASS: {cluster.worker_role or 'postgres'} backend provider waits for "
+              f"{function}() lock", flush=True)
     cluster.sql("DROP FUNCTION public.worker_lock_activity(text); "
                 "DROP TABLE public.worker_lock_gate, public.worker_lock_effects;")
-    print(f"PASS: {cluster.worker_role or 'postgres'} backend provider waits for signal lock",
-          flush=True)
 
 
 def exercise(cluster, pg_major):
