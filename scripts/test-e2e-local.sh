@@ -599,6 +599,7 @@ configure_phase() {
             set_conf_line "pg_durable.worker_role" "'postgres'"
             set_conf_line "pg_durable.database" "'postgres'"
             set_conf_line "pg_durable.enable_superuser_instances" "on"
+            set_conf_line "pg_durable.reconcile_interval" "0"
             set_conf_line "log_connections" "on"
             ;;
         host-guc)
