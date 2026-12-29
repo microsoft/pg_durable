@@ -93,17 +93,13 @@ END $$;
 -- Take the sender's snapshot while the workflow is unfinished.
 SELECT dblink_exec('sender', 'BEGIN ISOLATION LEVEL REPEATABLE READ');
 SELECT * FROM dblink('sender', (SELECT format('SELECT df.status(%L)', id) FROM _signal_finished)) AS r(status text);
+-- df.instances shows completion before the engine has recorded it. A late
+-- signal can still be accepted in between.
 DO $$
-DECLARE target text := (SELECT id FROM _signal_finished);
 BEGIN
-    -- The engine finishes just after df.instances does.
-    FOR attempt IN 1..300 LOOP
-        IF EXISTS (SELECT FROM df.instance_info(target) WHERE lower(status) = 'completed') THEN
-            RETURN;
-        END IF;
-        PERFORM pg_sleep(0.1);
-    END LOOP;
-    RAISE EXCEPTION 'TEST SETUP ERROR: workflow did not finish';
+    IF public._e2e_wait_for_engine_terminal((SELECT id FROM _signal_finished)) IS DISTINCT FROM 'Completed' THEN
+        RAISE EXCEPTION 'TEST SETUP ERROR: the workflow did not complete';
+    END IF;
 END $$;
 SELECT pg_temp.assert_late_signal_refused('earlier snapshot');
 SELECT dblink_exec('sender', 'ROLLBACK');

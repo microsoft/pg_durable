@@ -898,8 +898,9 @@ async fn lock_unfinished_instance(
     schema: &str,
     instance: &str,
 ) -> Result<bool, sqlx::Error> {
+    crate::origin::configure_metadata_transaction(connection).await?;
     // Until its first acknowledgement, a workflow exists only as a queued start.
-    sqlx::query_scalar(&format!(
+    let unfinished = sqlx::query_scalar(&format!(
         "SELECT COALESCE(
              (SELECT true
               FROM {schema}.instances i JOIN {schema}.executions e
@@ -914,8 +915,13 @@ async fn lock_unfinished_instance(
                        AND pg_catalog.starts_with(q.work_item, '{{\"StartOrchestration\":')))"
     ))
     .bind(instance)
-    .fetch_one(connection)
-    .await
+    .fetch_one(&mut *connection)
+    .await?;
+    // Only this check has deadlines. Provider writes wait for their locks.
+    sqlx::raw_sql("SET LOCAL lock_timeout TO DEFAULT; SET LOCAL statement_timeout TO DEFAULT")
+        .execute(connection)
+        .await?;
+    Ok(unfinished)
 }
 
 const SIGNAL_BATCH_BYTES: usize = 1024 * 1024;
@@ -960,9 +966,6 @@ async fn enqueue_signal(
         .await
         .map_err(|e| format!("Failed to begin signal broadcast: {e}"))?;
     let result = async {
-        crate::origin::configure_metadata_transaction(&mut tx)
-            .await
-            .map_err(|e| format!("Failed to configure signal broadcast: {e}"))?;
         let unfinished = lock_unfinished_instance(&mut tx, schema, root)
             .await
             .map_err(|e| format!("Failed to check signal target: {e}"))?;
@@ -1426,6 +1429,13 @@ mod tests {
             // worker can still acknowledge a turn.
             let mut signal = pool.begin().await.unwrap();
             assert!(lock_unfinished_instance(&mut signal, SCHEMA, "Running").await.unwrap());
+            let deadlines: (String, String) = sqlx::query_as(
+                "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+            )
+            .fetch_one(&mut *signal)
+            .await
+            .unwrap();
+            assert_eq!(deadlines, ("0".into(), "0".into()), "the enqueue must not inherit them");
             let deletable: Option<String> = sqlx::query_scalar(
                 "SELECT instance_id FROM signal_target_test.instances
                  WHERE instance_id = 'Running' FOR UPDATE SKIP LOCKED",
