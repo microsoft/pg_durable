@@ -178,9 +178,10 @@ SELECT df.start(
    remove it during the send. It does not check whether the workflow has
    subscribed.
 4. [`raise_external_event()`](../src/client.rs) uses the recorded graph to
-   choose recipients: the root and each active descendant that can still wait
-   on the name, except ancestors of another recipient. Descendants include
-   parallel branches and non-root loops. It then checks the root's current
+   choose recipients: the root and each active descendant whose part of the
+   graph waits on the name, even if it has already passed that wait. It leaves
+   out ancestors of another recipient. Descendants include parallel branches
+   and non-root loops. It then checks the root's current
    engine execution and enqueues every copy in one transaction. It sends
    nothing if the engine has finished the workflow or does not know it. If
    the graph contains the wait but no active recipient matches, it warns

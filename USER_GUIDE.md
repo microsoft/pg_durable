@@ -2077,7 +2077,8 @@ copies are enqueued in one transaction.
 `df.race()` branches, non-root loops and the bodies of `continue_on_failure`
 loops run as child workflows. A signal sent before a child exists cannot
 reach it. Wait until the
-[branch's signal node is running](#waiting-on-signals) before sending.
+[branch's signal node is running](#waiting-on-signals) before sending. For a
+`df.race()` branch inside a loop, that does not guarantee delivery.
 
 If a child waits for one decision and its parent later waits for another,
 **each decision must have a unique signal name**. Otherwise an early signal
@@ -2666,10 +2667,14 @@ WHERE n.node_type = 'SIGNAL'
 ```
 
 Parallel branches can wait for several signals at once. In a newly loaded
-workflow, a row here means that the branch has started and can receive its
-signal. In a workflow loaded before the upgrade, this is **not a readiness
-check**: the worker marks a node `running` before the engine registers the
-wait, so a signal sent as soon as the row appears can still miss it. See
+workflow, a row here normally means that the branch has started and can receive
+its signal. A `df.race()` inside a loop is an exception: a branch that lost an
+earlier iteration can still show `running` before the next iteration's branch
+exists. A signal sent then reaches neither, so use a timeout and resend.
+
+In a workflow loaded before the upgrade, this is **not a readiness check**: the
+worker marks a node `running` before the engine registers the wait, so a signal
+sent as soon as the row appears can still miss it. See
 [Signal Delivery](#signal-delivery).
 
 #### Waiting on Schedules and Timers
