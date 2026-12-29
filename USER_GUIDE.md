@@ -2689,9 +2689,14 @@ Notes:
   satellite's `df` rows. A failed page is retried in smaller pages here too.
   With just one candidate, the worker unlocks the row and disconnects from
   the satellite while the engine delete runs. It then reconnects and deletes
-  the row if it has not changed. If the satellite delete fails or is skipped
-  after the engine delete, the page's `df` rows remain without engine history
-  until a later slice or scan removes them.
+  the row if it has not changed.
+- If the satellite delete fails or is skipped after the engine delete, the
+  page's `df` rows remain without engine history. A later slice or scan
+  removes a row only while its status is still terminal and it is past a
+  retention limit. If the submitting role sets `status` back to `pending` or
+  `running` during the delete, retention never selects that row again, and it
+  keeps counting against the retained quota. Call `df.cancel()` on it. That
+  marks the row `cancelled`, and a later scan removes it.
 - History deletion uses the existing Duroxide pool. The engine delete keeps
   its five-second statement timeout whenever a page has multiple
   candidates, even if only one is ready. With just one candidate, a large
