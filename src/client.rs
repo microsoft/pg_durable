@@ -297,7 +297,7 @@ const GRAPH_LOAD_PREFIX: i64 =
     1 + 4 * execute_function_graph::GRAPH_WAIT_POLLS_PER_EXECUTION as i64;
 
 async fn loaded_signal_graph(
-    pool: &sqlx::PgPool,
+    connection: &mut sqlx::PgConnection,
     schema: &str,
     instance: &str,
     execution: i64,
@@ -332,7 +332,7 @@ async fn loaded_signal_graph(
             .bind(load_function_graph::NAME)
             .bind(load_function_graph::TRANSACTION_AWARE_NAME)
             .bind(end)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *connection)
             .await
             .map_err(|e| format!("Failed to inspect recorded graph: {e}"))?;
         match load {
@@ -356,7 +356,7 @@ async fn loaded_signal_graph(
         .bind(instance)
         .bind(execution)
         .bind(end)
-        .fetch_one(pool)
+        .fetch_one(&mut *connection)
         .await
         .map_err(|e| format!("Failed to inspect graph admission history: {e}"))?;
         if !more {
@@ -384,7 +384,7 @@ fn signal_input(event: &str, root: bool) -> Option<SignalInput> {
 }
 
 async fn recorded_signal_graph(
-    pool: &sqlx::PgPool,
+    connection: &mut sqlx::PgConnection,
     schema: &str,
     instance: &str,
     root: bool,
@@ -400,7 +400,7 @@ async fn recorded_signal_graph(
          WHERE i.instance_id OPERATOR(pg_catalog.=) $1"
     ))
     .bind(instance)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(|e| format!("Failed to inspect signal recipient {instance}: {e}"))?;
     let Some((execution, event)) = current else {
@@ -410,7 +410,7 @@ async fn recorded_signal_graph(
         return Ok((None, None));
     };
     let snapshot = match input.graph {
-        None if root => loaded_signal_graph(pool, schema, instance, execution).await?,
+        None if root => loaded_signal_graph(connection, schema, instance, execution).await?,
         graph => graph,
     };
     Ok((
@@ -440,12 +440,12 @@ fn inherited_signal_scope<'a>(
 }
 
 async fn signal_recipients(
-    pool: &sqlx::PgPool,
+    connection: &mut sqlx::PgConnection,
     schema: &str,
     root_instance_id: &str,
     signal_name: &str,
 ) -> Result<(Vec<SignalRecipient>, bool), String> {
-    let (root_graph, _) = recorded_signal_graph(pool, schema, root_instance_id, true).await?;
+    let (root_graph, _) = recorded_signal_graph(connection, schema, root_instance_id, true).await?;
     let mut recipients = Vec::new();
     let mut consider = |instance: &str, graph: Option<&FunctionGraph>, scope: Option<&str>| {
         if let (Some(graph), Some(scope)) = (graph, scope) {
@@ -504,7 +504,7 @@ async fn signal_recipients(
     .bind(root_instance_id)
     .bind(execute_function_graph::SUBTREE_NAME)
     .bind("1.0.0")
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await
     .map_err(|e| format!("Failed to inspect signal recipients: {e}"))?;
     let mut parents = HashMap::with_capacity(children.len());
@@ -516,7 +516,7 @@ async fn signal_recipients(
         if let Some(scope) = scope {
             consider(instance, root, Some(scope));
         } else {
-            let (graph, scope) = recorded_signal_graph(pool, schema, instance, false).await?;
+            let (graph, scope) = recorded_signal_graph(connection, schema, instance, false).await?;
             consider(instance, graph.as_ref(), scope.as_deref());
         }
     }
@@ -899,8 +899,10 @@ pub enum CancelOutcome {
 /// blocks the worker's own status write.
 const LOCKED_ENQUEUE_TIMEOUT_MS: u64 = 30_000;
 
-/// Replaces the short limits of the check before an enqueue. The enqueue may
-/// have to wait, for example while another session builds an index on the queue.
+/// Sets the enqueue's limits. They replace the short ones of the check before
+/// it, because the enqueue may have to wait, for example while another session
+/// builds an index on the queue. The search for a signal's recipients has the
+/// same limits: it also runs while the caller's row is locked.
 async fn allow_enqueue_wait(connection: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(&format!(
         "SET LOCAL lock_timeout = {LOCKED_ENQUEUE_TIMEOUT_MS};
@@ -1168,8 +1170,21 @@ pub fn raise_external_event(
         rt.block_on(async {
             let pool = backend.provider.pool();
             let schema = backend.control.schema;
-            let (recipients, missed_wait) =
-                signal_recipients(pool, schema, &inst_id, event_name).await?;
+            // The caller's row is locked already, so this wait needs a limit too.
+            let mut lookup = pool
+                .begin()
+                .await
+                .map_err(|e| format!("Failed to begin signal lookup: {e}"))?;
+            let found = async {
+                allow_enqueue_wait(&mut lookup)
+                    .await
+                    .map_err(|e| format!("Failed to limit signal lookup: {e}"))?;
+                signal_recipients(&mut lookup, schema, &inst_id, event_name).await
+            }
+            .await;
+            let ended = lookup.rollback().await;
+            let (recipients, missed_wait) = found?;
+            ended.map_err(|e| format!("Failed to end signal lookup: {e}"))?;
             let accepted = enqueue_signal(
                 pool,
                 schema,
@@ -1309,7 +1324,7 @@ mod tests {
                              THEN event_data END AS event_data
                  FROM signal_tree_test.events;",
             ).execute(pool).await.unwrap();
-            let (routes, missed_wait) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            let (routes, missed_wait) = signal_recipients(&mut *pool.acquire().await.unwrap(), SCHEMA, &ids[0], "go").await.unwrap();
             assert!(!missed_wait);
             let reads: i64 = sqlx::query_scalar("SELECT last_value FROM signal_tree_test.reads")
                 .fetch_one(pool).await.unwrap();
@@ -1327,16 +1342,16 @@ mod tests {
             sqlx::query("UPDATE signal_tree_test.instances SET orchestration_version = '2.0.0'
                          WHERE instance_id = $1")
                 .bind(&ids[64]).execute(pool).await.unwrap();
-            let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            let (routes, _) = signal_recipients(&mut *pool.acquire().await.unwrap(), SCHEMA, &ids[0], "go").await.unwrap();
             assert_eq!(routes.len(), 32);
             let reads: i64 = sqlx::query_scalar("SELECT last_value FROM signal_tree_test.reads")
                 .fetch_one(pool).await.unwrap();
             assert_eq!(reads, 3, "second send should read only the root and the unfamiliar child");
-            let (routes, missed_wait) = signal_recipients(pool, SCHEMA, &ids[0], "unused").await.unwrap();
+            let (routes, missed_wait) = signal_recipients(&mut *pool.acquire().await.unwrap(), SCHEMA, &ids[0], "unused").await.unwrap();
             assert!(routes.is_empty() && !missed_wait);
             sqlx::query("DELETE FROM signal_tree_test.events WHERE instance_id = $1")
                 .bind(&ids[64]).execute(pool).await.unwrap();
-            let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            let (routes, _) = signal_recipients(&mut *pool.acquire().await.unwrap(), SCHEMA, &ids[0], "go").await.unwrap();
             assert!(routes.iter().any(|r| r.instance == ids[64] && r.delivery.is_none()));
 
             // Neither a backlog of future timers nor a signal named
@@ -1353,7 +1368,7 @@ mod tests {
                 instance: ids[1].clone(), name: "CancelInstance".into(), data: "{}".into(),
             }).unwrap())
             .execute(pool).await.unwrap();
-            let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            let (routes, _) = signal_recipients(&mut *pool.acquire().await.unwrap(), SCHEMA, &ids[0], "go").await.unwrap();
             assert!(routes.iter().any(|r| r.instance == ids[63]));
 
             // A delayed cancellation still excludes the entire subtree,
@@ -1367,7 +1382,7 @@ mod tests {
                 instance: ids[1].clone(), reason: "lost race".into(),
             }).unwrap().replace("CancelInstance", r"Cancel\u0049nstance"))
             .execute(pool).await.unwrap();
-            let (routes, _) = signal_recipients(pool, SCHEMA, &ids[0], "go").await.unwrap();
+            let (routes, _) = signal_recipients(&mut *pool.acquire().await.unwrap(), SCHEMA, &ids[0], "go").await.unwrap();
             assert_eq!(routes.len(), 16);
             assert!(routes.iter().all(|r| r.instance.starts_with(&ids[2])));
 
@@ -1380,7 +1395,7 @@ mod tests {
                    AND e.event_id <> other.event_id",
             )
             .bind(&ids[0]).bind(GRAPH_LOAD_PREFIX + 1).execute(pool).await.unwrap();
-            let (loaded, _) = recorded_signal_graph(pool, SCHEMA, &ids[0], true).await.unwrap();
+            let (loaded, _) = recorded_signal_graph(&mut *pool.acquire().await.unwrap(), SCHEMA, &ids[0], true).await.unwrap();
             assert_eq!(loaded.unwrap().signal_delivery, SignalDelivery::Queued);
             sqlx::query("DROP SCHEMA signal_tree_test CASCADE")
                 .execute(&mut caller).await.unwrap();
