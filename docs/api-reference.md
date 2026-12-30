@@ -615,15 +615,16 @@ Both locks last until the calling transaction ends.
 
 If the instance is already terminal locally, the call returns
 `Instance <id> is already <status>` without changing the outcome. If the
-engine completed successfully but the row still says `pending` or `running`,
-the call restores `completed` and returns `Instance <id> had already completed`.
+workflow completed or failed in the engine but the row still says `pending` or
+`running`, the call restores that status and returns
+`Instance <id> had already completed` or `Instance <id> had already failed`.
 After the schema upgrade, a missing `completed_at` is set to the repair time;
 an existing timestamp is preserved.
 
 Queued starts can be cancelled before first dispatch. If the local row is
-still active but the engine execution has failed, or both the engine instance
-and its queue entry are gone, `df.cancel()` marks the row `cancelled` without
-sending a request.
+still active but the engine has already cancelled the workflow, or both the
+engine instance and its queue entry are gone, `df.cancel()` marks the row
+`cancelled` without sending a request.
 This lets a caller retry a cancellation after rolling back its local update.
 The engine lookup has short server-side deadlines. If another session has
 locked the engine's queue table, `df.cancel()` waits up to 30 seconds, then
@@ -691,7 +692,7 @@ The two overloads have non-overlapping arities (basic matches 0–2 arguments, p
 
 **Paginated overload columns:** the six above plus `created_at`, `completed_at`, `next_cursor`.
 
-- `created_at` / `completed_at` record submission and termination, including failure and cancellation. A completion repaired without a timestamp records the time of the repair. Older instances, and cancellations or repairs before the extension schema is upgraded, may have `NULL` in `completed_at`.
+- `created_at` / `completed_at` record submission and termination, including failure and cancellation. A finished workflow repaired without a timestamp records the time of the repair. Older instances, and cancellations or repairs before the extension schema is upgraded, may have `NULL` in `completed_at`.
 - Rows are ordered `created_at DESC, id ASC` (deterministic, served by the `(created_at DESC, id)` indexes on `df.instances`).
 - `next_cursor` is the token to fetch the page *after* this one. It is the same value on every row of a page and `NULL` on the final page.
 
@@ -708,10 +709,11 @@ SELECT * FROM df.list_instances(NULL, 50, NULL, '323032362d...');
 ```
 
 Both overloads return `NULL` for `function_name`, `execution_count`, and
-`output` before first dispatch. If the monitoring connection or the engine
-metadata query fails, PostgreSQL emits a warning and returns these fields
-as `NULL` for the whole page, including completed instances. Missing engine
-metadata does not affect the cursor.
+`output` before first dispatch. If a satellite cannot resolve the control
+store, or the monitoring connection or the engine metadata query fails,
+PostgreSQL emits a warning and returns these fields as `NULL` for the whole
+page, including completed instances. Missing engine metadata does not affect
+the cursor.
 Pass `next_cursor` back verbatim: a malformed `after_cursor` raises an error.
 
 ---
