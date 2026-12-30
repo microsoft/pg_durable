@@ -152,6 +152,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 - **Node status (#456):** A late `running` update can no longer reopen a
   completed or failed node and erase its result for the same execution.
   This requires execution stamps, available on schemas from 0.2.4 onward.
+- **`df.explain()` (#456):** Very long labels such as signal names no longer
+  cause a formatting error. The tree keeps the full label and omits trailing
+  padding when a line is too wide to align.
 
 ### Security
 
