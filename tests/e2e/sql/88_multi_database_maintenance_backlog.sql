@@ -5,6 +5,37 @@ DO $$ BEGIN
         RAISE EXCEPTION 'TEST SETUP ERROR: requires maintenance-backlog phase';
     END IF;
 END $$;
+-- Age two control workflows past the window. Only the one with a genuinely
+-- old completion should disappear in the next maintenance pass.
+CREATE TEMP TABLE _e88_history AS
+    SELECT df.start('SELECT 1', 'e88-repair') AS repaired, df.start('SELECT 2', 'e88-old') AS expired;
+DO $$
+DECLARE pair record; finished boolean; repair_start timestamptz;
+BEGIN
+    SELECT * INTO STRICT pair FROM _e88_history;
+    FOR attempt IN 1..300 LOOP
+        EXECUTE format('SELECT count(*) = 2 FROM %1$I.instances i JOIN %1$I.executions e
+            ON e.instance_id=i.instance_id AND e.execution_id=i.current_execution_id
+            WHERE i.instance_id IN ($1,$2) AND e.status=''Completed''', df.duroxide_schema())
+            INTO finished USING pair.repaired, pair.expired;
+        EXIT WHEN finished;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT finished THEN RAISE EXCEPTION 'TEST FAILED: control workflows did not complete'; END IF;
+    UPDATE df.instances SET created_at=now()-interval '31 days', completed_at=now()-interval '31 days'
+        WHERE id=pair.expired;
+    UPDATE df.instances SET created_at=now()-interval '31 days', status='running', completed_at=NULL
+        WHERE id=pair.repaired;
+    IF NOT EXISTS (SELECT FROM df.instances WHERE id=pair.repaired AND completed_at IS NULL) THEN
+        RAISE EXCEPTION 'TEST FAILED: expected an undated active instance';
+    END IF;
+    repair_start := clock_timestamp();
+    PERFORM df.cancel(pair.repaired);
+    IF NOT EXISTS (SELECT FROM df.instances WHERE id=pair.repaired
+                   AND status='completed' AND completed_at >= repair_start) THEN
+        RAISE EXCEPTION 'TEST FAILED: completion was not stamped at repair time';
+    END IF;
+END $$;
 DROP DATABASE IF EXISTS _e88_busy WITH (FORCE);
 DROP DATABASE IF EXISTS _e88_peer WITH (FORCE);
 DROP DATABASE IF EXISTS _e88_unavailable WITH (FORCE);
@@ -107,6 +138,10 @@ BEGIN
         RAISE EXCEPTION 'TEST FAILED: pages or peer waited for the next 60-second maintenance interval: %',
             (SELECT row_to_json(p) FROM _e88_progress p);
     END IF;
+    IF EXISTS (SELECT FROM _e88_history WHERE df.status(expired) IS NOT NULL
+               OR df.status(repaired) IS DISTINCT FROM 'completed') THEN
+        RAISE EXCEPTION 'TEST FAILED: retention did not distinguish old and repaired completions';
+    END IF;
     IF (SELECT first_attempt FROM _e88_progress) IS NULL THEN
         RAISE EXCEPTION 'TEST FAILED: persistent retirement failure was not exercised';
     END IF;
@@ -160,5 +195,5 @@ BEGIN
         PERFORM pg_sleep(0.1);
     END LOOP;
 END $$;
-DROP TABLE _e88_origins,_e88_progress;
+DROP TABLE _e88_origins,_e88_progress,_e88_history;
 SELECT 'TEST PASSED: maintenance pages continue promptly, peers progress, and removed registrations expire' AS result;

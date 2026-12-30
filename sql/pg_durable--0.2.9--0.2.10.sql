@@ -17,7 +17,7 @@ $fn$;
 REVOKE EXECUTE ON FUNCTION df._stamp_completed_at() FROM PUBLIC;
 CREATE TRIGGER df_stamp_completed_at
 BEFORE UPDATE OF status ON df.instances
-FOR EACH ROW WHEN (NEW.status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'cancelled'])
+FOR EACH ROW WHEN (NEW.status OPERATOR(pg_catalog.=) ANY (ARRAY['completed', 'failed', 'cancelled'])
     AND NEW.completed_at IS NULL
     AND (OLD.status IS NULL OR OLD.status OPERATOR(pg_catalog.=) ANY (ARRAY['pending', 'running'])))
 EXECUTE FUNCTION df._stamp_completed_at();

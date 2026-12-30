@@ -650,19 +650,183 @@ pub fn start_in_new_transaction(
     })
 }
 
-/// Cancel a durable function.
-pub fn cancel_durable_function(instance_id: &str, reason: &str) -> Result<(), String> {
+/// SQL for the event that ended a failed execution, even if an earlier event
+/// is unreadable. The arguments are SQL expressions.
+pub(crate) fn failure_event_sql(schema: &str, instance: &str, execution: &str) -> String {
+    format!(
+        "SELECT h.event_data FROM {schema}.history h
+         WHERE h.instance_id OPERATOR(pg_catalog.=) {instance}
+           AND h.execution_id OPERATOR(pg_catalog.=) {execution}
+           AND h.event_data OPERATOR(pg_catalog.~)
+               '\"type\"[[:space:]]*:[[:space:]]*\"OrchestrationFailed\"'
+         ORDER BY h.event_id DESC LIMIT 1"
+    )
+}
+
+/// The df status for that event, or None if it is unreadable. The engine
+/// stores a cancellation as Failed too. Only this event tells them apart.
+pub(crate) fn failure_status(event: &str) -> Option<&'static str> {
+    use duroxide::{AppErrorKind, ErrorDetails, EventKind};
+
+    match serde_json::from_str(event).ok()? {
+        EventKind::OrchestrationFailed {
+            details:
+                ErrorDetails::Application {
+                    kind: AppErrorKind::Cancelled { .. },
+                    ..
+                },
+        } => Some("cancelled"),
+        EventKind::OrchestrationFailed { .. } => Some("failed"),
+        _ => None,
+    }
+}
+
+pub enum CancelOutcome {
+    AlreadyTerminal(String),
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// How long (in milliseconds) a cancellation waits for the engine's queue
+/// before it fails without cancelling anything.
+///
+/// The caller's status row stays locked meanwhile, which blocks the worker's
+/// own status write. If the session that locked the queue needs that row too,
+/// PostgreSQL cannot see the deadlock, for the reason given at
+/// NEW_TRANSACTION_START_STATEMENT_TIMEOUT_MS.
+const CANCEL_ENQUEUE_TIMEOUT_MS: u64 = 30_000;
+
+/// Returns the current execution's status, whether any work is queued and
+/// whether the engine has the instance. The first dispatch replaces queued work
+/// with engine state, so read them in one snapshot. Locks a materialized
+/// execution against its final acknowledgement until the transaction ends.
+/// Leaves the enqueue's longer limits in place.
+async fn lock_engine_state(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    instance: &str,
+) -> Result<(Option<String>, bool, bool), sqlx::Error> {
+    crate::origin::configure_metadata_transaction(connection).await?;
+    let state = sqlx::query_as(&format!(
+        "SELECT
+         (SELECT e.status
+          FROM {schema}.instances i JOIN {schema}.executions e
+            ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
+           AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+          WHERE i.instance_id OPERATOR(pg_catalog.=) $1
+          FOR UPDATE OF i, e),
+         EXISTS (SELECT FROM {schema}.orchestrator_queue q
+                 WHERE q.instance_id OPERATOR(pg_catalog.=) $1),
+         EXISTS (SELECT FROM {schema}.instances i
+                 WHERE i.instance_id OPERATOR(pg_catalog.=) $1)"
+    ))
+    .bind(instance)
+    .fetch_one(&mut *connection)
+    .await?;
+    // The check must be quick, but the enqueue may have to wait, for example
+    // while another session reindexes the queue.
+    sqlx::raw_sql(&format!(
+        "SET LOCAL lock_timeout = {CANCEL_ENQUEUE_TIMEOUT_MS};
+         SET LOCAL statement_timeout = {CANCEL_ENQUEUE_TIMEOUT_MS}"
+    ))
+    .execute(connection)
+    .await?;
+    Ok(state)
+}
+
+/// Tells a cancelled execution from one that failed. Unless the event that ended
+/// it shows a cancellation, trust the engine's Failed status.
+async fn failed_outcome(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    instance: &str,
+) -> Result<CancelOutcome, sqlx::Error> {
+    // Nothing is left to enqueue, so return to the check's short limits.
+    crate::origin::configure_metadata_transaction(connection).await?;
+    let event: Option<String> = sqlx::query_scalar(&format!(
+        "SELECT ({}) FROM {schema}.instances i WHERE i.instance_id OPERATOR(pg_catalog.=) $1",
+        failure_event_sql(schema, "i.instance_id", "i.current_execution_id")
+    ))
+    .bind(instance)
+    .fetch_one(connection)
+    .await?;
+    Ok(match event.as_deref().and_then(failure_status) {
+        Some("cancelled") => CancelOutcome::Cancelled,
+        _ => CancelOutcome::Failed,
+    })
+}
+
+/// Prepare the client before locking the local row. A terminal status
+/// observed under that lock wins even if the row was active at first.
+pub fn cancel_durable_function(
+    instance_id: &str,
+    reason: &str,
+    lock_and_check: impl FnOnce() -> Option<String>,
+) -> Result<CancelOutcome, String> {
     let inst_id = crate::origin::backend_engine_id(instance_id)?;
-    let rsn = reason.to_string();
+    let work_item = serde_json::to_string(&WorkItem::CancelInstance {
+        instance: inst_id.clone(),
+        reason: reason.to_string(),
+    })
+    .map_err(|e| format!("Cannot serialize cancellation: {e}"))?;
 
     with_backend_client(|backend, rt| {
+        if let Some(status) = lock_and_check() {
+            return Ok(CancelOutcome::AlreadyTerminal(status));
+        }
         rt.block_on(async {
-            backend
-                .client
-                .cancel_instance(&inst_id, &rsn)
+            let schema = backend.control.schema;
+            // Limit only the wait for a connection. SQLx cannot roll back a
+            // `BEGIN` dropped before its reply, so the connection would return
+            // to the pool with a transaction open.
+            let mut connection =
+                tokio::time::timeout(CONTROL_LOOKUP_TIMEOUT, backend.provider.pool().acquire())
+                    .await
+                    .map_err(|_| "Cancellation connection timed out".to_string())?
+                    .map_err(|e| format!("Cannot start cancellation: {e}"))?;
+            let mut tx = connection
+                .begin()
                 .await
-                .map_err(|e| format!("Failed to cancel durable function: {e:?}"))?;
-            Ok(())
+                .map_err(|e| format!("Cannot start cancellation: {e}"))?;
+            let result = async {
+                let (status, queued, known) = lock_engine_state(&mut tx, schema, &inst_id).await?;
+                match status.as_deref() {
+                    Some("Completed") => return Ok(CancelOutcome::Completed),
+                    // An earlier cancellation can commit in the engine while
+                    // the local transaction rolls back.
+                    Some("Failed") => return failed_outcome(&mut tx, schema, &inst_id).await,
+                    // Only the stale local row is left to cancel.
+                    None if !queued && !known => return Ok(CancelOutcome::Cancelled),
+                    None if !queued => return Err(sqlx::Error::RowNotFound),
+                    _ => {}
+                }
+                // Same provider call as Client::cancel_instance, in the locking transaction.
+                sqlx::query(&format!(
+                    "SELECT {schema}.enqueue_orchestrator_work(
+                         $1, $2, pg_catalog.clock_timestamp(), NULL, NULL, NULL)"
+                ))
+                .bind(&inst_id)
+                .bind(&work_item)
+                .execute(&mut *tx)
+                .await?;
+                Ok::<_, sqlx::Error>(CancelOutcome::Cancelled)
+            }
+            .await;
+            match result {
+                Ok(outcome) => {
+                    tx.commit()
+                        .await
+                        .map_err(|e| format!("Cannot commit cancellation: {e}"))?;
+                    Ok(outcome)
+                }
+                Err(error) => {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("{error}; cancellation rollback failed: {e}"))?;
+                    Err(error.to_string())
+                }
+            }
         })
     })
 }
@@ -877,6 +1041,57 @@ mod tests {
             sqlx::query("DROP SCHEMA quota_reservation_test CASCADE").execute(&mut caller).await.unwrap();
             pool.close().await;
             caller.close().await.unwrap();
+        });
+    }
+
+    #[pg_test]
+    fn cancellation_can_wait_longer_after_the_engine_check() {
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let database = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        get_client_runtime().block_on(async {
+            let mut connection = crate::origin::metadata_test_connection(&admin, &database).await;
+            let mut tx = connection.begin().await.unwrap();
+            // The rollback below removes this schema.
+            sqlx::raw_sql(
+                "CREATE SCHEMA cancel_check_test;
+                 CREATE TABLE cancel_check_test.instances AS
+                     SELECT 'a' AS instance_id, 1 AS current_execution_id;
+                 CREATE TABLE cancel_check_test.executions AS
+                     SELECT 'a' AS instance_id, 1 AS execution_id, 'Running' AS status;
+                 CREATE TABLE cancel_check_test.orchestrator_queue (instance_id text);",
+            )
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            let state = lock_engine_state(&mut tx, "cancel_check_test", "a")
+                .await
+                .unwrap();
+            assert_eq!(state, (Some("Running".into()), false, true));
+            let limits: (String, String) = sqlx::query_as(
+                "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(limits, ("30s".into(), "30s".into()));
+
+            // Only a readable event can show a cancellation.
+            sqlx::raw_sql(
+                r#"CREATE TABLE cancel_check_test.history AS
+                       SELECT 'a' AS instance_id, 1 AS execution_id, 1 AS event_id,
+                              '{"type":"OrchestrationFailed","details":"unknown"}' AS event_data;"#,
+            )
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            let outcome = failed_outcome(&mut tx, "cancel_check_test", "a").await;
+            assert!(matches!(outcome.unwrap(), CancelOutcome::Failed));
+            tx.rollback().await.unwrap();
+            connection.close().await.unwrap();
         });
     }
 }
