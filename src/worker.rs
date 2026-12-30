@@ -3207,8 +3207,10 @@ mod tests {
                  INSERT INTO pruning_deadlines.history(instance_id,execution_id,event_id,event_type,event_data,created_at)
                  SELECT instance_id,execution_id,1,'Event','{}',now() FROM pruning_deadlines.executions;"
             ).execute(store.pool()).await.unwrap();
+            // Leave the backend's only provider connection available for the liveness probes.
+            let mut lock_connection = sqlx::PgConnection::connect(url.as_str()).await.unwrap();
             for (id, table) in [("a", "history"), ("b", "history"), ("a", "instances"), ("b", "instances")] {
-                let mut blocker = store.pool().begin().await.unwrap();
+                let mut blocker = lock_connection.begin().await.unwrap();
                 let lock_sql = if table == "history" {
                     "SELECT 1 FROM pruning_deadlines.history WHERE instance_id=$1 AND execution_id=1 FOR UPDATE"
                 } else {
@@ -3271,7 +3273,7 @@ mod tests {
             let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pruning_deadlines.history")
                 .fetch_one(store.pool()).await.unwrap();
             assert_eq!(count, 2, "only current history survives successful retry");
-            let mut blocker = store.pool().begin().await.unwrap();
+            let mut blocker = lock_connection.begin().await.unwrap();
             sqlx::query("SELECT 1 FROM pruning_deadlines.instances ORDER BY instance_id FOR NO KEY UPDATE")
                 .fetch_all(&mut *blocker).await.unwrap();
             cursor = (String::new(), 0);
@@ -3280,6 +3282,7 @@ mod tests {
                 .await.unwrap().expect("protected generations must not wait for instance locks"));
             assert_eq!(cursor, ("b".to_string(), 2), "protected keys must still advance the cursor");
             blocker.rollback().await.unwrap();
+            lock_connection.close().await.unwrap();
             maintenance.close().await;
             sqlx::query("DROP SCHEMA pruning_deadlines CASCADE").execute(store.pool()).await.unwrap();
             store.pool().close().await;
