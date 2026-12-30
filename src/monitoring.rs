@@ -150,20 +150,22 @@ fn enforce_list_instances_limit(limit_count: i32) {
 /// `current_execution_id`, and `output` OUT columns; if duroxide-pg renames them
 /// this query must follow (grep the duroxide-pg migrations for "get_instance_info").
 /// LATERAL drops ids the function returns no row for. The listing still emits
-/// those local rows, with NULLs for the missing engine fields.
+/// those local rows, with NULLs for the missing engine fields. It does the same
+/// for the whole page if this lookup fails, for example because a satellite
+/// cannot resolve the control schema.
 ///
-/// `provider_schema` is a trusted config value (see backend_duroxide_schema), so
-/// format! interpolation of the schema name is safe; ids are bound as a text[]
-/// parameter and expanded with unnest. The id set is the caller's already
-/// RLS-filtered ids, so no cross-user data can leak.
-fn fetch_instance_info_map(
-    ids: &[String],
-    pg_conn_str: &str,
-    provider_schema: &str,
-) -> HashMap<String, (String, i64, Option<String>)> {
+/// The schema name is a trusted config value (see backend_duroxide_schema), so
+/// format! interpolation is safe; ids are bound as a text[] parameter and
+/// expanded with unnest. The id set is the caller's already RLS-filtered ids,
+/// so no cross-user data can leak.
+fn fetch_instance_info_map(ids: &[String]) -> HashMap<String, (String, i64, Option<String>)> {
     if ids.is_empty() {
         return HashMap::new();
     }
+    let Some(provider_schema) = monitoring_provider_schema("df.list_instances") else {
+        return HashMap::new();
+    };
+    let pg_conn_str = postgres_connection_string();
     let origin = crate::origin::backend_origin().unwrap_or_else(|e| pgrx::error!("{e}"));
     let engine_ids: Vec<String> = ids
         .iter()
@@ -181,7 +183,7 @@ fn fetch_instance_info_map(
         use sqlx::postgres::PgPoolOptions;
 
         let monitoring_conn_str =
-            connection_url_with_application_name(pg_conn_str, BACKEND_MONITORING_APPLICATION_NAME);
+            connection_url_with_application_name(&pg_conn_str, BACKEND_MONITORING_APPLICATION_NAME);
         let pool = match PgPoolOptions::new()
             .max_connections(1)
             .connect(&monitoring_conn_str)
@@ -352,11 +354,7 @@ pub fn list_instances(
     }
 
     let ids: Vec<String> = user_instances.iter().map(|(id, _, _)| id.clone()).collect();
-    let pg_conn_str = postgres_connection_string();
-    let Some(provider_schema) = monitoring_provider_schema("df.list_instances") else {
-        return TableIterator::new(vec![]);
-    };
-    let mut info_by_id = fetch_instance_info_map(&ids, &pg_conn_str, provider_schema);
+    let mut info_by_id = fetch_instance_info_map(&ids);
 
     let results = user_instances
         .into_iter()
@@ -569,11 +567,7 @@ pub fn list_instances_paged(
     // fetch_instance_info_map). The id set is the already RLS-filtered ids above,
     // and status is taken from df.instances so all monitoring APIs agree on it.
     let ids: Vec<String> = user_instances.iter().map(|(id, ..)| id.clone()).collect();
-    let pg_conn_str = postgres_connection_string();
-    let Some(provider_schema) = monitoring_provider_schema("df.list_instances") else {
-        return TableIterator::new(vec![]);
-    };
-    let mut info_by_id = fetch_instance_info_map(&ids, &pg_conn_str, provider_schema);
+    let mut info_by_id = fetch_instance_info_map(&ids);
 
     let results = user_instances.into_iter().map(
         move |(id, label, df_status, created_at, completed_at, _cursor_ts)| {
