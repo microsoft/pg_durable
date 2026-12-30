@@ -180,7 +180,9 @@ pub fn unsetvar(name: &str) -> String {
         pgrx::error!("df.unsetvar() cannot be called inside a workflow - manage variables before starting the workflow");
     }
 
-    let sql = if owner_scoped_vars_enabled() {
+    let sql = if use_variable_removal_rule() {
+        "INSERT INTO df._variable_removals (name) VALUES ($1)"
+    } else if owner_scoped_vars_enabled() {
         "DELETE FROM df.vars WHERE name OPERATOR(pg_catalog.=) $1
          AND owner OPERATOR(pg_catalog.=) pg_catalog.quote_ident(current_user)::pg_catalog.regrole"
     } else {
@@ -201,7 +203,9 @@ pub fn clearvars() -> String {
         pgrx::error!("df.clearvars() cannot be called inside a workflow - manage variables before starting the workflow");
     }
 
-    let sql = if owner_scoped_vars_enabled() {
+    let sql = if use_variable_removal_rule() {
+        "INSERT INTO df._variable_removals (name) VALUES (NULL)"
+    } else if owner_scoped_vars_enabled() {
         "DELETE FROM df.vars WHERE owner OPERATOR(pg_catalog.=) pg_catalog.quote_ident(current_user)::pg_catalog.regrole"
     } else {
         "DELETE FROM df.vars"
@@ -212,6 +216,17 @@ pub fn clearvars() -> String {
     }
     mark_non_future_helper_call("df.clearvars");
     "OK".to_string()
+}
+
+// Older installations and existing grants use direct DELETE. The new view is
+// only needed for roles granted the narrower privileges.
+fn use_variable_removal_rule() -> bool {
+    Spi::get_one::<bool>(
+        "SELECT pg_catalog.to_regclass('df._variable_removals') IS NOT NULL
+                AND NOT pg_catalog.has_table_privilege(CURRENT_USER, 'df.vars', 'DELETE')",
+    )
+    .unwrap_or_else(|error| pgrx::error!("Failed to check variable privileges: {error}"))
+    .unwrap_or_else(|| pgrx::error!("Variable privileges unavailable"))
 }
 
 // ============================================================================
