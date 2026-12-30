@@ -2324,6 +2324,13 @@ mod tests {
     }
 
     #[pg_test]
+    fn test_explain_preserves_multibyte_sql() {
+        let query = format!("SELECT '{}'", "🚀".repeat(13));
+        let result = crate::explain::explain(&query);
+        assert!(result.contains(&format!("SELECT '{}...", "🚀".repeat(9))));
+    }
+
+    #[pg_test]
     fn test_explain_expression_sequence() {
         // Dry-run explain of a sequence
         let result = crate::explain::explain("df.sql('SELECT 1') ~> df.sql('SELECT 2')");
