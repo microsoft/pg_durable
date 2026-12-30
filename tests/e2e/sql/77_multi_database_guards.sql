@@ -182,13 +182,21 @@ SELECT pg_temp.e74_completed('replacement');
 SELECT pg_temp.e74_drain();
 
 -- Keep the bounded readiness lookup regression from the original guard test.
-CREATE TEMP TABLE _e74_monitoring(connection text, query text);
+-- Without the control schema, listings still return their local rows and cursor.
+SELECT pg_temp.e74_start('second-page', 8);
+SELECT pg_temp.e74_completed('second-page');
+SELECT pg_temp.e74_drain();
+CREATE TEMP TABLE _e74_monitoring(connection text, query text, unresolved text, recovered text);
 INSERT INTO _e74_monitoring VALUES
     ('e74submit', format('SELECT count(*)::text FROM df.instance_info(%L)',
-        (SELECT id FROM _e74_cases WHERE label = 'replacement'))),
-    ('e74submit', 'SELECT count(*)::text FROM df.list_instances(NULL, 100)'),
-    ('e74submit', 'SELECT count(*)::text FROM df.list_instances(NULL, 100, NULL, NULL)'),
-    ('e74admin', 'SELECT count(*)::text FROM df.metrics()');
+        (SELECT id FROM _e74_cases WHERE label = 'replacement')), '0', '1'),
+    ('e74submit', $sql$SELECT format('%s rows, %s engine fields', count(*),
+            sum(num_nonnulls(function_name, execution_count, output)))
+        FROM df.list_instances(NULL, 100)$sql$, '2 rows, 0 engine fields', '2 rows, 6 engine fields'),
+    ('e74submit', $sql$SELECT format('%s rows, %s engine fields, %s cursors', count(*),
+            sum(num_nonnulls(function_name, execution_count, output)), count(next_cursor))
+        FROM df.list_instances(NULL, 1, NULL)$sql$, '1 rows, 0 engine fields, 1 cursors', '1 rows, 3 engine fields, 1 cursors'),
+    ('e74admin', 'SELECT count(*)::text FROM df.metrics()', '0', '1');
 SELECT dblink_exec('e74ready', format('BEGIN; LOCK TABLE %I._worker_ready IN ACCESS EXCLUSIVE MODE',
     df.duroxide_schema()));
 DO $$
@@ -204,8 +212,8 @@ BEGIN
         PERFORM pg_temp.e74_wait(format('SELECT dblink_is_busy(%L) = 0', item.connection),
             'monitoring lookup has bounded fallback', 4);
         SELECT remote.value INTO STRICT result FROM dblink_get_result(item.connection) AS remote(value text);
-        IF result IS DISTINCT FROM '0' OR dblink_error_message(item.connection) <> 'OK' THEN
-            RAISE EXCEPTION 'TEST FAILED: monitoring must return empty without an SQL error: %', item.query;
+        IF result IS DISTINCT FROM item.unresolved OR dblink_error_message(item.connection) <> 'OK' THEN
+            RAISE EXCEPTION 'TEST FAILED: monitoring returned % without the control schema: %', result, item.query;
         END IF;
         PERFORM value FROM dblink_get_result(item.connection) AS remote(value text);
     END LOOP;
@@ -232,8 +240,8 @@ DECLARE item record; result text;
 BEGIN
     FOR item IN SELECT * FROM _e74_monitoring LOOP
         SELECT remote.value INTO STRICT result FROM dblink(item.connection, item.query) AS remote(value text);
-        IF result::int < 1 THEN
-            RAISE EXCEPTION 'TEST FAILED: monitoring did not recover on the same satellite backend: %', item.query;
+        IF result IS DISTINCT FROM item.recovered THEN
+            RAISE EXCEPTION 'TEST FAILED: monitoring returned % after recovery on the same satellite backend: %', result, item.query;
         END IF;
     END LOOP;
 END $$;
@@ -242,7 +250,7 @@ SELECT pg_temp.e74_completed('after-readiness');
 SELECT pg_temp.e74_drain();
 DO $$
 BEGIN
-    IF (SELECT count(*) FROM public.e74_effects) <> 7
+    IF (SELECT count(*) FROM public.e74_effects) <> 8
         OR EXISTS (SELECT 1 FROM public.e74_effects WHERE role_name <> 'df_e2e_user')
         OR (SELECT epoch_id FROM _e74_epoch) IS DISTINCT FROM (SELECT epoch_id FROM df._worker_epoch) THEN
         RAISE EXCEPTION 'TEST FAILED: missing/incorrect effects or control epoch changed';
