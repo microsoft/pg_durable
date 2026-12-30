@@ -126,6 +126,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   provider's connection attempts, or 5 seconds for each of the worker's own
   queries, before the server finished stopping. The worker now abandons that
   work as soon as shutdown is requested.
+- **Node status (#456):** A late `running` update can no longer reopen a
+  completed or failed node and erase its result for the same execution.
+  This requires execution stamps, available on schemas from 0.2.4 onward.
 
 ### Security
 
