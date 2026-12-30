@@ -8,6 +8,12 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 
 ### Added
 
+- **Step delivery (#456):** [Durability](USER_GUIDE.md#durability) explains
+  why SQL and HTTP steps can run more than once even though pg_durable does
+  not automatically retry reported failures. It includes an example of
+  making writes idempotent.
+- **Workflow visibility (#456):** The guide explains when a start becomes
+  visible and when to call [`df.await_instance()`](USER_GUIDE.md#waiting-for-completion).
 - **Heartbeat interval (#444):** `pg_durable.heartbeat_interval` sets how often,
   in seconds, the background worker updates `df._worker_epoch.last_seen_at` and
   checks for `CREATE EXTENSION` and `DROP EXTENSION`. The default of `5` keeps

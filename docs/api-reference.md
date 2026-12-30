@@ -511,7 +511,8 @@ IDs are internally namespaced; callers continue to pass the short local ID.
 
 ### df.start(fut [, label] [, database] [, transaction_mode])
 
-Starts a durable function.
+Queues a durable function and returns a local instance ID. The engine
+registers the instance on first dispatch, not when the start is queued.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
@@ -564,6 +565,12 @@ ROLLBACK;  -- the employees insert is undone; the durable function still runs
 ```
 
 An unrecognised value raises an error rather than falling back to the default.
+
+**Visibility:** In `REPEATABLE READ` or `SERIALIZABLE`, the caller's snapshot
+predates the commit of a `'new'` start. The caller receives the ID but cannot
+see that instance until it ends the transaction. For either mode, wait for
+completion with `df.await_instance()` in a separate `READ COMMITTED`
+transaction after the start commits. See [Waiting for Completion](../USER_GUIDE.md#waiting-for-completion).
 
 > **Note:** under `'new'` the separate session sees only *committed* rows, so
 > the captured `df.vars` snapshot excludes variables set earlier in the caller's

@@ -32,8 +32,8 @@
 -- =============================================================================
 -- This version chains the blocker detection, remediation, and vacuum steps
 -- into a durable function graph using pg_durable's ~> (sequence) and ?>
--- (conditional) operators. If the workflow fails mid-way, duroxide will
--- resume from the last completed step on retry.
+-- (conditional) operators. After a restart, pg_durable reuses recorded results.
+-- A failed step stops this workflow without an automatic retry.
 -- =============================================================================
 
 -- Results table to capture blocker diagnostics
