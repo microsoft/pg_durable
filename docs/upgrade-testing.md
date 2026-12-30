@@ -377,10 +377,10 @@ what the upgrade script handles, and any backward compatibility considerations.
 The worker records `completed_at` on failure using the existing column and
 worker privileges, including on older schemas (B1). Fresh installs and the
 upgrade script add a `BEFORE UPDATE` trigger on `df.instances` that stamps
-active rows changing to `cancelled` or `completed` only if `completed_at`
-is still `NULL`. A status-only repair therefore records the repair time,
-while the worker's own timestamp is preserved. The trigger modifies `NEW`
-as the caller, without granting direct access to the timestamp or bypassing
+active rows changing to `completed`, `failed` or `cancelled` only if
+`completed_at` is still `NULL`. A status-only repair therefore records the
+repair time, while the worker's own timestamp is preserved. The trigger
+modifies `NEW` as the caller, without granting direct access to the timestamp or bypassing
 RLS. The binary does not call the trigger function or need to detect its
 presence. Status-only updates do not set timestamps until
 `ALTER EXTENSION pg_durable UPDATE`.
