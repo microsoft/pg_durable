@@ -1983,10 +1983,11 @@ Cancellation cascades from the parent instance to active loop children. A loop c
 `df.cancel()` waits for a concurrent status write before deciding whether to
 send the request. If the instance is already `completed`, `failed` or
 `cancelled`, the call reports that status and leaves it unchanged. If the
-engine finished successfully but the instance still looks active, the call
-restores `completed` and returns `Instance <id> had already completed`.
+workflow completed or failed in the engine but the instance still looks active,
+the call restores that status and returns `Instance <id> had already completed`
+or `Instance <id> had already failed`.
 If `completed_at` was missing, retention starts at the time of the repair,
-not the original completion. Existing installations need
+not when the workflow ended. Existing installations need
 `ALTER EXTENSION pg_durable UPDATE` to record this timestamp.
 If a cancellation reaches the engine but your transaction rolls back,
 retrying can repair the local status. A failed request raises an SQL error
@@ -2445,9 +2446,10 @@ LOOP
 
 `df.list_instances()` (both overloads), `df.instance_info()` and `df.metrics()`
 are best-effort reads. If a satellite cannot resolve the control store, they
-emit a warning and return no rows rather than aborting the SQL statement. An
-empty result during an outage is not proof that no instances exist or that
-metrics are zero. Retry after control connectivity recovers.
+emit a warning rather than aborting the SQL statement. `df.list_instances()`
+still returns the local rows, without the fields that come from the engine. The
+other two return no rows, which is not proof that the instance does not exist or
+that metrics are zero. Retry after control connectivity recovers.
 `df.instance_executions()` intentionally remains strict: a history lookup failure
 raises an error rather than looking like an instance with no execution history.
 Submission, signal and cancellation operations also retain their strict errors.
@@ -2505,8 +2507,9 @@ Both overloads include instances waiting for their first dispatch. The engine
 registers an instance at dispatch, not at `df.start()`. Until then,
 `function_name`, `execution_count`, and `output` are `NULL`.
 
-If the monitoring connection or the engine metadata query fails, PostgreSQL
-emits a warning and these three fields are `NULL` for every row on the page.
+If a satellite cannot resolve the control store, or the monitoring connection or
+the engine metadata query fails, PostgreSQL emits a warning and these three
+fields are `NULL` for every row on the page.
 Even for a completed instance, `NULL` output in that case means the result
 could not be read. The paginated form still returns `next_cursor` when
 another page exists.
@@ -2788,7 +2791,7 @@ worker runs a **best-effort reconciliation pass** that does two things:
   engine keeps an inert record (it can never load its rolled-back graph, so it
   ends up failed). Reconciliation deletes such df-less engine records once they
   age past `retention_days`. Anything the engine is still tracking with a live
-  `df` row is left untouched.
+  `df` row is left untouched, and so is a start whose transaction is still open.
 
 After the corresponding engine work, history, and origin metadata are gone,
 reconciliation removes the protected submission record and frees its retained
@@ -2863,7 +2866,7 @@ it is eligible for removal.
 Notes:
 
 - Age is measured from `completed_at` when set, otherwise from `created_at`.
-  If a status update repairs a completion without supplying a timestamp,
+  If a status update repairs a finished workflow without supplying a timestamp,
   retention starts at repair time. Run `ALTER EXTENSION pg_durable UPDATE`
   in each existing installation to record future cancellations and repairs.
   `updated_at` is not used because callers can change it and would otherwise

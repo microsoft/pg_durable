@@ -1455,7 +1455,7 @@ async fn run_until_extension_dropped_or_shutdown(
     let mut control_cursor = None;
     let mut origin_cursor = OriginRetentionCursor::default();
     let mut engine_cursor = OriginReclaimCursor::default();
-    let mut legacy_cursor = String::new();
+    let mut legacy_cursor = OriginReclaimCursor::default();
     let mut registration_cursor = (0i64, uuid::Uuid::nil());
     let mut removed_origins = Vec::new();
     let mut submission_cursor = String::new();
@@ -1527,9 +1527,10 @@ async fn run_until_extension_dropped_or_shutdown(
                         log!("pg_durable: reclaimed {reclaimed} orphaned engine record(s)");
                     }
                     Ok(_) => {}
-                    Err(e) => { legacy_cursor.clear(); log!("pg_durable: reclaiming orphaned engine records failed: {e}"); },
+                    Err(e) => { legacy_cursor.after_id.clear(); log!("pg_durable: reclaiming orphaned engine records failed: {e}"); },
                 }
-                pending.legacy = !legacy_cursor.is_empty(); }
+                pending.legacy = !legacy_cursor.after_id.is_empty();
+                if !pending.legacy { legacy_cursor.finish_scan("control"); } }
 
                     if pending.origins { match sweep_registered_origins(
                         maintenance_pool, duroxide_store.pool(), &router, &schema, retention_days, &mut origin_cursor,
@@ -1560,11 +1561,7 @@ async fn run_until_extension_dropped_or_shutdown(
                     }
                     pending.engine = !engine_cursor.after_id.is_empty();
                     if !pending.engine {
-                        if engine_cursor.open > 0 || engine_cursor.unreadable > 0 {
-                            log!("pg_durable: deferred origin roots: {} open submissions, {} unreadable history or transaction status",
-                                engine_cursor.open, engine_cursor.unreadable);
-                        }
-                        engine_cursor = OriginReclaimCursor::default();
+                        engine_cursor.finish_scan("origin");
                         removed_origins.clear();
                         registration_cursor = (0, uuid::Uuid::nil());
                     } }
@@ -1960,6 +1957,72 @@ struct OriginReclaimCursor {
     unreadable: u64,
 }
 
+impl OriginReclaimCursor {
+    /// Logs one summary for the whole scan, then starts over.
+    fn finish_scan(&mut self, kind: &str) {
+        let scan = std::mem::take(self);
+        if scan.open > 0 || scan.unreadable > 0 {
+            log!(
+                "pg_durable: deferred {kind} roots: {} open submissions, {} unreadable history or transaction status",
+                scan.open,
+                scan.unreadable
+            );
+        }
+    }
+}
+
+/// Whether the transaction that submitted a root has ended. Until it commits,
+/// nobody else can see the root's metadata, or a new installation it depends
+/// on. Read the metadata after this check, in a new snapshot. Counts the roots
+/// that must wait.
+///
+/// Only a root with a ledger entry can be open. Others predate the ledger, so
+/// their submissions have ended.
+async fn submission_ended(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+    id: &str,
+    cursor: &mut OriginReclaimCursor,
+) -> Result<bool, String> {
+    // The first probe assigns this transaction's full XID after selecting
+    // the page. It bounds all submissions we could have seen, even while
+    // older transactions remain open. Restored history can contain later IDs.
+    let submission_open = format!(
+        "WITH first_event AS (
+             SELECT pg_catalog.json_extract_path_text(h.event_data::pg_catalog.json, 'input') AS input
+             FROM {schema}.history h
+             WHERE h.instance_id OPERATOR(pg_catalog.=) $1
+             ORDER BY h.execution_id, h.event_id LIMIT 1
+         ), submission AS MATERIALIZED (
+             SELECT pg_catalog.json_extract_path_text(input::pg_catalog.json, 'origin_xid')::pg_catalog.xid8 AS xid
+             FROM first_event WHERE input OPERATOR(pg_catalog.<>) ''
+         )
+         SELECT false FROM first_event WHERE input OPERATOR(pg_catalog.=) ''
+         UNION ALL
+         SELECT CASE WHEN xid IS NULL THEN NULL
+                     WHEN xid OPERATOR(pg_catalog.>=) pg_catalog.pg_current_xact_id() THEN false
+                     ELSE COALESCE(pg_catalog.pg_xact_status(xid) OPERATOR(pg_catalog.=) 'in progress', false)
+                END
+         FROM submission"
+    );
+    // Isolate each check so unreadable recorded history only defers its own root.
+    let mut probe = sqlx::Acquire::begin(tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Ok(Some(Some(open))) = sqlx::query_scalar::<_, Option<bool>>(&submission_open)
+        .bind(id)
+        .fetch_optional(&mut *probe)
+        .await
+    else {
+        probe.rollback().await.map_err(|error| error.to_string())?;
+        cursor.unreadable += 1;
+        return Ok(false);
+    };
+    probe.commit().await.map_err(|error| error.to_string())?;
+    cursor.open += u64::from(open);
+    Ok(!open)
+}
+
 async fn origin_reclaim_candidates(
     pool: &sqlx::PgPool,
     schema: &str,
@@ -2008,53 +2071,11 @@ async fn origin_reclaim_candidates(
     } else {
         String::new()
     };
-    // Until a submission commits, nobody else can see its metadata, or a new
-    // installation it depends on. Roots without a ledger entry predate the
-    // ledger, so their submissions have ended. Isolate each check so
-    // unreadable recorded history only defers its own root.
-    // The first probe assigns this transaction's full XID after selecting
-    // the page. It bounds all submissions we could have seen, even while
-    // older transactions remain open. Restored history can contain later IDs.
-    let submission_open = format!(
-        "WITH first_event AS (
-             SELECT pg_catalog.json_extract_path_text(h.event_data::pg_catalog.json, 'input') AS input
-             FROM {schema}.history h
-             WHERE h.instance_id OPERATOR(pg_catalog.=) $1
-             ORDER BY h.execution_id, h.event_id LIMIT 1
-         ), submission AS MATERIALIZED (
-             SELECT pg_catalog.json_extract_path_text(input::pg_catalog.json, 'origin_xid')::pg_catalog.xid8 AS xid
-             FROM first_event WHERE input OPERATOR(pg_catalog.<>) ''
-         )
-         SELECT false FROM first_event WHERE input OPERATOR(pg_catalog.=) ''
-         UNION ALL
-         SELECT CASE WHEN xid IS NULL THEN NULL
-                     WHEN xid OPERATOR(pg_catalog.>=) pg_catalog.pg_current_xact_id() THEN false
-                     ELSE COALESCE(pg_catalog.pg_xact_status(xid) OPERATOR(pg_catalog.=) 'in progress', false)
-                END
-         FROM submission"
-    );
     let mut eligible = Vec::with_capacity(candidates.len());
     for (id, status, can_be_open) in candidates {
-        if can_be_open {
-            let mut probe = sqlx::Acquire::begin(&mut tx)
-                .await
-                .map_err(|error| error.to_string())?;
-            let Ok(Some(Some(open))) = sqlx::query_scalar::<_, Option<bool>>(&submission_open)
-                .bind(&id)
-                .fetch_optional(&mut *probe)
-                .await
-            else {
-                probe.rollback().await.map_err(|error| error.to_string())?;
-                cursor.unreadable += 1;
-                continue;
-            };
-            probe.commit().await.map_err(|error| error.to_string())?;
-            if open {
-                cursor.open += 1;
-                continue;
-            }
+        if !can_be_open || submission_ended(&mut tx, schema, &id, cursor).await? {
+            eligible.push((id, status));
         }
-        eligible.push((id, status));
     }
     tx.commit().await.map_err(|error| error.to_string())?;
     cursor.after_id = next;
@@ -2398,23 +2419,23 @@ pub(crate) fn select_orphans(
 /// its engine instance `Failed` (it can never load its graph), and scanning only
 /// `Failed` keeps this cheap — the (potentially large) `Completed` set is retired
 /// by reconciliation ahead of removing its df rows instead (see the reconcile
-/// branch). Sub-orchestrations are excluded, and the `completed_before` filter
-/// enforces the retention window so an instance whose df commit is merely
-/// in-flight or just-landed is never touched.
+/// branch). Sub-orchestrations are excluded, and so are starts that have not
+/// committed yet. The `completed_before` filter enforces the retention window.
 async fn reclaim_orphaned_instances(
     pool: &sqlx::PgPool,
     client: &Client,
     schema: &str,
     retention: Duration,
-    cursor: &mut String,
+    cursor: &mut OriginReclaimCursor,
 ) -> Result<u64, String> {
-    let candidates = legacy_orphan_candidates(pool, schema, cursor).await?;
+    let candidates = legacy_orphan_candidates(pool, schema, cursor, retention).await?;
     if candidates.is_empty() {
         return Ok(0);
     }
 
     // Keep only ids with no df.instances row (orphans). The worker pool bypasses
-    // RLS, so this sees every user's rows.
+    // RLS, so this sees every user's rows. The candidates' submissions have
+    // ended, so a row that is not visible now was rolled back or deleted.
     let present: std::collections::HashSet<String> =
         sqlx::query_scalar("SELECT id FROM df.instances WHERE id OPERATOR(pg_catalog.=) ANY($1)")
             .bind(&candidates)
@@ -2444,31 +2465,48 @@ async fn reclaim_orphaned_instances(
 async fn legacy_orphan_candidates(
     pool: &sqlx::PgPool,
     schema: &str,
-    cursor: &mut String,
+    cursor: &mut OriginReclaimCursor,
+    retention: Duration,
 ) -> Result<Vec<String>, String> {
     let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
     crate::origin::configure_metadata_transaction(&mut tx)
         .await
         .map_err(|error| error.to_string())?;
-    let candidates: Vec<String> = sqlx::query_scalar(&format!(
-        "SELECT i.instance_id FROM {schema}.instances i
+    // Check a submission only if its root would otherwise be deleted.
+    let candidates: Vec<(String, bool)> = sqlx::query_as(&format!(
+        "SELECT i.instance_id,
+                EXISTS (SELECT FROM {schema}._submissions s
+                        WHERE s.instance_id OPERATOR(pg_catalog.=) i.instance_id)
+                AND NOT EXISTS (SELECT FROM df.instances d
+                                WHERE d.id OPERATOR(pg_catalog.=) i.instance_id)
+         FROM {schema}.instances i
          JOIN {schema}.executions e ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
              AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
          WHERE e.status OPERATOR(pg_catalog.=) 'Failed'
+           AND e.completed_at OPERATOR(pg_catalog.<)
+               (pg_catalog.now() OPERATOR(pg_catalog.-) pg_catalog.make_interval(secs => $3))
            AND i.instance_id OPERATOR(pg_catalog.>) $1
            AND i.instance_id OPERATOR(pg_catalog.!~~) 'pgdf-%'
            AND i.instance_id OPERATOR(pg_catalog.!~~) '%::%'
            AND i.parent_instance_id IS NULL
          ORDER BY i.instance_id LIMIT $2"
     ))
-    .bind(cursor.as_str())
+    .bind(cursor.after_id.as_str())
     .bind(i64::from(RECLAIM_BATCH))
+    .bind(retention.as_secs_f64())
     .fetch_all(&mut *tx)
     .await
     .map_err(|error| format!("page legacy failed roots: {error}"))?;
+    let next = candidates.last().map(|(id, _)| id.clone());
+    let mut eligible = Vec::with_capacity(candidates.len());
+    for (id, can_be_open) in candidates {
+        if !can_be_open || submission_ended(&mut tx, schema, &id, cursor).await? {
+            eligible.push(id);
+        }
+    }
     tx.commit().await.map_err(|error| error.to_string())?;
-    *cursor = candidates.last().cloned().unwrap_or_default();
-    Ok(candidates)
+    cursor.after_id = next.unwrap_or_default();
+    Ok(eligible)
 }
 
 async fn cleanup_origin_registrations(
@@ -3154,15 +3192,15 @@ mod tests {
                  INSERT INTO maintenance_candidate_test.instances VALUES ('sub::legacy',1,NULL),('00000001::2::child',1,NULL);
                  INSERT INTO maintenance_candidate_test.executions SELECT instance_id,1,'Failed',now() FROM maintenance_candidate_test.instances;",
             ).execute(&mut connection).await.unwrap();
-            let mut cursor = String::new();
-            let first = legacy_orphan_candidates(&pool, "maintenance_candidate_test", &mut cursor).await.unwrap();
+            let mut cursor = OriginReclaimCursor::default();
+            let first = legacy_orphan_candidates(&pool, "maintenance_candidate_test", &mut cursor, Duration::ZERO).await.unwrap();
             assert_eq!(first.len(), RECLAIM_BATCH as usize);
             assert!(first.iter().all(|id| id.len() == 8));
-            let second = legacy_orphan_candidates(&pool, "maintenance_candidate_test", &mut cursor).await.unwrap();
+            let second = legacy_orphan_candidates(&pool, "maintenance_candidate_test", &mut cursor, Duration::ZERO).await.unwrap();
             assert_eq!(second.len(), 300);
             assert!(first.last().unwrap() < second.first().unwrap());
-            assert!(legacy_orphan_candidates(&pool, "maintenance_candidate_test", &mut cursor).await.unwrap().is_empty());
-            assert!(cursor.is_empty());
+            assert!(legacy_orphan_candidates(&pool, "maintenance_candidate_test", &mut cursor, Duration::ZERO).await.unwrap().is_empty());
+            assert!(cursor.after_id.is_empty());
 
             sqlx::query("INSERT INTO maintenance_candidate_test._submissions
                          SELECT 'quota-' || lpad(n::text, 8, '0') FROM generate_series(1,2500) n")
