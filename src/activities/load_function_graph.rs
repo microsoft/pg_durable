@@ -11,6 +11,7 @@ use sqlx::{PgPool, Row};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::origin::RoutingError;
 use crate::types::{
     is_role_superuser_name, superuser_instances_enabled, FunctionGraph, FunctionNode,
     SqlQuotingVersion,
@@ -151,13 +152,26 @@ pub(crate) fn is_retryable_database_error(error: &sqlx::Error) -> bool {
 
 pub(crate) fn routing_error_outcome(
     ctx: &ActivityContext,
-    error: crate::origin::RoutingError,
+    error: RoutingError,
 ) -> Result<String, String> {
-    match error {
-        crate::origin::RoutingError::Retryable(message) => {
-            retry_probe(ctx, "origin routing", ctx.instance_id(), message)
+    let probe = routing_probe(&error)?;
+    let reason = match error {
+        RoutingError::AdmissionTimeout => {
+            "no free origin connection slot (pg_durable.max_origin_connections)".to_string()
         }
-        crate::origin::RoutingError::Permanent(message) => Err(message),
+        other => String::from(other),
+    };
+    ctx.trace_info(format!("Graph probe will wait: {reason}"));
+    serialize_probe(&probe)
+}
+
+fn routing_probe(error: &RoutingError) -> Result<TransactionGraphProbe, &str> {
+    match error {
+        // The worker has not tried to contact the origin yet. Use the existing
+        // durable wait path without spending a database failure retry.
+        RoutingError::AdmissionTimeout => Ok(TransactionGraphProbe::InProgress),
+        RoutingError::Retryable(_) => Ok(TransactionGraphProbe::Retry),
+        RoutingError::Permanent(message) => Err(message),
     }
 }
 
@@ -732,6 +746,22 @@ pub async fn probe_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_permit_wait_does_not_spend_a_graph_retry() {
+        assert_eq!(
+            routing_probe(&RoutingError::AdmissionTimeout),
+            Ok(TransactionGraphProbe::InProgress)
+        );
+        assert_eq!(
+            routing_probe(&RoutingError::Retryable("connection failed".into())),
+            Ok(TransactionGraphProbe::Retry)
+        );
+        assert_eq!(
+            routing_probe(&RoutingError::Permanent("removed".into())),
+            Err("removed")
+        );
+    }
 
     #[test]
     fn replaced_origin_is_not_a_transient_graph_probe_failure() {
