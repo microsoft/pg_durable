@@ -32,6 +32,7 @@ DECLARE
     forged_status TEXT;
     engine_status TEXT;
     cancel_result TEXT;
+    outcome TEXT;
     victim_oid OID := 'quota_trust_user'::regrole;
 BEGIN
     PERFORM dblink_connect('quota_trust_user', base_conn || ' user=quota_trust_user');
@@ -194,26 +195,31 @@ BEGIN
             RAISE EXCEPTION 'TEST FAILED: retry did not repair a rolled-back cancellation';
         END IF;
 
-        SELECT id INTO replacement FROM dblink('quota_trust_user', format(
-            'SELECT df.start(''SELECT 1'', ''quota-trust-replacement'', NULL, %L)', mode
-        )) AS started(id TEXT);
-        SELECT terminal.status INTO engine_status FROM dblink('quota_trust_fence',
-            format('SELECT public._e2e_wait_for_engine_terminal(%L)', replacement)) AS terminal(status TEXT);
-        IF engine_status <> 'Completed' THEN
-            RAISE EXCEPTION 'TEST FAILED: capacity did not recover after cancellation';
-        END IF;
-        FOREACH forged_status IN ARRAY ARRAY['pending', 'running'] LOOP
-            PERFORM dblink_exec('quota_trust_fence', format(
-                'UPDATE df.instances SET status = %L, completed_at = NULL WHERE id = %L',
-                forged_status, replacement));
-            SELECT message INTO cancel_result FROM dblink('quota_trust_user',
-                format('SELECT df.cancel(%L)', replacement)) AS cancelled(message TEXT);
-            IF cancel_result IS DISTINCT FROM format('Instance %s had already completed', replacement)
-               OR (SELECT status FROM dblink('quota_trust_user',
-                  format('SELECT status FROM df.instances WHERE id=%L AND completed_at IS NOT NULL',
-                         replacement)) AS local_row(status text)) IS DISTINCT FROM 'completed' THEN
-                RAISE EXCEPTION 'TEST FAILED: cancellation did not restore engine completion: %', cancel_result;
+        -- Nothing is left to cancel once the engine has finished a workflow, even
+        -- if its row looks active. The row gets the engine's outcome.
+        FOREACH outcome IN ARRAY ARRAY['completed', 'failed'] LOOP
+            SELECT id INTO replacement FROM dblink('quota_trust_user', format(
+                'SELECT df.start(%L, ''quota-trust-replacement'', NULL, %L)',
+                CASE outcome WHEN 'failed' THEN 'SELECT 1/0' ELSE 'SELECT 1' END, mode
+            )) AS started(id TEXT);
+            SELECT terminal.status INTO engine_status FROM dblink('quota_trust_fence',
+                format('SELECT public._e2e_wait_for_engine_terminal(%L)', replacement)) AS terminal(status TEXT);
+            IF lower(engine_status) IS DISTINCT FROM outcome THEN
+                RAISE EXCEPTION 'TEST FAILED: capacity did not recover after cancellation: %', engine_status;
             END IF;
+            FOREACH forged_status IN ARRAY ARRAY['pending', 'running'] LOOP
+                PERFORM dblink_exec('quota_trust_fence', format(
+                    'UPDATE df.instances SET status = %L, completed_at = NULL WHERE id = %L',
+                    forged_status, replacement));
+                SELECT message INTO cancel_result FROM dblink('quota_trust_user',
+                    format('SELECT df.cancel(%L)', replacement)) AS cancelled(message TEXT);
+                IF cancel_result IS DISTINCT FROM format('Instance %s had already %s', replacement, outcome)
+                   OR (SELECT status FROM dblink('quota_trust_user',
+                      format('SELECT status FROM df.instances WHERE id=%L AND completed_at IS NOT NULL',
+                             replacement)) AS local_row(status text)) IS DISTINCT FROM outcome THEN
+                    RAISE EXCEPTION 'TEST FAILED: cancellation did not restore % from the engine: %', outcome, cancel_result;
+                END IF;
+            END LOOP;
         END LOOP;
     END LOOP;
     PERFORM dblink_disconnect('quota_trust_user');
