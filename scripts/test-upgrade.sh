@@ -1312,6 +1312,23 @@ test_b2_grant_usage_after_upgrade() {
     # The dropped function is absent from the catalog after upgrade.
     assert_sql_equals "SELECT to_regprocedure('df.debug_connection()') IS NULL;" "t" || return 1
 
+    # Include the table-wide variable grant from 0.1.1, without exposing it
+    # to other sessions.
+    out=$(run_sql_capture "BEGIN;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON df.vars TO PUBLIC;
+        DO \$\$ BEGIN
+            PERFORM df.grant_usage('PUBLIC');
+            IF NOT has_schema_privilege('${probe_role}', 'df', 'USAGE') THEN
+                RAISE EXCEPTION 'PUBLIC grant did not reach the probe role';
+            END IF;
+            PERFORM df.revoke_usage('PUBLIC');
+            IF has_schema_privilege('${probe_role}', 'df', 'USAGE')
+               OR has_table_privilege('${probe_role}', 'df.vars', 'SELECT, INSERT, UPDATE, DELETE') THEN
+                RAISE EXCEPTION 'PUBLIC revoke left the probe role with access';
+            END IF;
+        END \$\$;
+        ROLLBACK;") || { echo "$out"; return 1; }
+
     # The rewritten grant_usage() runs against the upgraded schema and grants
     # schema USAGE (plus the table privileges) without error.
     out=$(run_sql_capture "SELECT df.grant_usage('${probe_role}');") || { echo "$out"; return 1; }
@@ -1319,6 +1336,22 @@ test_b2_grant_usage_after_upgrade() {
     # ... and grants ordinary usage but not database-wide statistics.
     assert_sql_equals "SELECT has_function_privilege('${probe_role}', 'df.start(text, text, text, text)', 'EXECUTE');" "t" || return 1
     assert_sql_equals "SELECT has_table_privilege('${probe_role}', 'df.usage_stats', 'SELECT');" "f" || return 1
+    assert_sql_equals "SELECT has_table_privilege('${probe_role}', 'df.vars', 'UPDATE, DELETE');" "f" || return 1
+    # The view owner's DELETE can bypass RLS. Give the grantor a variable
+    # with the same name to exercise the upgraded rule's CURRENT_USER filter.
+    assert_sql_equals "SELECT df.setvar('upgrade_variable', 'grantor');" "OK" || return 1
+    out=$(run_sql_capture "SET ROLE ${probe_role};
+        SELECT df.setvar('upgrade_variable', 'first');
+        SELECT df.setvar('upgrade_variable', 'second');
+        SELECT df.unsetvar('upgrade_variable');") || { echo "$out"; return 1; }
+    assert_sql_equals "SELECT count(*) FROM df.vars WHERE owner = '${probe_role}'::regrole;" "0" || return 1
+    assert_sql_equals "SELECT df.getvar('upgrade_variable');" "grantor" || return 1
+    out=$(run_sql_capture "SET ROLE ${probe_role};
+        SELECT df.setvar('upgrade_variable', 'third');
+        SELECT df.clearvars();") || { echo "$out"; return 1; }
+    assert_sql_equals "SELECT count(*) FROM df.vars WHERE owner = '${probe_role}'::regrole;" "0" || return 1
+    assert_sql_equals "SELECT df.getvar('upgrade_variable');" "grantor" || return 1
+    assert_sql_equals "SELECT df.unsetvar('upgrade_variable');" "OK" || return 1
 
     # Clean up the probe role.
     run_sql_capture "DROP OWNED BY ${probe_role}; DROP ROLE IF EXISTS ${probe_role};" >/dev/null 2>&1 || true
