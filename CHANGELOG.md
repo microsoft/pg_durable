@@ -87,6 +87,14 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
   history tables, so its cost grew with retained history.
+- **Superuser submissions (#456):** The guide and `df.start()` error now
+  explain that changing `pg_durable.enable_superuser_instances` requires
+  a restart. The worker checks this policy when loading the graph, not
+  before each step.
+- **Worker configuration (#456):** The connection settings and startup
+  message no longer describe a reserved listener connection. The guide
+  distinguishes connection limits from shared activity slots and notes
+  that the worker refuses to start with a provider pool of one.
 - **Shutdown during worker startup:** A fast shutdown that arrived while the
   background worker was starting up could wait up to 30 seconds for the
   provider's connection attempts, or 5 seconds for each of the worker's own

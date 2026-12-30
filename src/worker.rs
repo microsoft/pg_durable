@@ -182,8 +182,7 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
 
     if duroxide_conns < 2 {
         error!(
-            "pg_durable: max_duroxide_connections={} is below minimum 2 \
-             (listener requires at least 1 slot). Worker refusing to start.",
+            "pg_durable: max_duroxide_connections={} is below minimum 2. Worker refusing to start.",
             duroxide_conns
         );
     }
