@@ -909,7 +909,7 @@ impl crate::node_status::NodeFacts for NodeRow {
     }
 }
 
-fn load_instance_nodes(instance_id: &str) -> (Option<String>, Vec<NodeRow>) {
+fn load_instance_nodes(instance_id: &str) -> (Option<String>, Option<String>, Vec<NodeRow>) {
     Spi::connect(|client| {
         let status_details_expr = crate::node_status::status_details_select_expr(client);
         let node_sql = format!(
@@ -938,17 +938,19 @@ fn load_instance_nodes(instance_id: &str) -> (Option<String>, Vec<NodeRow>) {
         }
 
         let mut root: Option<String> = None;
+        let mut instance_status = None;
         if let Ok(table) = client.select(
-            "SELECT root_node FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1",
+            "SELECT root_node, status FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1",
             None,
             &[instance_id.into()],
         ) {
             if let Some(row) = table.into_iter().next() {
                 root = row.get::<String>(1).ok().flatten();
+                instance_status = row.get(2).ok().flatten();
             }
         }
 
-        (root, nodes)
+        (root, instance_status, nodes)
     })
 }
 
@@ -975,12 +977,12 @@ pub fn instance_nodes_v2(
 > {
     use crate::node_status::infer_statuses;
 
-    let (root_node, node_rows) = load_instance_nodes(instance_id_param);
+    let (root_node, instance_status, node_rows) = load_instance_nodes(instance_id_param);
     let nodes: HashMap<String, NodeRow> =
         node_rows.into_iter().map(|n| (n.id.clone(), n)).collect();
 
     // Shared with df.explain() so both views agree on skipped/superseded nodes.
-    let inferred = infer_statuses(root_node.as_deref(), &nodes);
+    let inferred = infer_statuses(root_node.as_deref(), instance_status.as_deref(), &nodes);
 
     type Row = (
         String,
