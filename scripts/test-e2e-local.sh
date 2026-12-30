@@ -1069,6 +1069,15 @@ run_phase() {
         fi
     done
 
+    # The invalid connection budget fails before any work is dispatched.
+    # The 15-second readiness check spans the postmaster's 5-second retry delay.
+    if [ "$phase" = "connlimit-startup" ] && ! awk -v start="$PHASE_LOG_MARK" \
+        'NR > start && /pg_durable: max_duroxide_connections=1 is below minimum 2/ { attempts++ }
+         END { exit (attempts < 2) }' "$LOG_FILE"; then
+        echo "TEST FAILED: the postmaster did not retry worker startup"
+        phase_failed=$((phase_failed + 1))
+    fi
+
     if [ "$phase" = "standard" ] && [ -z "$TEST_FILTER" ]; then
         printf "  %-45s ... " "application_name_connection_logs"
         if assert_application_names_logged; then
