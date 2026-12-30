@@ -1,5 +1,6 @@
 use pgrx::prelude::*;
-use sqlx::{postgres::PgConnectOptions, Connection, PgConnection, PgPool, Postgres, Transaction};
+use sqlx::postgres::{PgConnectOptions, PgDatabaseError, PgSeverity};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use std::{
     str::FromStr,
     sync::{Arc, OnceLock},
@@ -22,16 +23,19 @@ pub(crate) enum RoutingError {
 }
 
 impl RoutingError {
-    fn database(operation: &str, error: sqlx::Error) -> Self {
+    pub(crate) fn database(operation: &str, error: sqlx::Error) -> Self {
+        // Missing worker privileges can be repaired during the retry window.
+        if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501") {
+            return Self::Retryable(format!("{operation}: {error}"));
+        }
+        Self::preflight(operation, error)
+    }
+
+    pub(crate) fn preflight(operation: &str, error: sqlx::Error) -> Self {
         let message = format!("{operation}: {error}");
-        // Only worker metadata routing uses this classification. Missing
-        // CONNECT/USAGE can be repaired during the graph probe's retry window.
-        let code = error.as_database_error().and_then(|e| e.code());
-        if code.as_deref() == Some("55P03") {
+        if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("55P03") {
             Self::Locked(message)
-        } else if code.as_deref() == Some("42501")
-            || crate::activities::load_function_graph::is_retryable_database_error(&error)
-        {
+        } else if crate::activities::load_function_graph::is_retryable_database_error(&error) {
             Self::Retryable(message)
         } else {
             Self::Permanent(message)
@@ -49,6 +53,37 @@ impl From<RoutingError> for String {
         }
     }
 }
+
+/// Retry only metadata work, never user SQL or HTTP. Expand the future at the
+/// call site so each execution fence can reborrow the same mutable connection.
+macro_rules! retry_metadata {
+    ($cancelled:expr, $attempt:expr $(,)?) => {
+        async {
+            tokio::select! {
+                biased;
+                _ = $cancelled => Err(String::from("Activity cancelled")),
+                result = async {
+                    let mut delays = [250, 500, 1000].into_iter();
+                    loop {
+                        let error = match ($attempt).await {
+                            Ok(value) => return Ok(value),
+                            Err($crate::origin::RoutingError::Permanent(message)) => return Err(message),
+                            Err(error @ $crate::origin::RoutingError::AdmissionTimeout) => {
+                                return Err(String::from(error));
+                            }
+                            Err(error) => error,
+                        };
+                        let Some(ms) = delays.next() else {
+                            return Err(String::from(error));
+                        };
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
+                } => result,
+            }
+        }
+    };
+}
+pub(crate) use retry_metadata;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MetadataScope {
@@ -180,7 +215,7 @@ pub(crate) enum MetadataLock {
 }
 
 impl MetadataLock {
-    async fn configure(self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    pub(crate) async fn configure(self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
         // Graph probes have a durable wait timer. Don't spend that wait
         // occupying a worker slot, including during satellite admission.
         sqlx::query(match self {
@@ -206,6 +241,37 @@ pub(crate) async fn lock_and_validate(
     check_identity(connection, origin).await
 }
 
+pub(crate) async fn begin_route_transaction(
+    pool: &PgPool,
+    origin: Option<&Origin>,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    match (origin, pool.begin().await) {
+        (Some(origin), Err(error)) => Err(origin_connection_error(origin, error)),
+        (_, result) => result,
+    }
+}
+
+fn origin_connection_error(origin: &Origin, error: sqlx::Error) -> sqlx::Error {
+    // A login trigger can raise 55000 too. Use the source of the refusal:
+    // datallowconn may already have changed again by the time we see it.
+    if error
+        .as_database_error()
+        .and_then(|e| e.try_downcast_ref::<PgDatabaseError>())
+        .is_some_and(|e| {
+            e.severity() == PgSeverity::Fatal
+                && e.code() == "55000"
+                && e.routine() == Some("CheckMyDatabase")
+        })
+    {
+        log!(
+            "pg_durable: origin database {} stopped accepting metadata connections",
+            origin.database_oid
+        );
+        return std::io::Error::new(std::io::ErrorKind::ConnectionRefused, error).into();
+    }
+    error
+}
+
 pub(crate) async fn begin_metadata(
     pool: &PgPool,
     origin: Option<&Origin>,
@@ -218,7 +284,7 @@ pub(crate) async fn begin_metadata_with_lock(
     origin: Option<&Origin>,
     lock: MetadataLock,
 ) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_route_transaction(pool, origin).await?;
     if origin.is_some() {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
@@ -240,11 +306,19 @@ pub(crate) async fn begin_metadata_with_lock(
 pub(crate) async fn validate_execution_connection(
     connection: &mut PgConnection,
     origin: &Origin,
+    cancelled: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
+    retry_metadata!(cancelled, execution_fence(connection, origin)).await
+}
+
+async fn execution_fence(
+    connection: &mut PgConnection,
+    origin: &Origin,
+) -> Result<(), RoutingError> {
     let mut tx = connection
         .begin()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| RoutingError::preflight("Origin execution fence begin failed", error))?;
     let validation = async {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
@@ -254,15 +328,17 @@ pub(crate) async fn validate_execution_connection(
     }
     .await;
     if let Err(error) = validation {
-        let message = format!("Origin execution fence: {error}");
-        tx.rollback()
-            .await
-            .map_err(|rollback| format!("{message}; rollback failed: {rollback}"))?;
-        return Err(message);
+        // Never reuse the user's connection if rollback itself failed.
+        tx.rollback().await.map_err(|rollback| {
+            RoutingError::Permanent(format!(
+                "Origin execution fence: {error}; rollback failed: {rollback}"
+            ))
+        })?;
+        return Err(RoutingError::preflight("Origin execution fence", error));
     }
     tx.commit()
         .await
-        .map_err(|error| format!("Origin execution fence commit failed: {error}"))
+        .map_err(|error| RoutingError::preflight("Origin execution fence commit failed", error))
 }
 
 pub(crate) enum Admission {
@@ -379,10 +455,12 @@ pub(crate) struct Route {
 }
 
 impl Route {
-    pub async fn validate(&self) -> Result<(), String> {
-        self.validate_typed(false, MetadataLock::Standard)
-            .await
-            .map_err(String::from)
+    pub async fn validate(&self, ctx: &duroxide::ActivityContext) -> Result<(), String> {
+        retry_metadata!(
+            ctx.cancelled(),
+            self.validate_typed(false, MetadataLock::Standard)
+        )
+        .await
     }
 
     async fn validate_typed(
@@ -391,10 +469,9 @@ impl Route {
         lock: MetadataLock,
     ) -> Result<(), RoutingError> {
         if let Some(origin) = self.origin.as_ref() {
-            let mut tx =
-                self.pool.begin().await.map_err(|error| {
-                    RoutingError::database("Origin admission unavailable", error)
-                })?;
+            let mut tx = begin_route_transaction(&self.pool, Some(origin))
+                .await
+                .map_err(|error| RoutingError::database("Origin admission unavailable", error))?;
             sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .execute(&mut *tx)
                 .await
@@ -449,10 +526,12 @@ impl Router {
         }
     }
 
-    pub async fn route(&self, engine_id: &str) -> Result<Route, String> {
-        self.route_typed(engine_id, Admission::Wait)
-            .await
-            .map_err(String::from)
+    pub async fn route(&self, ctx: &duroxide::ActivityContext) -> Result<Route, String> {
+        retry_metadata!(
+            ctx.cancelled(),
+            self.route_typed(ctx.instance_id(), Admission::Wait)
+        )
+        .await
     }
 
     pub async fn route_typed(
@@ -515,21 +594,9 @@ impl Router {
                 "Origin database connections disabled".into(),
             ));
         }
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect_with(
-                self.connection_options
-                    .clone()
-                    .database(&database)
-                    .options([
-                        ("search_path", "pg_catalog,pg_temp"),
-                        ("lock_timeout", "1500ms"),
-                        ("statement_timeout", "5s"),
-                    ]),
-            )
-            .await
-            .map_err(|error| RoutingError::database("Origin database connection failed", error))?;
+        // Admission opens the first connection through the same path as any
+        // later reconnect after SQLx retires an idle session.
+        let pool = self.database_pool(&database);
         let route = Route {
             pool: Arc::new(pool),
             database: Some(database),
@@ -538,6 +605,17 @@ impl Router {
         };
         route.validate_typed(true, lock).await?;
         Ok(route)
+    }
+
+    fn database_pool(&self, database: &str) -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_lazy_with(self.connection_options.clone().database(database).options([
+                ("search_path", "pg_catalog,pg_temp"),
+                ("lock_timeout", "1500ms"),
+                ("statement_timeout", "5s"),
+            ]))
     }
 }
 
@@ -745,6 +823,83 @@ mod tests {
     }
 
     #[pg_test]
+    fn origin_classifies_refused_logins_and_retries_execution_fence() {
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let shared = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        let options = PgConnectOptions::from_str(&types::postgres_connection_string())
+            .unwrap()
+            .username(&admin)
+            .database(&shared);
+        let user = admin.clone();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(
+            with_metadata_test_database(&admin, &shared, move |database| async move {
+                let control = PgPool::connect_with(options.clone()).await.unwrap();
+                let router = Router { control: Arc::new(control), connection_options: options };
+                let mut connection = types::connect_as_user(&user, Some(&database)).await.unwrap();
+                let origin = current_origin(&mut connection).await;
+                let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut connection).await.unwrap();
+                let mut ddl = types::connect_as_user(&user, Some(&database)).await.unwrap();
+                let mut lock = ddl.begin().await.unwrap();
+                sqlx::query("LOCK TABLE df._installation IN ACCESS EXCLUSIVE MODE")
+                    .execute(&mut *lock).await.unwrap();
+                let release = async {
+                    let mut first = None;
+                    tokio::time::timeout(Duration::from_secs(8), async {
+                        loop {
+                            let started: Option<String> = sqlx::query_scalar(
+                                "SELECT query_start::text FROM pg_stat_activity WHERE pid = $1
+                                 AND wait_event_type = 'Lock' AND query LIKE 'LOCK TABLE ONLY df._installation%'",
+                            ).bind(pid).fetch_optional(router.control.as_ref()).await.unwrap();
+                            if let Some(started) = started {
+                                if first.get_or_insert_with(|| started.clone()) != &started {
+                                    break;
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }).await.expect("no second execution fence attempt");
+                    lock.rollback().await.unwrap();
+                };
+                let (result, ()) = tokio::join!(
+                    validate_execution_connection(&mut connection, &origin, std::future::pending()),
+                    release,
+                );
+                result.unwrap();
+                #[cfg(any(feature = "pg17", feature = "pg18"))]
+                {
+                    sqlx::raw_sql(
+                        "CREATE FUNCTION public.refuse_test_login() RETURNS event_trigger LANGUAGE plpgsql AS $$
+                         BEGIN RAISE EXCEPTION 'test login refusal' USING ERRCODE = '55000'; END $$;
+                         CREATE EVENT TRIGGER refuse_test_login ON login EXECUTE FUNCTION public.refuse_test_login()",
+                    ).execute(&mut connection).await.unwrap();
+                    assert!(matches!(router.connect_typed(&origin, Admission::Wait).await,
+                        Err(RoutingError::Permanent(message)) if message.contains("test login refusal")));
+                    sqlx::query("DROP EVENT TRIGGER refuse_test_login").execute(&mut connection).await.unwrap();
+                }
+                connection.close().await.unwrap();
+                ddl.close().await.unwrap();
+
+                let pool = router.database_pool(&database);
+                sqlx::query(&format!("ALTER DATABASE {database} ALLOW_CONNECTIONS false"))
+                    .execute(router.control.as_ref()).await.unwrap();
+                let refused = pool.begin().await.unwrap_err();
+                sqlx::query(&format!("ALTER DATABASE {database} ALLOW_CONNECTIONS true"))
+                    .execute(router.control.as_ref()).await.unwrap();
+                let error = origin_connection_error(&origin, refused);
+                assert!(matches!(RoutingError::database("connect", error), RoutingError::Retryable(_)));
+                begin_route_transaction(&pool, Some(&origin)).await.unwrap().rollback().await.unwrap();
+                pool.close().await;
+                router.control.close().await;
+            })
+        );
+    }
+
+    #[pg_test]
     fn metadata_attestation_rejects_counterfeits() {
         let admin = Spi::get_one::<String>("SELECT current_user::text")
             .unwrap()
@@ -916,10 +1071,10 @@ mod tests {
             let wrong_oid = Origin { database_oid: origin.database_oid + 1, ..origin.clone() };
             let wrong_installation = Origin { installation_id: Uuid::new_v4(), ..origin.clone() };
             for wrong in [wrong_oid, wrong_installation] {
-                assert!(validate_execution_connection(&mut connection, &wrong).await.unwrap_err().contains(REPLACED));
+                assert!(validate_execution_connection(&mut connection, &wrong, std::future::pending()).await.unwrap_err().contains(REPLACED));
                 sqlx::query("VACUUM origin_autocommit_probe").execute(&mut connection).await.unwrap();
             }
-            validate_execution_connection(&mut connection, &origin).await.unwrap();
+            validate_execution_connection(&mut connection, &origin, std::future::pending()).await.unwrap();
             let held: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_catalog.pg_locks WHERE pid = pg_catalog.pg_backend_pid()
                  AND relation = 'df._installation'::regclass AND granted",
@@ -939,6 +1094,65 @@ mod tests {
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn metadata_retry_stops_on_confirmed_replacement() {
+        let mut attempts = 0;
+        let result = retry_metadata!(std::future::pending::<()>(), {
+            attempts += 1;
+            std::future::ready(match attempts {
+                1 => Err(RoutingError::database("lookup", sqlx::Error::PoolTimedOut)),
+                2 => Err(RoutingError::database(
+                    "identity",
+                    sqlx::Error::Protocol(REPLACED.into()),
+                )),
+                _ => Ok(()),
+            })
+        })
+        .await;
+        assert!(result.unwrap_err().contains(REPLACED));
+    }
+
+    #[tokio::test]
+    async fn routing_retries_locks_but_not_admission_timeouts() {
+        let mut attempts = 0;
+        let result = retry_metadata!(std::future::pending::<()>(), {
+            attempts += 1;
+            std::future::ready(match attempts {
+                1 => Err(RoutingError::Locked("busy".into())),
+                2 => Err(RoutingError::AdmissionTimeout),
+                _ => Ok(()),
+            })
+        })
+        .await;
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            result.unwrap_err(),
+            String::from(RoutingError::AdmissionTimeout)
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_retry_stops_on_cancellation() {
+        let cancelled = tokio::sync::Notify::new();
+        let mut attempts = 0;
+        let result = retry_metadata!(cancelled.notified(), {
+            attempts += 1;
+            cancelled.notify_one();
+            std::future::ready(Err::<(), _>(RoutingError::Retryable("busy".into())))
+        })
+        .await;
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert_eq!(attempts, 1);
+
+        let result = retry_metadata!(std::future::ready(()), {
+            attempts += 1;
+            std::future::ready(Ok::<_, RoutingError>(()))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn routing_errors_preserve_admission_classification() {

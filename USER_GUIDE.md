@@ -3519,14 +3519,30 @@ probe checks for a free origin slot without waiting. If all slots are busy,
 the workflow stays pending and a durable timer schedules another probe.
 This leaves the worker free for other activities and does not spend the
 retry budget for database errors. Other activities and maintenance wait up
-to 30 seconds for a slot. Increasing `max_management_connections` does not
-raise this satellite budget.
+to 30 seconds for a slot per admission attempt. Increasing
+`max_management_connections` does not raise this satellite budget.
 
-Origin metadata queries have a 1.5-second lock timeout and a 5-second statement
-timeout. These limits bound metadata contention and cancellation cleanup; they
-do not limit user SQL or HTTP duration. Remote control-state probes have 1.5-second
-server deadlines and a 5-second overall deadline. An unavailable control
-installation returns an error instead of reusing stale readiness.
+After graph admission, the worker retries temporary failures in origin
+routing, SQL connection validation, HTTP privilege checks and node status
+writes up to three times with backoff. Terminal instance updates use the
+workflow's durable retry schedule instead of retrying routing in the worker.
+A denied user privilege or a confirmed installation replacement stops the step.
+These retries do not repeat the workflow's SQL or HTTP request. A persistent
+write failure can still leave `df.result()` unavailable even if the step
+succeeded.
+
+Cancellation is not immediate. The worker checks the activity's cancellation
+token during retries and just before dispatch. The runtime signals the token
+when it cannot renew the activity lock, normally checked every 25 seconds.
+SQL or HTTP can still start in that window after `df.cancel()` returns.
+
+Origin metadata queries normally have a 1.5-second lock timeout and a 5-second
+statement timeout. Graph probes limit lock waits to 150 ms and use a durable
+timer to try again. These limits bound metadata contention and cancellation
+cleanup; they do not limit user SQL or HTTP duration. Remote control-state
+probes have 1.5-second server deadlines and a 5-second overall deadline. An
+unavailable control installation returns an error instead of reusing stale
+readiness.
 
 All roles share **two worker activity slots**. When both are busy, other
 activities wait in the engine queue. `pg_durable.execution_acquire_timeout`

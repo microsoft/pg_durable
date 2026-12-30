@@ -16,11 +16,32 @@ use std::time::Duration;
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
+use crate::origin::{retry_metadata, Route, RoutingError};
 use crate::ssrf::{HttpPolicy, HttpSecurity};
 use crate::types::HttpConfig;
 
 /// Activity name for registration and scheduling
 pub const NAME: &str = "pg_durable::activity::execute-http";
+
+pub(super) async fn authorize_request(
+    ctx: &ActivityContext,
+    route: &Route,
+    submitted_by: &str,
+    endpoint: bool,
+    multipart: bool,
+) -> Result<(), String> {
+    retry_metadata!(
+        ctx.cancelled(),
+        check_http_privilege(
+            &route.pool,
+            submitted_by,
+            endpoint,
+            multipart,
+            route.origin.as_ref(),
+        )
+    )
+    .await
+}
 
 /// Check the HTTP privilege required by the request's destination and body mode.
 ///
@@ -33,10 +54,10 @@ pub(crate) async fn check_http_privilege(
     endpoint: bool,
     multipart: bool,
     origin: Option<&crate::origin::Origin>,
-) -> Result<(), String> {
+) -> Result<(), RoutingError> {
     let mut tx = crate::origin::begin_metadata(pool, origin)
         .await
-        .map_err(|error| format!("HTTP origin validation failed: {error}"))?;
+        .map_err(|error| RoutingError::preflight("HTTP origin validation failed", error))?;
     // Resolve a search_path-independent spelling, but report the conventional
     // signature that users write in GRANT/REVOKE.
     let (qualified_signature, signature) = match (multipart, endpoint) {
@@ -71,21 +92,26 @@ pub(crate) async fn check_http_privilege(
     .bind(qualified_signature)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| format!("HTTP privilege check failed for role '{submitted_by}': {e}"))?;
-    tx.rollback()
-        .await
-        .map_err(|error| format!("HTTP privilege check close failed: {error}"))?;
+    .map_err(|e| {
+        RoutingError::preflight(
+            &format!("HTTP privilege check failed for role '{submitted_by}'"),
+            e,
+        )
+    })?;
 
     if let Some((is_super, has_priv)) = role {
-        crate::types::reject_worker_execution_role(submitted_by, is_super)?;
+        crate::types::reject_worker_execution_role(submitted_by, is_super)
+            .map_err(RoutingError::Permanent)?;
         if has_priv {
-            return Ok(());
+            return tx.rollback().await.map_err(|error| {
+                RoutingError::preflight("HTTP privilege check close failed", error)
+            });
         }
     }
-    Err(format!(
+    Err(RoutingError::Permanent(format!(
         "Blocked: role '{submitted_by}' does not have EXECUTE privilege on {function}() for this request. \
          Required function: {signature}. Use df.grant_usage with include_http => true to allow HTTP requests."
-    ))
+    )))
 }
 
 /// Build a reqwest Client with optional SSRF-safe DNS resolver.
@@ -193,19 +219,13 @@ pub(crate) async fn execute(
     // differential can separate what we approve from what we request.
 
     // --- Privilege check (Layer 0): submitted_by must have EXECUTE on df.http() ---
-    check_http_privilege(
-        &route.pool,
-        audit_user,
-        config.endpoint.is_some(),
-        false,
-        route.origin.as_ref(),
-    )
-    .await
-    .inspect_err(|_| {
-        ctx.trace_info(format!(
-            "HTTP BLOCKED (privilege) url={safe_url} submitted_by={audit_user}"
-        ));
-    })?;
+    authorize_request(&ctx, route, audit_user, config.endpoint.is_some(), false)
+        .await
+        .inspect_err(|_| {
+            ctx.trace_info(format!(
+                "HTTP BLOCKED (privilege) url={safe_url} submitted_by={audit_user}"
+            ));
+        })?;
 
     config.secret_options.validate(
         config.body.is_some(),
@@ -325,14 +345,8 @@ pub(crate) async fn execute(
     }
 
     // Execute request
-    check_http_privilege(
-        &route.pool,
-        audit_user,
-        config.endpoint.is_some(),
-        false,
-        route.origin.as_ref(),
-    )
-    .await?;
+    authorize_request(&ctx, route, audit_user, config.endpoint.is_some(), false).await?;
+    super::check_dispatch(&ctx)?;
     let response = request.send().await.map_err(|e| {
         let e = e.without_url();
         let err_string = e.to_string();
@@ -380,10 +394,13 @@ pub(crate) async fn execute(
             .store_in_sink(
                 &config.body_options,
                 audit_user,
-                config.database.as_deref(),
+                super::http_response::SinkDestination {
+                    database: config.database.as_deref(),
+                    source: route,
+                    ctx: &ctx,
+                },
                 &semaphore,
                 Duration::from_secs(config.timeout_seconds),
-                route,
             )
             .await?;
     }

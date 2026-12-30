@@ -102,9 +102,8 @@ enum ErrorClass {
 /// exactly the bug class this classification exists to prevent.
 fn classify_sqlstate(code: &str) -> ErrorClass {
     match code {
-        // Connection Exception class: transport/connection-level failures
-        // that are expected to be transient.
-        "08000" | "08001" | "08003" | "08004" | "08006" | "08007" | "08P01" => {
+        // Connection exceptions and temporary exhaustion of connection slots.
+        "08000" | "08001" | "08003" | "08004" | "08006" | "08007" | "08P01" | "53300" => {
             ErrorClass::Transient
         }
         // Concurrency conflicts that are expected to clear on retry.
@@ -195,32 +194,15 @@ const INSTANCE_QUERY: &str = "SELECT root_node, r.rolname AS submitted_by
     LEFT JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) i.submitted_by::pg_catalog.oid
     WHERE i.id OPERATOR(pg_catalog.=) $1";
 
-/// Begin a transaction with server-side `statement_timeout` / `lock_timeout`
-/// applied via `SET LOCAL`, so every cheap probe query is cancelled by
-/// PostgreSQL before the client-side deadline fires. The timeouts are scoped to
-/// the transaction and discarded on rollback, so they never leak onto a pooled
-/// connection reused by unrelated work. Callers run their read against the
-/// returned transaction and roll it back (the probes are read-only, so the
-/// rollback vs. commit distinction is not observable).
-async fn begin_probe_tx(
-    pool: &PgPool,
-    origin: Option<&crate::origin::Origin>,
-    lock: MetadataLock,
-) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
-    let mut tx = crate::origin::begin_metadata_with_lock(pool, origin, lock).await?;
+async fn set_probe_statement_timeout(
+    connection: &mut sqlx::PgConnection,
+) -> Result<(), sqlx::Error> {
     sqlx::query(&format!(
         "SET LOCAL statement_timeout = '{PROBE_STATEMENT_TIMEOUT_MS}ms'"
     ))
-    .execute(&mut *tx)
+    .execute(connection)
     .await?;
-    if lock == MetadataLock::Standard {
-        sqlx::query(&format!(
-            "SET LOCAL lock_timeout = '{LEGACY_PROBE_LOCK_TIMEOUT_MS}ms'"
-        ))
-        .execute(&mut *tx)
-        .await?;
-    }
-    Ok(tx)
+    Ok(())
 }
 
 async fn find_visible_instance(
@@ -229,7 +211,15 @@ async fn find_visible_instance(
     instance_id: &str,
     lock: MetadataLock,
 ) -> Result<Option<sqlx::postgres::PgRow>, sqlx::Error> {
-    let mut tx = begin_probe_tx(pool, origin, lock).await?;
+    let mut tx = crate::origin::begin_metadata_with_lock(pool, origin, lock).await?;
+    set_probe_statement_timeout(&mut tx).await?;
+    if lock == MetadataLock::Standard {
+        sqlx::query(&format!(
+            "SET LOCAL lock_timeout = '{LEGACY_PROBE_LOCK_TIMEOUT_MS}ms'"
+        ))
+        .execute(&mut *tx)
+        .await?;
+    }
     let row = sqlx::query(INSTANCE_QUERY)
         .bind(instance_id)
         .fetch_optional(&mut *tx)
@@ -243,9 +233,12 @@ async fn find_visible_instance(
 /// satellite graph lock before finding out whether its caller is still open.
 async fn probe_origin_transaction_status(
     pool: &PgPool,
+    origin: Option<&crate::origin::Origin>,
     origin_xid: &str,
 ) -> Result<(Option<String>, bool), sqlx::Error> {
-    let mut tx = begin_probe_tx(pool, None, MetadataLock::GraphProbe).await?;
+    let mut tx = crate::origin::begin_route_transaction(pool, origin).await?;
+    MetadataLock::GraphProbe.configure(&mut tx).await?;
+    set_probe_statement_timeout(&mut tx).await?;
     let status = sqlx::query_as(
         "SELECT pg_catalog.pg_xact_status($1::pg_catalog.text::pg_catalog.xid8)::pg_catalog.text,
                 pg_catalog.pg_visible_in_snapshot($1::pg_catalog.text::pg_catalog.xid8, pg_catalog.pg_current_snapshot())",
@@ -326,7 +319,10 @@ async fn load_visible_graph(
     // submitted_by = <superuser> directly, bypassing the df.start() check.
     let allow_super = superuser_instances_enabled();
     if !allow_super || instance_submitted_by == crate::types::get_worker_role() {
-        let is_super = is_role_superuser_name(pool, &instance_submitted_by)
+        let tx = crate::origin::begin_route_transaction(pool, origin)
+            .await
+            .map_err(|e| classified_load_graph_error("superuser check connection", e))?;
+        let is_super = is_role_superuser_name(tx, &instance_submitted_by)
             .await
             .map_err(|e| {
                 LoadGraphError::Retryable(format!(
@@ -551,7 +547,7 @@ pub async fn probe_transaction(
 
     let transaction_status_query = tokio::time::timeout(
         TRANSACTION_PROBE_QUERY_TIMEOUT,
-        probe_origin_transaction_status(pool.as_ref(), &input.origin_xid),
+        probe_origin_transaction_status(pool.as_ref(), origin.as_ref(), &input.origin_xid),
     )
     .await;
     let (transaction_status, snapshot_visible) = match transaction_status_query {
@@ -736,7 +732,7 @@ mod tests {
     fn classify_sqlstate_allows_connection_and_our_own_timeout_codes() {
         for code in [
             "08000", "08001", "08003", "08004", "08006", "08007", "08P01", "40001", "40P01",
-            "57014", "55P03", "57P01", "57P02", "57P03",
+            "53300", "57014", "55P03", "57P01", "57P02", "57P03",
         ] {
             assert_eq!(
                 classify_sqlstate(code),
@@ -748,7 +744,9 @@ mod tests {
 
     #[test]
     fn classify_sqlstate_treats_privilege_and_schema_errors_as_permanent() {
-        for code in ["42501", "42883", "42P01", "22P02", "23505"] {
+        for code in [
+            "42501", "42883", "42P01", "22P02", "23505", "3D000", "55000",
+        ] {
             assert_eq!(
                 classify_sqlstate(code),
                 ErrorClass::Permanent,
