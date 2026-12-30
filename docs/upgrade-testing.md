@@ -395,6 +395,20 @@ B2 checks that an otherwise unprivileged role gains and then loses access
 through the upgraded helpers, including removal of the table-wide `df.vars`
 grant from 0.1.1.
 
+#### Retention after termination
+
+The worker records `completed_at` on failure using the existing column and
+worker privileges, including on older schemas (B1). Fresh installs and the
+upgrade script add a `BEFORE UPDATE` trigger on `df.instances` that stamps
+active rows changing to `cancelled` or `completed` only if `completed_at`
+is still `NULL`. A status-only repair therefore records the repair time,
+while the worker's own timestamp is preserved. The trigger modifies `NEW`
+as the caller, without granting direct access to the timestamp or bypassing
+RLS. The binary does not call the trigger function or need to detect its
+presence. Status-only updates do not set timestamps until
+`ALTER EXTENSION pg_durable UPDATE`.
+Existing rows are not backfilled and durable history is unchanged (B2).
+
 #### Database usage statistics
 
 Fresh installs and the upgrade script add `df.usage_stats`, a database-wide
