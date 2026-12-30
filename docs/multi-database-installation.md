@@ -70,9 +70,10 @@ must not assume that they are.
 - **R5.** Dropping the control installation must stop the runtime and remove the
   provider schema as it does today. Remaining satellites must fail new control-plane
   operations with a clear "control installation unavailable" error. Best-effort
-  monitoring (`list_instances`, `instance_info`, `metrics`) instead warns and
-  returns no rows on control-schema resolution failure; execution-history lookup
-  and workflow mutations remain strict.
+  monitoring instead warns on control-schema resolution failure:
+  `list_instances` keeps its local rows without the engine's fields, and
+  `instance_info` and `metrics` return no rows. Execution-history lookup and
+  workflow mutations remain strict.
 - **R6.** Loading `pg_durable` through `shared_preload_libraries` without a control
   installation must continue to leave no Duroxide schema behind.
 
@@ -337,12 +338,13 @@ retention never selects that row again and its submission record stays. To
 recover, call `df.cancel()` on it. With no engine record or queued start left,
 that marks the row `cancelled`, and a later scan removes it.
 
-Legacy Failed candidates exclude `pgdf-` roots and children in SQL and use keyset
-pages before materialization. Registration cleanup scans even origins with no
-remaining engine roots. Satellite orphan reclamation uses the removal decisions
-from that scan only to select candidates for one cycle. It pages only age-expired
-failed roots for existing origins, and all root statuses for potential removals.
-In both cases it defers starts whose submission transaction is still open:
+Legacy Failed candidates exclude `pgdf-` roots, children and roots within the
+retention window in SQL and use keyset pages before materialization.
+Registration cleanup scans even origins with no remaining engine roots.
+Satellite orphan reclamation uses the removal decisions from that scan only to
+select candidates for one cycle. It pages only age-expired failed roots for
+existing origins, and all root statuses for potential removals. In all three
+cases the worker defers starts whose submission transaction is still open:
 until that commits, their metadata is missing only because it is not visible.
 For potential removals it also reconfirms absence before cancelling or deleting
 work. A recorded transaction ID not yet assigned in this cluster or a recorded

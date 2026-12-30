@@ -1812,6 +1812,10 @@ pub fn cancel(instance_id: &str, reason: default!(&str, "'Cancelled by user'")) 
                 "completed",
                 format!("Instance {instance_id} had already completed"),
             ),
+            CancelOutcome::Failed => (
+                "failed",
+                format!("Instance {instance_id} had already failed"),
+            ),
             CancelOutcome::Cancelled => (
                 "cancelled",
                 format!("Instance {instance_id} cancelled: {reason}"),

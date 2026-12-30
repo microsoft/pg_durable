@@ -48,12 +48,13 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   has work or history for it, including starts from before submission
   accounting that left no local instance row.
 - **Instance listings:** `df.list_instances()` no longer drops rows before
-  first dispatch or when the engine metadata lookup fails. It preserves
+  first dispatch or when the engine metadata lookup fails, including in a
+  satellite that cannot resolve the control store. It preserves
   pagination and returns `NULL` for missing engine fields. A failed
   connection or query also emits a warning.
 - **Retention after termination:** New failures and cancellations set
   `completed_at`, so retention measures age from termination rather than
-  submission. A completion repaired without a timestamp uses the repair
+  submission. A finished workflow repaired without a timestamp uses the repair
   time, not the engine's original completion time. On existing installations
   run `ALTER EXTENSION pg_durable UPDATE` to enable cancellation and repair
   timestamps. Existing rows are not backfilled.
@@ -61,6 +62,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   accept the cancellation, instead of returning `Failed to cancel: …` as text.
   It locks the instance before deciding whether to send the request. A no-op
   now reports the existing terminal status instead of claiming cancellation.
+  If the workflow has already failed in the engine while its row looks active,
+  the call restores `failed` and returns `Instance <id> had already failed`.
   If the engine has already completed an apparently active instance, the
   call restores `completed` and returns `Instance <id> had already completed`.
 - **Satellite reconciliation:** Orphan cleanup no longer opens satellite
@@ -136,9 +139,13 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   defers only the affected workflow tree. Large histories can finish deletion
   on a provider connection without tying up a management connection or
   locking other candidates for the duration.
+- **Uncommitted starts:** Reconciliation no longer deletes the engine records
+  of a workflow while the transaction that started it is still open. If the
+  engine had already failed or cancelled the workflow and the transaction
+  outlasted `pg_durable.retention_days`, the workflow stayed `pending` after
+  the commit, with nothing left to repair it from.
 - **Satellite retention:** The worker skips locked instances before deleting
   engine history and preserves local metadata for queued starts and cancellations.
-  It keeps the engine records of a start until its transaction ends.
   It removes unused timers separately and lets a history delete finish even
   when it takes longer than the satellite's maintenance slice, without keeping
   the satellite row locked or its connection open. It handles up to 1,000
