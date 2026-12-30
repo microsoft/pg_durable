@@ -1882,10 +1882,11 @@ Cancellation cascades from the parent instance to active loop children. A loop c
 `df.cancel()` waits for a concurrent status write before deciding whether to
 send the request. If the instance is already `completed`, `failed` or
 `cancelled`, the call reports that status and leaves it unchanged. If the
-engine finished successfully but the instance still looks active, the call
-restores `completed` and returns `Instance <id> had already completed`.
+workflow completed or failed in the engine but the instance still looks active,
+the call restores that status and returns `Instance <id> had already completed`
+or `Instance <id> had already failed`.
 If `completed_at` was missing, retention starts at the time of the repair,
-not the original completion. Existing installations need
+not when the workflow ended. Existing installations need
 `ALTER EXTENSION pg_durable UPDATE` to record this timestamp.
 If a cancellation reaches the engine but your transaction rolls back,
 retrying can repair the local status. A failed request raises an SQL error
@@ -2685,7 +2686,7 @@ it is eligible for removal.
 Notes:
 
 - Age is measured from `completed_at` when set, otherwise from `created_at`.
-  If a status update repairs a completion without supplying a timestamp,
+  If a status update repairs a finished workflow without supplying a timestamp,
   retention starts at repair time. Run `ALTER EXTENSION pg_durable UPDATE`
   in each existing installation to record future cancellations and repairs.
   `updated_at` is not used because callers can change it and would otherwise

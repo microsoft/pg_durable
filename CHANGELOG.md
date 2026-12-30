@@ -44,7 +44,7 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   connection or query also emits a warning.
 - **Retention after termination:** New failures and cancellations set
   `completed_at`, so retention measures age from termination rather than
-  submission. A completion repaired without a timestamp uses the repair
+  submission. A finished workflow repaired without a timestamp uses the repair
   time, not the engine's original completion time. On existing installations
   run `ALTER EXTENSION pg_durable UPDATE` to enable cancellation and repair
   timestamps. Existing rows are not backfilled.
@@ -52,6 +52,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   accept the cancellation, instead of returning `Failed to cancel: …` as text.
   It locks the instance before deciding whether to send the request. A no-op
   now reports the existing terminal status instead of claiming cancellation.
+  If the workflow has already failed in the engine while its row looks active,
+  the call restores `failed` and returns `Instance <id> had already failed`.
   If the engine has already completed an apparently active instance, the
   call restores `completed` and returns `Instance <id> had already completed`.
 - **Periodic metrics queries:** The background worker no longer has duroxide
