@@ -44,6 +44,11 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   spelling. Lowercase `'public'` targets all roles with helper definitions
   from 0.2.4 onward. See [Hardening Upgraded Installs](USER_GUIDE.md#hardening-upgraded-installs)
   for 0.2.2 and 0.2.3.
+- **Instance listings:** `df.list_instances()` no longer drops rows before
+  first dispatch or when the engine metadata lookup fails, including in a
+  satellite that cannot resolve the control store. It preserves
+  pagination and returns `NULL` for missing engine fields. A failed
+  connection or query also emits a warning.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
