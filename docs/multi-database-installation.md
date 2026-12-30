@@ -327,9 +327,11 @@ eventual cleanup, not an admission fence.
 
 ### Transient Graph Admission
 
-The transaction-aware graph activity preserves routing error classification.
-If no shared origin connection permit is available, the probe immediately
-returns `in_progress`. The orchestration's durable timer handles the wait
+The transaction-aware graph probe immediately returns `in_progress` if no
+shared origin connection permit is available. It limits lock waits on the
+satellite installation and graph to 150 ms, logging the lock error (`55P03`)
+with the instance ID and returning `in_progress` on timeout.
+In both cases, the orchestration's durable timer handles the wait
 without holding a worker slot or spending a failure retry. Other activities
 and maintenance retain their 30-second admission timeout.
 Once admitted, connection failures, temporarily disabled connections and

@@ -86,6 +86,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 - **Satellite graph loading:** Prolonged waits for an origin connection slot
   no longer exhaust the graph loader's retry budget and fail the workflow.
   The graph probe now yields its worker slot while a durable timer waits.
+- **Graph loading:** The worker checks the submitting transaction before
+  reading the workflow graph. Waiting for a metadata lock no longer uses up
+  a start's retry budget for transient database failures.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
