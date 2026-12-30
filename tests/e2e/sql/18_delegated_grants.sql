@@ -21,6 +21,7 @@
 --   10. Self-revoke is harmless: PostgreSQL's REVOKE only removes grants the
 --       current role made, so admin_role cannot revoke its own postgres-granted
 --       access (no explicit guard needed)
+--   11. PUBLIC grants and revocations preserve an exact quoted role name
 --
 -- Note: cross-admin revoke is intentionally not tested here. These helper
 -- functions are SECURITY INVOKER, and PostgreSQL revoke semantics are scoped
@@ -399,6 +400,41 @@ BEGIN
 END $$;
 
 RESET SESSION AUTHORIZATION;
+
+-- === Test 11: PUBLIC and the quoted role "PUBLIC" ===
+-- Never expose the test grant to other sessions.
+BEGIN;
+SELECT df.grant_usage('PUBLIC', include_http => true);
+DO $$ BEGIN
+    IF NOT has_schema_privilege('dg_app', 'df', 'USAGE')
+       OR NOT has_function_privilege('dg_app', 'df.http(text,text,text,jsonb,integer)', 'EXECUTE') THEN
+        RAISE EXCEPTION 'TEST FAILED: PUBLIC did not receive usage and HTTP access';
+    END IF;
+END $$;
+SELECT df.revoke_usage('PUBLIC');
+DO $$ BEGIN
+    IF has_schema_privilege('dg_app', 'df', 'USAGE')
+       OR has_function_privilege('dg_app', 'df.http(text,text,text,jsonb,integer)', 'EXECUTE')
+       OR has_any_column_privilege('dg_app', 'df._variable_removals', 'INSERT')
+       OR NOT has_schema_privilege('dg_admin', 'df', 'USAGE') THEN
+        RAISE EXCEPTION 'TEST FAILED: revoking PUBLIC did not preserve only the named grant';
+    END IF;
+END $$;
+CREATE ROLE "PUBLIC";
+SELECT df.grant_usage('PUBLIC');
+DO $$ BEGIN
+    IF NOT has_schema_privilege('"PUBLIC"'::regrole, 'df', 'USAGE')
+       OR has_schema_privilege('dg_app', 'df', 'USAGE') THEN
+        RAISE EXCEPTION 'TEST FAILED: named grant to "PUBLIC" was misdirected';
+    END IF;
+END $$;
+SELECT df.revoke_usage('PUBLIC');
+DO $$ BEGIN
+    IF has_schema_privilege('"PUBLIC"'::regrole, 'df', 'USAGE') THEN
+        RAISE EXCEPTION 'TEST FAILED: named role "PUBLIC" retained usage';
+    END IF;
+END $$;
+ROLLBACK;
 
 -- === Cleanup ===
 -- Revoke admin privileges (as superuser)

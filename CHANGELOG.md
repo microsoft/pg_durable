@@ -38,6 +38,12 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
 - **Workflow IDs:** `df.start()` retries a generated ID if the engine still
   has work or history for it, including starts from before submission
   accounting that left no local instance row.
+- **PUBLIC privileges:** `df.grant_usage('PUBLIC')` and `df.revoke_usage('PUBLIC')`
+  now target all roles unless a role named `"PUBLIC"` exists. Existing
+  installations need `ALTER EXTENSION pg_durable UPDATE` for the uppercase
+  spelling. Lowercase `'public'` targets all roles with helper definitions
+  from 0.2.4 onward. See [Hardening Upgraded Installs](USER_GUIDE.md#hardening-upgraded-installs)
+  for 0.2.2 and 0.2.3.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
