@@ -2763,7 +2763,7 @@ worker runs a **best-effort reconciliation pass** that does two things:
   engine keeps an inert record (it can never load its rolled-back graph, so it
   ends up failed). Reconciliation deletes such df-less engine records once they
   age past `retention_days`. Anything the engine is still tracking with a live
-  `df` row is left untouched.
+  `df` row is left untouched, and so is a start whose transaction is still open.
 
 After the corresponding engine work, history, and origin metadata are gone,
 reconciliation removes the protected submission record and frees its retained

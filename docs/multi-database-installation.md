@@ -331,12 +331,13 @@ retention never selects that row again and its submission record stays. To
 recover, call `df.cancel()` on it. With no engine record or queued start left,
 that marks the row `cancelled`, and a later scan removes it.
 
-Legacy Failed candidates exclude `pgdf-` roots and children in SQL and use keyset
-pages before materialization. Registration cleanup scans even origins with no
-remaining engine roots. Satellite orphan reclamation uses the removal decisions
-from that scan only to select candidates for one cycle. It pages only age-expired
-failed roots for existing origins, and all root statuses for potential removals.
-In both cases it defers starts whose submission transaction is still open:
+Legacy Failed candidates exclude `pgdf-` roots, children and roots within the
+retention window in SQL and use keyset pages before materialization.
+Registration cleanup scans even origins with no remaining engine roots.
+Satellite orphan reclamation uses the removal decisions from that scan only to
+select candidates for one cycle. It pages only age-expired failed roots for
+existing origins, and all root statuses for potential removals. In all three
+cases the worker defers starts whose submission transaction is still open:
 until that commits, their metadata is missing only because it is not visible.
 For potential removals it also reconfirms absence before cancelling or deleting
 work. A recorded transaction ID not yet assigned in this cluster or a recorded
