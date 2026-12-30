@@ -3971,6 +3971,7 @@ mod tests {
             instance_id: "test123".to_string(),
             label: Some("test".to_string()),
             vars: std::collections::HashMap::new(),
+            results: std::collections::HashMap::new(),
             loop_iteration: 42,
             graph: None,
             origin_xid: None,
