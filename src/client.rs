@@ -854,6 +854,37 @@ pub fn start_in_new_transaction(
     })
 }
 
+/// SQL for the event that ended a failed execution, even if an earlier event
+/// is unreadable. The arguments are SQL expressions.
+pub(crate) fn failure_event_sql(schema: &str, instance: &str, execution: &str) -> String {
+    format!(
+        "SELECT h.event_data FROM {schema}.history h
+         WHERE h.instance_id OPERATOR(pg_catalog.=) {instance}
+           AND h.execution_id OPERATOR(pg_catalog.=) {execution}
+           AND h.event_data OPERATOR(pg_catalog.~)
+               '\"type\"[[:space:]]*:[[:space:]]*\"OrchestrationFailed\"'
+         ORDER BY h.event_id DESC LIMIT 1"
+    )
+}
+
+/// The df status for that event, or None if it is unreadable. The engine
+/// stores a cancellation as Failed too. Only this event tells them apart.
+pub(crate) fn failure_status(event: &str) -> Option<&'static str> {
+    use duroxide::{AppErrorKind, ErrorDetails, EventKind};
+
+    match serde_json::from_str(event).ok()? {
+        EventKind::OrchestrationFailed {
+            details:
+                ErrorDetails::Application {
+                    kind: AppErrorKind::Cancelled { .. },
+                    ..
+                },
+        } => Some("cancelled"),
+        EventKind::OrchestrationFailed { .. } => Some("failed"),
+        _ => None,
+    }
+}
+
 pub enum CancelOutcome {
     AlreadyTerminal(String),
     Completed,

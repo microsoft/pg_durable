@@ -1457,19 +1457,7 @@ impl TerminalExecution {
         if self.status == "Completed" {
             return Some("completed");
         }
-        // The provider stores cancellations as Failed. Decode just the
-        // terminal event, even when an earlier event poisoned replay.
-        match serde_json::from_str(self.failure.as_deref()?).ok()? {
-            duroxide::EventKind::OrchestrationFailed {
-                details:
-                    duroxide::ErrorDetails::Application {
-                        kind: duroxide::AppErrorKind::Cancelled { .. },
-                        ..
-                    },
-            } => Some("cancelled"),
-            duroxide::EventKind::OrchestrationFailed { .. } => Some("failed"),
-            _ => None,
-        }
+        crate::client::failure_status(self.failure.as_deref()?)
     }
 
     fn submission(&self) -> Option<crate::types::FunctionInput> {
@@ -1605,6 +1593,7 @@ async fn repair_terminal_instances(
 
     let prefix = crate::origin::engine_id_for_origin(origin, "");
     let graph_load = recorded_load_sql(schema, "i.instance_id", "e.execution_id", "$3");
+    let failure = crate::client::failure_event_sql(schema, "i.instance_id", "e.execution_id");
     let mut tx = begin_status_repair(control, None).await?;
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.as_millis() == 0 {
@@ -1626,13 +1615,7 @@ async fn repair_terminal_instances(
                             WHERE h.instance_id OPERATOR(pg_catalog.=) i.instance_id
                               AND h.execution_id OPERATOR(pg_catalog.=) e.execution_id
                               AND h.event_id OPERATOR(pg_catalog.>) $3) AS more_history,
-                    CASE WHEN e.status OPERATOR(pg_catalog.=) 'Failed' THEN
-                        (SELECT h.event_data FROM {schema}.history h
-                         WHERE h.instance_id OPERATOR(pg_catalog.=) i.instance_id
-                           AND h.execution_id OPERATOR(pg_catalog.=) e.execution_id
-                           AND h.event_data OPERATOR(pg_catalog.~) '\"type\"[[:space:]]*:[[:space:]]*\"OrchestrationFailed\"'
-                         ORDER BY h.event_id DESC LIMIT 1)
-                    END AS failure
+                    CASE WHEN e.status OPERATOR(pg_catalog.=) 'Failed' THEN ({failure}) END AS failure
              FROM pg_catalog.unnest($1::pg_catalog.text[]) requested(id)
              JOIN {schema}.instances i
                ON i.instance_id OPERATOR(pg_catalog.=) ($2::pg_catalog.text OPERATOR(pg_catalog.||) requested.id)
