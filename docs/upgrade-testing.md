@@ -132,7 +132,7 @@ every family:
 | `seq` | Between two sequenced markers | Ordered continuation and the captured variable |
 | `if-then` | Inside the taken then-branch | Branch selection; the else marker stays unrun |
 | `if-else` | Inside the taken else-branch | Explicit else selection; the then marker stays unrun |
-| `loop` | During the first iteration | Iteration state; later iterations run exactly once each |
+| `loop` | During the first iteration | Later iterations run exactly once, including a step with repeated labels on compatible column types |
 | `break` | During logical iteration 1, before breaking on iteration 3 | Captured iteration state and exactly one marker for each of iterations 1, 2, 3 |
 | `join` | One branch done, one suspended | The completed branch is not re-run on resume |
 | `race` | Winner suspended, loser on a durably recorded long timer | Race resolution; the loser reaches terminal cancellation and never marks |
