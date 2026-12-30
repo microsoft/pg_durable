@@ -2274,9 +2274,10 @@ LOOP
 
 `df.list_instances()` (both overloads), `df.instance_info()` and `df.metrics()`
 are best-effort reads. If a satellite cannot resolve the control store, they
-emit a warning and return no rows rather than aborting the SQL statement. An
-empty result during an outage is not proof that no instances exist or that
-metrics are zero. Retry after control connectivity recovers.
+emit a warning rather than aborting the SQL statement. `df.list_instances()`
+still returns the local rows, without the fields that come from the engine. The
+other two return no rows, which is not proof that the instance does not exist or
+that metrics are zero. Retry after control connectivity recovers.
 `df.instance_executions()` intentionally remains strict: a history lookup failure
 raises an error rather than looking like an instance with no execution history.
 Submission, signal and cancellation operations also retain their strict errors.
@@ -2331,8 +2332,9 @@ Both overloads include instances waiting for their first dispatch. The engine
 registers an instance at dispatch, not at `df.start()`. Until then,
 `function_name`, `execution_count`, and `output` are `NULL`.
 
-If the monitoring connection or the engine metadata query fails, PostgreSQL
-emits a warning and these three fields are `NULL` for every row on the page.
+If a satellite cannot resolve the control store, or the monitoring connection or
+the engine metadata query fails, PostgreSQL emits a warning and these three
+fields are `NULL` for every row on the page.
 Even for a completed instance, `NULL` output in that case means the result
 could not be read. The paginated form still returns `next_cursor` when
 another page exists.

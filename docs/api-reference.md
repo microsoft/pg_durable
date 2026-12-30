@@ -674,10 +674,11 @@ SELECT * FROM df.list_instances(NULL, 50, NULL, '323032362d...');
 ```
 
 Both overloads return `NULL` for `function_name`, `execution_count`, and
-`output` before first dispatch. If the monitoring connection or the engine
-metadata query fails, PostgreSQL emits a warning and returns these fields
-as `NULL` for the whole page, including completed instances. Missing engine
-metadata does not affect the cursor.
+`output` before first dispatch. If a satellite cannot resolve the control
+store, or the monitoring connection or the engine metadata query fails,
+PostgreSQL emits a warning and returns these fields as `NULL` for the whole
+page, including completed instances. Missing engine metadata does not affect
+the cursor.
 Pass `next_cursor` back verbatim: a malformed `after_cursor` raises an error.
 
 ---
