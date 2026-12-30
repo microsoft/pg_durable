@@ -9,7 +9,7 @@
 use pgrx::bgworkers::*;
 use pgrx::prelude::*;
 use sqlx::Connection;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1518,7 +1518,7 @@ async fn reconcile_terminal_instances(
     after_id: &mut Option<String>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = begin_status_repair(pool, origin).await?;
-    let mut ids: Vec<String> = sqlx::query_scalar(
+    let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM df.instances
          WHERE status OPERATOR(pg_catalog.=) ANY (ARRAY['pending', 'running'])
            AND ($1::pg_catalog.text IS NULL OR id OPERATOR(pg_catalog.>) $1)
@@ -1537,12 +1537,57 @@ async fn reconcile_terminal_instances(
     // Early signals can push the graph load arbitrarily far into a history.
     // Each step commits what it repairs, so if a long search times out, only
     // the workflows it was still looking for wait for the next scan.
-    let mut end = crate::client::GRAPH_LOAD_PREFIX;
-    while !ids.is_empty() {
-        ids = repair_terminal_instances(pool, control, schema, origin, &ids, end).await?;
-        end = end.saturating_mul(2);
+    let deadline = Instant::now() + STATUS_LOOKUP_TIMEOUT;
+    let mut batches = VecDeque::from([(ids, crate::client::GRAPH_LOAD_PREFIX)]);
+    let mut unreadable = Vec::new();
+    let mut result = Ok(());
+    while let Some((mut ids, end)) = batches.pop_front() {
+        if ids.is_empty() {
+            continue;
+        }
+        match repair_terminal_instances(pool, control, schema, origin, &ids, end, deadline).await {
+            Ok(further) => batches.push_back((further, end.saturating_mul(2))),
+            // One history that cannot be decoded fails the whole query. Halve
+            // the batch until that workflow is alone, then leave it out. The
+            // halves go first, so that no wider search can hold them back.
+            Err(error) if is_decoding_error(&error) => {
+                let rest = ids.split_off(ids.len() / 2);
+                if ids.is_empty() {
+                    let id = crate::origin::engine_id_for_origin(origin, &rest[0]);
+                    unreadable.push(format!("{id} ({error})"));
+                } else {
+                    batches.push_front((rest, end));
+                    batches.push_front((ids, end));
+                }
+            }
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
     }
-    Ok(())
+    if !unreadable.is_empty() {
+        log!(
+            "pg_durable: cannot repair the status of workflows with unreadable history: {}",
+            unreadable.join(", ")
+        );
+    }
+    result
+}
+
+/// The time that other metadata transactions get for one statement. All
+/// lookups for a page share it, however often the page is split.
+const STATUS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether PostgreSQL or SQLx could not decode a stored value, such as
+/// malformed JSON.
+fn is_decoding_error(error: &sqlx::Error) -> bool {
+    match error {
+        // Class 22 is "data exception".
+        sqlx::Error::Database(error) => error.code().is_some_and(|code| code.starts_with("22")),
+        sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => true,
+        _ => false,
+    }
 }
 
 /// Looks for each instance's graph load among the first `end` events. Returns
@@ -1554,12 +1599,21 @@ async fn repair_terminal_instances(
     origin: Option<&Origin>,
     ids: &[String],
     end: i64,
+    deadline: Instant,
 ) -> Result<Vec<String>, sqlx::Error> {
     use crate::activities::load_function_graph::{recorded_graph, recorded_load_sql};
 
     let prefix = crate::origin::engine_id_for_origin(origin, "");
     let graph_load = recorded_load_sql(schema, "i.instance_id", "e.execution_id", "$3");
     let mut tx = begin_status_repair(control, None).await?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.as_millis() == 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+    }
+    sqlx::query("SELECT pg_catalog.set_config('statement_timeout', $1, true)")
+        .bind(format!("{}ms", remaining.as_millis()))
+        .execute(&mut *tx)
+        .await?;
     let rows = sqlx::query_as::<_, TerminalExecution>(
         &format!(
             "SELECT requested.id, e.status, i.created_at, e.completed_at,
@@ -3889,15 +3943,27 @@ mod tests {
                     .fetch_all(&pool).await.unwrap();
                 assert_eq!(statuses,["completed","completed","running","failed"]);
 
-                // A search that fails further on must not undo its page.
-                finish("00000005","Completed",[
-                    vec![scheduled(TRANSACTION_AWARE_NAME)],signals(150,"{}"),vec!["corrupt \"ActivityCompleted\"".into()],
-                ].concat()).await;
-                finish("00000006","Completed",vec![scheduled(TRANSACTION_AWARE_NAME),completed(2,&ready("00000006"))]).await;
+                // A history that PostgreSQL cannot decode leaves out only its
+                // own workflow, both at once and further on.
+                let load = async |id: &str, early: usize, result: String| {
+                    let load = scheduled(TRANSACTION_AWARE_NAME);
+                    finish(id,"Completed",[vec![load],signals(early,"{}"),vec![result]].concat()).await
+                };
+                let malformed = || "malformed \"ActivityCompleted\"".to_string();
+                load("00000005",0,malformed()).await;
+                load("00000006",0,completed(2,&ready("00000006"))).await;
+                load("00000007",150,malformed()).await;
+                load("00000008",150,completed(2,&ready("00000008"))).await;
+                reconcile_terminal_instances(&pool,&pool,"repair_engine",None,&mut None).await.unwrap();
+                // Another error further on must not undo its page.
+                sqlx::query("ALTER TABLE df.instances ADD CHECK (id<>'0000000a' OR status='running')")
+                    .execute(&pool).await.unwrap();
+                load("00000009",0,completed(2,&ready("00000009"))).await;
+                load("0000000a",150,completed(2,&ready("0000000a"))).await;
                 reconcile_terminal_instances(&pool,&pool,"repair_engine",None,&mut None).await.unwrap_err();
                 let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM df.instances WHERE id>'00000004' ORDER BY id")
                     .fetch_all(&pool).await.unwrap();
-                assert_eq!(statuses,["running","completed"]);
+                assert_eq!(statuses,["running","completed","running","completed","completed","running"]);
                 store.cleanup_schema().await.unwrap();
                 pool.close().await;
             }).await;

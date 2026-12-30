@@ -2833,6 +2833,9 @@ worker runs a **best-effort reconciliation pass**:
   pass and never overwrites a terminal status. It does not rerun steps or
   recreate missing results. Each repair logs the instance ID, status and
   engine completion time at `LOG` level.
+  If a workflow's history is unreadable, the worker logs its ID instead and
+  leaves its status alone. Calling `df.cancel()` still restores the outcome that
+  the engine recorded.
 
   Repair restores the engine's `completed_at`; it does not restart the
   retention window. If that time is already more than
