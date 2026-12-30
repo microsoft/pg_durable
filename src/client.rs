@@ -854,9 +854,41 @@ pub fn start_in_new_transaction(
     })
 }
 
+/// SQL for the event that ended a failed execution, even if an earlier event
+/// is unreadable. The arguments are SQL expressions.
+pub(crate) fn failure_event_sql(schema: &str, instance: &str, execution: &str) -> String {
+    format!(
+        "SELECT h.event_data FROM {schema}.history h
+         WHERE h.instance_id OPERATOR(pg_catalog.=) {instance}
+           AND h.execution_id OPERATOR(pg_catalog.=) {execution}
+           AND h.event_data OPERATOR(pg_catalog.~)
+               '\"type\"[[:space:]]*:[[:space:]]*\"OrchestrationFailed\"'
+         ORDER BY h.event_id DESC LIMIT 1"
+    )
+}
+
+/// The df status for that event, or None if it is unreadable. The engine
+/// stores a cancellation as Failed too. Only this event tells them apart.
+pub(crate) fn failure_status(event: &str) -> Option<&'static str> {
+    use duroxide::{AppErrorKind, ErrorDetails, EventKind};
+
+    match serde_json::from_str(event).ok()? {
+        EventKind::OrchestrationFailed {
+            details:
+                ErrorDetails::Application {
+                    kind: AppErrorKind::Cancelled { .. },
+                    ..
+                },
+        } => Some("cancelled"),
+        EventKind::OrchestrationFailed { .. } => Some("failed"),
+        _ => None,
+    }
+}
+
 pub enum CancelOutcome {
     AlreadyTerminal(String),
     Completed,
+    Failed,
     Cancelled,
 }
 
@@ -915,6 +947,28 @@ async fn lock_engine_state(
     Ok(state)
 }
 
+/// Tells a cancelled execution from one that failed. Unless the event that ended
+/// it shows a cancellation, trust the engine's Failed status.
+async fn failed_outcome(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    instance: &str,
+) -> Result<CancelOutcome, sqlx::Error> {
+    // Nothing is left to enqueue, so return to the check's short limits.
+    crate::origin::configure_metadata_transaction(connection).await?;
+    let event: Option<String> = sqlx::query_scalar(&format!(
+        "SELECT ({}) FROM {schema}.instances i WHERE i.instance_id OPERATOR(pg_catalog.=) $1",
+        failure_event_sql(schema, "i.instance_id", "i.current_execution_id")
+    ))
+    .bind(instance)
+    .fetch_one(connection)
+    .await?;
+    Ok(match event.as_deref().and_then(failure_status) {
+        Some("cancelled") => CancelOutcome::Cancelled,
+        _ => CancelOutcome::Failed,
+    })
+}
+
 /// Prepare the client before locking the local row. A terminal status
 /// observed under that lock wins even if the row was active at first.
 pub fn cancel_durable_function(
@@ -951,10 +1005,10 @@ pub fn cancel_durable_function(
                 let (status, queued, known) = lock_engine_state(&mut tx, schema, &inst_id).await?;
                 match status.as_deref() {
                     Some("Completed") => return Ok(CancelOutcome::Completed),
-                    // A cancellation can commit in the engine while the local
-                    // transaction rolls back. A missing engine and queue also
-                    // leave nothing to cancel except the stale local row.
-                    Some("Failed") => return Ok(CancelOutcome::Cancelled),
+                    // An earlier cancellation can commit in the engine while
+                    // the local transaction rolls back.
+                    Some("Failed") => return failed_outcome(&mut tx, schema, &inst_id).await,
+                    // Only the stale local row is left to cancel.
                     None if !queued && !known => return Ok(CancelOutcome::Cancelled),
                     None if !queued => return Err(sqlx::Error::RowNotFound),
                     _ => {}
@@ -1774,6 +1828,18 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(limits, ("30s".into(), "30s".into()));
+
+            // Only a readable event can show a cancellation.
+            sqlx::raw_sql(
+                r#"CREATE TABLE cancel_check_test.history AS
+                       SELECT 'a' AS instance_id, 1 AS execution_id, 1 AS event_id,
+                              '{"type":"OrchestrationFailed","details":"unknown"}' AS event_data;"#,
+            )
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            let outcome = failed_outcome(&mut tx, "cancel_check_test", "a").await;
+            assert!(matches!(outcome.unwrap(), CancelOutcome::Failed));
             tx.rollback().await.unwrap();
             connection.close().await.unwrap();
         });

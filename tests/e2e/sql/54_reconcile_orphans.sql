@@ -82,6 +82,64 @@ END $$;
 
 DROP TABLE _orphan;
 
+-- The df row of a start that has not committed is not visible either, but the
+-- start is not an orphan. Undo a cancellation that has already reached the
+-- engine, then keep the transaction open across a scan.
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT dblink_connect('open_start', format('host=localhost port=%s dbname=%L user=postgres',
+    current_setting('port'), current_database()));
+SELECT dblink_exec('open_start', 'BEGIN');
+CREATE TEMP TABLE _open AS SELECT id FROM dblink('open_start',
+    $$SELECT df.start('SELECT 1', 'open-start')$$) AS started(id TEXT);
+SELECT dblink_exec('open_start', 'SAVEPOINT before_cancel');
+SELECT message FROM _open, dblink('open_start', format('SELECT df.cancel(%L)', id)) AS cancelled(message TEXT);
+SELECT dblink_exec('open_start', 'ROLLBACK TO before_cancel');
+SELECT public._e2e_wait_for_engine_terminal(id) FROM _open;
+-- A scan that reclaims this orphan has seen the open start too.
+DO $$
+BEGIN
+    EXECUTE format('INSERT INTO %I.instances (instance_id, orchestration_name, created_at, updated_at)
+        VALUES (''ffffffff'', ''orphan'', now(), now())', df.duroxide_schema());
+    EXECUTE format('INSERT INTO %I.executions (instance_id, execution_id, status, started_at, completed_at)
+        VALUES (''ffffffff'', 1, ''Failed'', now(), now() - interval ''1 minute'')', df.duroxide_schema());
+END $$;
+DO $$
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        EXIT WHEN NOT pg_temp.duroxide_has('ffffffff');
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF pg_temp.duroxide_has('ffffffff') THEN
+        RAISE EXCEPTION 'TEST FAILED [open_start]: reconciliation did not reclaim the orphan';
+    END IF;
+    IF NOT pg_temp.duroxide_has((SELECT id FROM _open)) THEN
+        RAISE EXCEPTION 'TEST FAILED [open_start]: reconciliation deleted the engine record of an uncommitted start';
+    END IF;
+END $$;
+SELECT dblink_exec('open_start', 'COMMIT');
+SELECT dblink_disconnect('open_start');
+-- The rollback left the row pending. Cancel it again so that retention removes it.
+DO $$
+DECLARE target TEXT := (SELECT id FROM _open);
+BEGIN
+    IF df.status(target) IS DISTINCT FROM 'pending'
+        OR df.cancel(target) NOT LIKE '% cancelled: %' THEN
+        RAISE EXCEPTION 'TEST FAILED [open_start]: committed start is %', df.status(target);
+    END IF;
+END $$;
+DO $$
+DECLARE target TEXT := (SELECT id FROM _open);
+BEGIN
+    FOR attempt IN 1..300 LOOP
+        IF NOT EXISTS (SELECT FROM df.instances WHERE id = target) AND NOT pg_temp.duroxide_has(target) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'TEST FAILED [open_start]: % was not retired', target;
+END $$;
+DROP TABLE _open;
+
 -- An early signal leaves a losing timer, but not a live workflow.
 CREATE TEMP TABLE _early_signal AS
     SELECT df.start(df.wait_for_signal('early', 86400), 'early-signal') AS id;
