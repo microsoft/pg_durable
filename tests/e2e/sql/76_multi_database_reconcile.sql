@@ -188,10 +188,11 @@ DELETE FROM _e2e73_ids;
 
 -- Undo a cancellation that has already reached the engine, but keep the start
 -- uncommitted. The ledger leads the worker to this new installation, where
--- the workflow is not visible yet. It must not look like an orphan.
+-- the workflow is not visible yet. It must not look like an orphan. The label
+-- keeps the repaired row past the retention pass that follows the repair.
 SELECT dblink_exec('_e2e73_peer', 'BEGIN');
 SELECT dblink_exec('_e2e73_peer', $remote$
-    INSERT INTO test_state VALUES ('open', df.start('SELECT 73', 'e2e73-open'));
+    INSERT INTO test_state VALUES ('open', df.start('SELECT 73', 'e2e73-held-rollback'));
     SAVEPOINT before_cancel;
     DO $cancel$ BEGIN PERFORM df.cancel((SELECT local_id FROM test_state)); END $cancel$;
     ROLLBACK TO before_cancel;
@@ -228,6 +229,7 @@ SELECT dblink_exec('_e2e73_peer', $remote$
             RAISE EXCEPTION 'TEST FAILED: the committed start kept the wrong status';
         END IF;
     END $repaired$;
+    UPDATE df.instances SET label = 'e2e73-open', completed_at = now() - interval '1 minute';
     DELETE FROM test_state;
 $remote$);
 SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids;
