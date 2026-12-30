@@ -21,6 +21,7 @@
 --   10. Self-revoke is harmless: PostgreSQL's REVOKE only removes grants the
 --       current role made, so admin_role cannot revoke its own postgres-granted
 --       access (no explicit guard needed)
+--   11. PUBLIC grants and revocations preserve an exact quoted role name
 --
 -- Note: cross-admin revoke is intentionally not tested here. These helper
 -- functions are SECURITY INVOKER, and PostgreSQL revoke semantics are scoped
@@ -254,8 +255,40 @@ BEGIN
         RAISE EXCEPTION 'SECURITY FAILURE: dg_app granted without include_http should NOT have EXECUTE on df.http';
     END IF;
 
+    IF has_table_privilege('dg_app', 'df.vars', 'INSERT, UPDATE, DELETE')
+       OR has_column_privilege('dg_app', 'df.vars', 'owner', 'INSERT, UPDATE') THEN
+        RAISE EXCEPTION 'TEST 5b FAILED: delegated variable grants are too broad';
+    END IF;
+
     RAISE NOTICE 'TEST 5b PASSED: USAGE gates ordinary functions; df.http remains opt-in for a plain grant';
 END $$;
+
+SET ROLE dg_admin;
+SELECT df.setvar('delegated', 'admin');
+SET ROLE dg_app;
+SELECT df.setvar('delegated', 'first');
+SELECT df.setvar('delegated', 'replacement');
+SELECT df.unsetvar('delegated');
+DO $$ BEGIN
+    IF EXISTS (SELECT FROM df.vars WHERE name = 'delegated') THEN
+        RAISE EXCEPTION 'TEST FAILED: delegated unset did not remove the row';
+    END IF;
+    BEGIN
+        LOCK TABLE ONLY df.vars IN ACCESS EXCLUSIVE MODE NOWAIT;
+        RAISE EXCEPTION 'TEST FAILED: variable grants permitted an exclusive table lock';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+END $$;
+SELECT df.setvar('delegated', 'app');
+SELECT df.clearvars();
+SET ROLE dg_admin;
+DO $$ BEGIN
+    IF df.getvar('delegated') IS DISTINCT FROM 'admin' THEN
+        RAISE EXCEPTION 'TEST FAILED: delegated variable removal crossed roles';
+    END IF;
+END $$;
+SELECT df.clearvars();
+RESET ROLE;
 
 -- === Test 6: app_role can use pg_durable ===
 SET SESSION AUTHORIZATION dg_app;
@@ -314,6 +347,10 @@ BEGIN
     IF still_has_usage THEN
         RAISE EXCEPTION 'TEST 8 FAILED: dg_app still has USAGE on schema df after revoke_usage';
     END IF;
+    IF has_any_column_privilege('dg_app', 'df.vars', 'INSERT, UPDATE')
+       OR has_any_column_privilege('dg_app', 'df._variable_removals', 'INSERT') THEN
+        RAISE EXCEPTION 'TEST 8 FAILED: dg_app retained variable write privileges';
+    END IF;
     RAISE NOTICE 'TEST 8 PASSED: dg_app lost USAGE on schema df (access gate closed)';
 END $$;
 
@@ -363,6 +400,41 @@ BEGIN
 END $$;
 
 RESET SESSION AUTHORIZATION;
+
+-- === Test 11: PUBLIC and the quoted role "PUBLIC" ===
+-- Never expose the test grant to other sessions.
+BEGIN;
+SELECT df.grant_usage('PUBLIC', include_http => true);
+DO $$ BEGIN
+    IF NOT has_schema_privilege('dg_app', 'df', 'USAGE')
+       OR NOT has_function_privilege('dg_app', 'df.http(text,text,text,jsonb,integer)', 'EXECUTE') THEN
+        RAISE EXCEPTION 'TEST FAILED: PUBLIC did not receive usage and HTTP access';
+    END IF;
+END $$;
+SELECT df.revoke_usage('PUBLIC');
+DO $$ BEGIN
+    IF has_schema_privilege('dg_app', 'df', 'USAGE')
+       OR has_function_privilege('dg_app', 'df.http(text,text,text,jsonb,integer)', 'EXECUTE')
+       OR has_any_column_privilege('dg_app', 'df._variable_removals', 'INSERT')
+       OR NOT has_schema_privilege('dg_admin', 'df', 'USAGE') THEN
+        RAISE EXCEPTION 'TEST FAILED: revoking PUBLIC did not preserve only the named grant';
+    END IF;
+END $$;
+CREATE ROLE "PUBLIC";
+SELECT df.grant_usage('PUBLIC');
+DO $$ BEGIN
+    IF NOT has_schema_privilege('"PUBLIC"'::regrole, 'df', 'USAGE')
+       OR has_schema_privilege('dg_app', 'df', 'USAGE') THEN
+        RAISE EXCEPTION 'TEST FAILED: named grant to "PUBLIC" was misdirected';
+    END IF;
+END $$;
+SELECT df.revoke_usage('PUBLIC');
+DO $$ BEGIN
+    IF has_schema_privilege('"PUBLIC"'::regrole, 'df', 'USAGE') THEN
+        RAISE EXCEPTION 'TEST FAILED: named role "PUBLIC" retained usage';
+    END IF;
+END $$;
+ROLLBACK;
 
 -- === Cleanup ===
 -- Revoke admin privileges (as superuser)
