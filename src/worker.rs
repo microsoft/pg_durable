@@ -171,6 +171,11 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
     const STALE_RUNTIME_RETRY_INTERVAL: Duration = Duration::from_secs(1);
     let heartbeat_interval = get_heartbeat_interval();
 
+    // Keep one budget across runtime replacement within this worker process.
+    let http_capacity = Arc::new(crate::policies::HttpAdmission::new(
+        crate::MAX_HTTP_CONCURRENCY.get() as usize,
+    ));
+
     let pg_conn_str = postgres_connection_string();
     log!(
         "pg_durable: background worker connected to PostgreSQL at {}",
@@ -265,6 +270,7 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
                 &mgmt_pool,
                 epoch_oid,
                 &http_policy,
+                &http_capacity,
             ) => initialized,
             _ = wait_for_shutdown() => {
                 log!("pg_durable: shutdown requested during initialization");
@@ -343,7 +349,7 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             continue;
         }
 
-        run_until_extension_dropped_or_shutdown(
+        let runtime_stopped = run_until_extension_dropped_or_shutdown(
             &poll_pool,
             &mgmt_pool,
             duroxide_runtime,
@@ -353,6 +359,10 @@ async fn run_duroxide_runtime(http_policy: Arc<HttpPolicy>) {
             epoch_id.as_deref(),
         )
         .await;
+        // Paced so a runtime that keeps stopping cannot spin on initialization.
+        if runtime_stopped && !sleep_or_shutdown(STALE_RUNTIME_RETRY_INTERVAL).await {
+            break;
+        }
     }
 
     // Mark the shared pools closed and briefly poll their close futures so
@@ -869,6 +879,7 @@ async fn initialize_duroxide_runtime(
     mgmt_pool: &sqlx::PgPool,
     epoch_oid: i64,
     http_policy: &Arc<HttpPolicy>,
+    http_capacity: &Arc<crate::policies::HttpAdmission>,
 ) -> Result<(Arc<runtime::Runtime>, Arc<PostgresProvider>), String> {
     log!("pg_durable: initializing duroxide runtime...");
 
@@ -923,6 +934,7 @@ async fn initialize_duroxide_runtime(
         Arc::new(mgmt_pool.clone()),
         user_semaphore.clone(),
         http_policy.clone(),
+        http_capacity.clone(),
     );
     let orchestrations = create_orchestration_registry();
 
@@ -933,6 +945,7 @@ async fn initialize_duroxide_runtime(
     // instance, execution and history row each minute. tokio caps sleeps at
     // about 30 years, so this interval disables the refresh in practice.
     let options = runtime::RuntimeOptions {
+        worker_concurrency: crate::MAX_ACTIVITY_CONCURRENCY.get() as usize,
         observability: runtime::ObservabilityConfig {
             gauge_poll_interval: Duration::MAX,
             ..Default::default()
@@ -1307,6 +1320,8 @@ pub(crate) async fn delete_expired_instances_transaction(
     delete_expired_instances_tx(tx, &ids).await
 }
 
+/// Process durable functions until shutdown, extension removal, or the runtime
+/// stopping on its own. Returns `true` only in the last case.
 async fn run_until_extension_dropped_or_shutdown(
     poll_pool: &sqlx::PgPool,
     maintenance_pool: &sqlx::PgPool,
@@ -1315,7 +1330,7 @@ async fn run_until_extension_dropped_or_shutdown(
     drop_poll_interval: Duration,
     shutdown_check_interval: Duration,
     epoch_id: Option<&str>,
-) {
+) -> bool {
     log!("pg_durable: processing durable functions...");
 
     let client = Client::new(duroxide_store.clone());
@@ -1343,6 +1358,12 @@ async fn run_until_extension_dropped_or_shutdown(
     let reconcile_check = tokio::time::sleep(effective_reconcile_interval);
     tokio::pin!(reconcile_check);
 
+    // The worker only asks the runtime to stop in teardown_runtime, after this
+    // loop. Any earlier stop is the runtime's own, e.g. after an internal fault,
+    // and a stopped runtime never resumes dispatching, so replace it.
+    let mut stop_observer = duroxide_runtime.stop_observer();
+    let mut runtime_stopped = false;
+
     'processing: loop {
         tokio::select! {
             _ = tokio::time::sleep(shutdown_check_interval) => {
@@ -1351,6 +1372,11 @@ async fn run_until_extension_dropped_or_shutdown(
                     log!("pg_durable: shutdown signal received");
                     break;
                 }
+            }
+            status = stop_observer.changed(runtime::RuntimeStopStatus::NotRequested) => {
+                log!("pg_durable: duroxide runtime stopped unexpectedly ({:?}); restarting it", status);
+                runtime_stopped = true;
+                break;
             }
             _ = drop_check.tick() => {
                 if !check_worker_health(poll_pool, epoch_id).await {
@@ -1463,6 +1489,11 @@ async fn run_until_extension_dropped_or_shutdown(
                             break;
                         },
                         _ = wait_for_shutdown() => break 'processing,
+                        status = stop_observer.changed(runtime::RuntimeStopStatus::NotRequested) => {
+                            log!("pg_durable: duroxide runtime stopped unexpectedly during maintenance ({:?}); restarting it", status);
+                            runtime_stopped = true;
+                            break 'processing;
+                        }
                         _ = drop_check.tick() => {
                             if !check_worker_health(poll_pool, epoch_id).await {
                                 if !is_shutdown_requested() {
@@ -1478,6 +1509,7 @@ async fn run_until_extension_dropped_or_shutdown(
     }
 
     teardown_runtime(duroxide_runtime, duroxide_store).await;
+    runtime_stopped
 }
 
 const ORIGIN_BATCH: i64 = 1;
@@ -2039,10 +2071,11 @@ async fn probe_origin_installation(
 /// call site. When shutdown was requested, PostgreSQL is terminating this
 /// process's backends, so the pool is closed before the runtime is aborted.
 /// Otherwise the process stays alive and the runtime is being replaced — after an
-/// extension drop/recreate, or after initialization ran against an epoch that has
-/// since been replaced — so connections are drained before the pool is closed. In
-/// the stale-epoch case the provider's objects may already be gone; the drain and
-/// close timeouts bound how long that costs.
+/// extension drop/recreate, after the runtime stopped itself, or after
+/// initialization ran against an epoch that has since been replaced — so
+/// connections are drained before the pool is closed. In the stale-epoch case the
+/// provider's objects may already be gone; the drain and close timeouts bound how
+/// long that costs.
 async fn teardown_runtime(
     duroxide_runtime: Arc<runtime::Runtime>,
     duroxide_store: Arc<PostgresProvider>,
@@ -2061,17 +2094,16 @@ async fn teardown_runtime(
         const POOL_CLOSE_GRACE: Duration = Duration::from_millis(100);
         let _ = tokio::time::timeout(POOL_CLOSE_GRACE, duroxide_store.pool().close()).await;
 
-        // Some(0) is load-bearing on two duroxide internals: a non-zero timeout
-        // is an unconditional sleep rather than a deadline, and the zero branch
-        // returns without setting duroxide's cooperative shutdown_flag. Leaving
-        // that flag unset is only safe because proc_exit() follows immediately.
-        // Re-verify both when upgrading duroxide.
+        // Skip graceful draining while PostgreSQL is terminating backends.
+        // Duroxide signals cancellation and joins its task cleanup even with
+        // a zero grace period.
         duroxide_runtime.shutdown(Some(0)).await;
     } else {
-        // Live process: the runtime is being restarted after an extension drop
-        // or recreation, so connections must actually be reclaimed. Drain first,
-        // then close, and keep the timeout as a backstop against the same
-        // upstream deadlock should the server become unreachable mid-restart.
+        // Live process: the runtime is being replaced, so connections must
+        // actually be reclaimed. Give in-flight work up to 2 s to finish before
+        // the remaining tasks are aborted, then close the pool. Keep the close
+        // timeout as a backstop in case the server becomes unreachable
+        // mid-restart.
         duroxide_runtime.shutdown(Some(2_000)).await;
 
         const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2469,6 +2501,55 @@ mod tests {
             next_initialization_retry(Duration::MAX),
             Duration::from_secs(60)
         );
+    }
+
+    #[pg_test]
+    fn worker_detects_runtime_stop_before_subscribing() {
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let database = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        let mut url = url::Url::parse(&postgres_connection_string()).unwrap();
+        url.set_username(&admin).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::origin::with_metadata_test_database(
+                &admin,
+                &database,
+                move |database| async move {
+                    url.set_path(&database);
+                    let config = worker_provider_config(url.as_str(), "runtime_stop_test");
+                    let store = Arc::new(PostgresProvider::new_with_config(config).await.unwrap());
+                    let runtime = runtime::Runtime::start_with_store(
+                        store.clone(),
+                        runtime::registry::ActivityRegistry::builder().build(),
+                        create_orchestration_registry(),
+                    )
+                    .await;
+                    // Simulate a stop between dispatch startup and the worker's first poll.
+                    runtime.request_shutdown();
+                    let stopped = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        run_until_extension_dropped_or_shutdown(
+                            store.pool(),
+                            store.pool(),
+                            runtime,
+                            store.clone(),
+                            Duration::from_secs(60),
+                            Duration::from_secs(1),
+                            None,
+                        ),
+                    )
+                    .await
+                    .expect("worker kept running after dispatch stopped");
+                    assert!(stopped);
+                    assert!(store.pool().is_closed());
+                },
+            ));
     }
 
     #[pg_test]

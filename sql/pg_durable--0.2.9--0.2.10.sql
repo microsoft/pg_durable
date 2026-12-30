@@ -191,3 +191,11 @@ BEGIN
     RAISE NOTICE 'pg_durable: revoked df usage privileges granted by "%" from "%"', current_user, p_role;
 END;
 $fn$;
+
+CREATE FUNCTION df.with_policy(
+    "fut" pg_catalog.text,
+    "policy" pg_catalog.jsonb
+) RETURNS pg_catalog.text
+STRICT
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'with_policy_wrapper';
