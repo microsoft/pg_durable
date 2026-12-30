@@ -269,7 +269,8 @@ df.wait_for_schedule('0 9 * * 1-5')   -- weekdays at 9am
 
 ### df.wait_for_signal(name [, timeout])
 
-Waits for an external signal.
+Waits for an external signal. Signals processed before the wait is registered
+are dropped, not buffered. A node can show `running` before registration.
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
@@ -579,7 +580,13 @@ An unrecognised value raises an error rather than falling back to the default.
 
 ### df.signal(instance_id, signal_name [, signal_data])
 
-Sends a signal to a running instance.
+Sends a signal to an instance visible to the caller. A missing or inaccessible
+instance raises an error. `OK` confirms acceptance, not delivery: the engine
+can drop an early or unmatched signal or ignore one for a terminal instance.
+One signal can satisfy all parallel waits already subscribed to the same
+name. During fan-out, pg_durable tries to send a copy only to branches
+it finds running. See
+[Signal Delivery](../USER_GUIDE.md#signal-delivery).
 
 | Parameter | Type | Auto-wrap | Description |
 |-----------|------|-----------|-------------|
