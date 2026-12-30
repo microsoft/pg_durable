@@ -39,7 +39,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   has work or history for it, including starts from before submission
   accounting that left no local instance row.
 - **Instance listings:** `df.list_instances()` no longer drops rows before
-  first dispatch or when the engine metadata lookup fails. It preserves
+  first dispatch or when the engine metadata lookup fails, including in a
+  satellite that cannot resolve the control store. It preserves
   pagination and returns `NULL` for missing engine fields. A failed
   connection or query also emits a warning.
 - **Retention after termination:** New failures and cancellations set

@@ -2236,6 +2236,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn short_id_is_eight_lowercase_hex_digits() {
+        for _ in 0..16 {
+            let id = short_id();
+            assert_eq!(id.len(), 8, "unexpected short ID: {id}");
+            assert!(
+                id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "unexpected short ID: {id}"
+            );
+        }
+    }
+
+    #[test]
     fn http_sink_options_require_an_explicit_destination() {
         for invalid in [
             json!({"response": "sink"}),
