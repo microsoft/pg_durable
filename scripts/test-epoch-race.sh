@@ -21,7 +21,8 @@
 #   2. The worker eventually becomes ready.
 #   3. `_worker_ready` describes the CURRENT provider epoch (a durable function runs).
 #   4. No stale runtime keeps polling provider objects that were dropped.
-#   5. Resumed SQL can start a child before final epoch revalidation on upgrade.
+#   5. A failed sentinel insert preserves the old row and does not hide a replacement.
+#   6. Resumed SQL can start a child before final epoch revalidation on upgrade.
 #
 # Usage: ./scripts/test-epoch-race.sh [options]
 #
@@ -62,6 +63,7 @@ lock_local_postgres "$SCRIPT_DIR/test-epoch-race.sh"
 PG_PORT="$((28800 + PG_VERSION))"
 PGRX_HOME="$HOME/.pgrx"
 LOG_FILE="$PGRX_HOME/$PG_VERSION.log"
+DDL_LOG=/tmp/pg_durable-epoch-race-ddl.log
 
 shopt -s nullglob
 PGRX_CANDIDATES=("$PGRX_HOME"/"$PG_VERSION".*/pgrx-install/bin)
@@ -175,7 +177,7 @@ replace_extension() {
     # the runtime started moments ago is actively querying the provider tables this
     # statement needs an AccessExclusiveLock on.
     "$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
-        >/tmp/pg_durable-epoch-race-ddl.log 2>&1 <<'SQL'
+        >"$DDL_LOG" 2>&1 <<'SQL'
 SET lock_timeout = '10s';
 BEGIN;
 DROP EXTENSION IF EXISTS pg_durable CASCADE;
@@ -288,7 +290,7 @@ info "Dropping and recreating the extension mid-initialization..."
 RACE_START=$(date +%s%3N)
 if ! replace_extension; then
     fail "DROP/CREATE EXTENSION failed during the pause window"
-    cat /tmp/pg_durable-epoch-race-ddl.log
+    cat "$DDL_LOG"
     stop_server
     exit 1
 fi
@@ -342,6 +344,55 @@ fi
 if [ "$VERBOSE" = true ]; then
     info "--- Worker log (this restart) ---"
     log_since "$LOG_MARK" | grep "pg_durable:" || true
+fi
+
+info "=== Epoch fallback: replace the extension after a failed sentinel insert ==="
+# Readiness and workflow dispatch both precede the pause before epoch revalidation.
+if ! wait_for_log "epoch sentinel written" "$LOG_MARK" 60; then
+    fail "Worker did not publish a sentinel before the failed insert test"
+    exit 1
+fi
+PREVIOUS_EPOCH=$("$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres -Atqc \
+    "SELECT epoch_id FROM df._worker_epoch;")
+"$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres -v ON_ERROR_STOP=1 -q <<'SQL'
+CREATE FUNCTION reject_epoch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'test sentinel write failure';
+END $$;
+CREATE TRIGGER reject_epoch BEFORE INSERT ON df._worker_epoch
+    FOR EACH ROW EXECUTE FUNCTION reject_epoch();
+SQL
+stop_server
+LOG_MARK=$(wc -l < "$LOG_FILE")
+start_server ""
+if ! wait_for_log "failed to write epoch sentinel" "$LOG_MARK" ||
+   ! wait_for_log "processing durable functions" "$LOG_MARK"; then
+    fail "Worker did not enter the processing loop after a failed sentinel insert"
+    exit 1
+fi
+CURRENT_EPOCH=$("$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres -Atqc \
+    "SELECT epoch_id FROM df._worker_epoch;")
+if [ -n "$PREVIOUS_EPOCH" ] && [ "$CURRENT_EPOCH" = "$PREVIOUS_EPOCH" ]; then
+    ok "Failed sentinel replacement preserved the old row"
+else
+    fail "Failed sentinel replacement lost the old row"
+fi
+# A deadlock with a provider poll rolls back the entire DROP/CREATE transaction.
+RETRIES_LEFT=2
+until replace_extension; do
+    if [ "$RETRIES_LEFT" -eq 0 ] || ! grep -qF 'deadlock detected' "$DDL_LOG"; then
+        fail "DROP/CREATE EXTENSION failed after a failed sentinel insert"
+        cat "$DDL_LOG"
+        exit 1
+    fi
+    info "DROP/CREATE EXTENSION deadlocked; retrying..."
+    RETRIES_LEFT=$((RETRIES_LEFT - 1))
+done
+if wait_for_worker && run_durable_function; then
+    ok "Worker recovered after replacement without a sentinel"
+else
+    fail "Worker missed replacement after a failed sentinel insert"
+    cat "$DDL_LOG"
 fi
 
 stop_server
