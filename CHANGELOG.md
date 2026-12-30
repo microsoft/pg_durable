@@ -19,6 +19,21 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   recent starts, statuses, and node types. Existing installations need
   `ALTER EXTENSION pg_durable UPDATE` to add the view. Grant `SELECT` separately.
 
+### Changed
+
+- **Dependencies:** `duroxide` 0.2.1 and `duroxide-pg` 0.2.0, from 0.1.30 and
+  0.1.34.
+- **Runtime faults:** If duroxide stops its runtime after an internal fault, the
+  background worker now starts a new one after a one-second pause.
+
+> **Upgrade:** The first start with the new binary applies `duroxide-pg`
+> migrations `0022`–`0030` before the worker resumes processing. Until it
+> finishes, calls that start or manage workflows fail with "control background
+> worker not yet initialized". Migration `0029` blocks writes to the provider's
+> worker queue while it builds an index, and `0027` backfills timestamps for
+> continue-as-new executions, so large queues or many retained loop generations
+> lengthen that first start. Older binaries reject the migrated provider schema.
+
 ### Fixed
 
 - **`df.explain()`:** Long output, SQL, URL and `df.break()` previews no
@@ -44,6 +59,12 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   spelling. Lowercase `'public'` targets all roles with helper definitions
   from 0.2.4 onward. See [Hardening Upgraded Installs](USER_GUIDE.md#hardening-upgraded-installs)
   for 0.2.2 and 0.2.3.
+- **Idle polling (#445):** The background worker long-polls again, as it did
+  through v0.2.1. Since v0.2.2, each of its four queue dispatchers queried the
+  database every 100 ms, so an idle server committed about 40 transactions per
+  second. Idle dispatchers now wait for LISTEN/NOTIFY. On an otherwise idle
+  PostgreSQL 17 server with no workflows, commits fell from about 40 to about
+  0.7 per second.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

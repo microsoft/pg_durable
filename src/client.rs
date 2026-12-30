@@ -725,10 +725,11 @@ mod tests {
         let mut url = url::Url::parse(&postgres_connection_string()).unwrap();
         url.set_username(&admin).unwrap();
         url.set_path(&database);
+        // The fixture needs the worker's migrations, not a listener in a one-connection backend.
+        let mut config = worker_provider_config(url.as_str(), SCHEMA);
+        config.long_poll.enabled = false;
         let provider = rt
-            .block_on(duroxide_pg::PostgresProvider::new_with_config(
-                worker_provider_config(url.as_str(), SCHEMA),
-            ))
+            .block_on(duroxide_pg::PostgresProvider::new_with_config(config))
             .unwrap();
         let pool = provider.pool();
         rt.block_on(
