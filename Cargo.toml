@@ -58,6 +58,7 @@ chrono = "0.4"
 # stays on native-tls with no rustls/ring/aws-lc in the tree.
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "multipart", "gzip", "deflate"] }
 http = "1"
+bytes = "1"
 sha2 = "0.10"
 
 # Canonical URL parsing for SSRF validation. Semver-compatible with reqwest's own

@@ -314,6 +314,12 @@ pub(crate) async fn execute_in_origin(
     let input: ExecuteSqlInput =
         serde_json::from_str(&input_json).map_err(|e| format!("Invalid execute_sql input: {e}"))?;
 
+    if input.query.contains('\0') {
+        return Err(
+            "SQL contains U+0000 after substitution; PostgreSQL text cannot contain NUL".into(),
+        );
+    }
+
     ctx.trace_info(format!(
         "Executing SQL as '{}'{}{}",
         input.submitted_by,

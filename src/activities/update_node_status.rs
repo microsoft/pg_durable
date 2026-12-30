@@ -25,6 +25,19 @@ fn execution_id_from_details(status_details: Option<&serde_json::Value>) -> Opti
     status_details?.get("execution_id")?.as_str()
 }
 
+/// PostgreSQL json accepts an escaped NUL, but jsonb cannot store it in
+/// either a string or an object key. Check decoded strings, not escape text.
+fn json_contains_nul(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains('\0'),
+        serde_json::Value::Array(items) => items.iter().any(json_contains_nul),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| key.contains('\0') || json_contains_nul(value)),
+        _ => false,
+    }
+}
+
 /// Decompose a node stamp into its generation lineage and the branch node ids
 /// spawned at each level.
 ///
@@ -93,18 +106,26 @@ fn push_status_update<'a>(
     result: Option<&'a str>,
     execution_id: Option<&'a str>,
     write_details: bool,
-) {
+) -> bool {
     update
         .push("UPDATE df.nodes SET status = ")
         .push_bind(status);
 
+    let mut discarded_result = false;
     if let Some(res) = result {
         let json_result = serde_json::from_str::<serde_json::Value>(res)
             .unwrap_or_else(|_| serde_json::Value::String(res.to_string()));
-        update
-            .push(", result = ")
-            .push_bind(json_result)
-            .push("::pg_catalog.jsonb");
+        discarded_result = json_contains_nul(&json_result);
+        if discarded_result {
+            // The statement may already have committed. Store the outcome
+            // even when jsonb cannot represent the result.
+            update.push(", result = NULL");
+        } else {
+            update
+                .push(", result = ")
+                .push_bind(json_result)
+                .push("::pg_catalog.jsonb");
+        }
     } else if !matches!(status, "completed" | "failed") {
         // When marking as non-terminal, clear any stale result from a previous
         // transition to satisfy nodes_result_status_chk
@@ -119,6 +140,7 @@ fn push_status_update<'a>(
             .push_bind(details)
             .push("::pg_catalog.jsonb");
     }
+    discarded_result
 }
 
 pub(crate) async fn finish_fenced_status_update(
@@ -175,7 +197,16 @@ pub async fn execute(
     let write_details = execution_id.is_some() && status_details_present(&mut tx).await?;
 
     let mut update = QueryBuilder::<Postgres>::new("");
-    push_status_update(&mut update, status, result, execution_id, write_details);
+    let discarded_result =
+        push_status_update(&mut update, status, result, execution_id, write_details);
+    let committed = || {
+        if discarded_result {
+            ctx.trace_warn(format!(
+                "Discarded result for node {node_id} in instance {instance_id}: PostgreSQL jsonb cannot store U+0000"
+            ));
+        }
+        Ok("Node status updated".to_string())
+    };
 
     // Monotonic write fence: when status_details exists, first lock the row and compare the
     // incoming stamp against the existing stamp using the same scope-lineage semantics as
@@ -230,7 +261,7 @@ pub async fn execute(
         tx.commit()
             .await
             .map_err(|e| format!("Failed to commit node status update transaction: {e}"))?;
-        return Ok("Node status updated".to_string());
+        return committed();
     }
 
     update
@@ -246,7 +277,7 @@ pub async fn execute(
                 tx.commit()
                     .await
                     .map_err(|error| format!("Node status commit failed: {error}"))?;
-                Ok("Node status updated".to_string())
+                committed()
             } else {
                 // No fence in play: exactly one row must match (instance_id, id).
                 // Anything else (typically zero rows: a missing node or a
@@ -287,6 +318,18 @@ mod tests {
     fn preserves_result_for_terminal_status_without_replacement() {
         assert!(!status_update_sql("completed", None).contains("result = NULL"));
         assert!(!status_update_sql("failed", None).contains("result = NULL"));
+    }
+
+    #[test]
+    fn drops_only_results_with_decoded_nuls() {
+        for status in ["completed", "failed"] {
+            for result in [r#"{"a":["\u0000"]}"#, r#"[{"\u0000":1}]"#, "raw\0text"] {
+                assert!(status_update_sql(status, Some(result)).contains("result = NULL"));
+            }
+            assert!(
+                !status_update_sql(status, Some(r#"{"a":"\\u0000"}"#)).contains("result = NULL")
+            );
+        }
     }
 
     #[test]
