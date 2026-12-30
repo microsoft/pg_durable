@@ -63,6 +63,7 @@ lock_local_postgres "$SCRIPT_DIR/test-epoch-race.sh"
 PG_PORT="$((28800 + PG_VERSION))"
 PGRX_HOME="$HOME/.pgrx"
 LOG_FILE="$PGRX_HOME/$PG_VERSION.log"
+DDL_LOG=/tmp/pg_durable-epoch-race-ddl.log
 
 shopt -s nullglob
 PGRX_CANDIDATES=("$PGRX_HOME"/"$PG_VERSION".*/pgrx-install/bin)
@@ -176,7 +177,7 @@ replace_extension() {
     # the runtime started moments ago is actively querying the provider tables this
     # statement needs an AccessExclusiveLock on.
     "$PSQL" -h localhost -p "$PG_PORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
-        >/tmp/pg_durable-epoch-race-ddl.log 2>&1 <<'SQL'
+        >"$DDL_LOG" 2>&1 <<'SQL'
 SET lock_timeout = '10s';
 BEGIN;
 DROP EXTENSION IF EXISTS pg_durable CASCADE;
@@ -289,7 +290,7 @@ info "Dropping and recreating the extension mid-initialization..."
 RACE_START=$(date +%s%3N)
 if ! replace_extension; then
     fail "DROP/CREATE EXTENSION failed during the pause window"
-    cat /tmp/pg_durable-epoch-race-ddl.log
+    cat "$DDL_LOG"
     stop_server
     exit 1
 fi
@@ -376,10 +377,22 @@ if [ -n "$PREVIOUS_EPOCH" ] && [ "$CURRENT_EPOCH" = "$PREVIOUS_EPOCH" ]; then
 else
     fail "Failed sentinel replacement lost the old row"
 fi
-if replace_extension && wait_for_worker && run_durable_function; then
+# A deadlock with a provider poll rolls back the entire DROP/CREATE transaction.
+RETRIES_LEFT=2
+until replace_extension; do
+    if [ "$RETRIES_LEFT" -eq 0 ] || ! grep -qF 'deadlock detected' "$DDL_LOG"; then
+        fail "DROP/CREATE EXTENSION failed after a failed sentinel insert"
+        cat "$DDL_LOG"
+        exit 1
+    fi
+    info "DROP/CREATE EXTENSION deadlocked; retrying..."
+    RETRIES_LEFT=$((RETRIES_LEFT - 1))
+done
+if wait_for_worker && run_durable_function; then
     ok "Worker recovered after replacement without a sentinel"
 else
     fail "Worker missed replacement after a failed sentinel insert"
+    cat "$DDL_LOG"
 fi
 
 stop_server
