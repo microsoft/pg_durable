@@ -138,6 +138,13 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   seconds. `df.start` rejects invalid SIGNAL timeouts in raw graphs instead
   of treating them as an indefinite wait. The worker caps long timer delays
   without changing the operation sequence of existing graphs.
+- **Control database retention:** Reconciliation skips locked instances and
+  deletes engine history and `df` rows in the same transaction. A failed
+  metadata delete no longer leaves an instance without its engine history.
+  The worker removes unused timers first. Queued work or a claimed timer
+  defers only the affected workflow tree. Large histories can finish deletion
+  on a provider connection without tying up a management connection or
+  locking other candidates for the duration.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

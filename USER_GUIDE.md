@@ -2840,16 +2840,37 @@ Notes:
   in each existing installation to record future cancellations and repairs.
   `updated_at` is not used because callers can change it and would otherwise
   be able to influence what is removed.
-- A pass retires an instance's engine record **before** deleting its `df` rows, so
-  an interrupted pass can only leave the harmless direction — an engine record with
-  no `df` row (which the next pass reclaims) — never a `df` row without its engine
-  record. Because `df` and the engine are separate stores written by separate
-  transactions, they are therefore **eventually consistent**: read-only views like
-  `df.list_instances()` can briefly show a just-terminal row with empty
-  engine-derived columns until a later pass reconciles it. The artifact is
-  transient, self-healing, and never affects workflow execution or results.
-- Reconciliation is best-effort: if a pass fails it is logged and retried on the
-  next interval; it never stops workflow execution.
+- In the control database, retention skips locked instances and checks each
+  workflow and its descendants together. A running execution, queued work
+  other than timers, or an outstanding dispatch token defers that tree,
+  not its peers.
+- A finished workflow can leave unused timers, for example when a signal
+  arrives before its timeout. The worker removes unclaimed timers only
+  from the tree it checked, even if they are already due. Each transaction
+  removes at most 10,000 timers. A full batch schedules another slice
+  without waiting for the next scan interval. Any remaining timer defers
+  its tree. Timer cleanup stays committed even if history deletion fails.
+- The worker skips instances locked or changed since timer cleanup and
+  rechecks all queues and dispatch tokens. It deletes engine history and
+  `df` rows in one transaction. A failed batch rolls back and is retried
+  in smaller pages. The engine delete keeps its five-second statement
+  timeout whenever the page has multiple candidates, even if only one is
+  ready. In a page with just one candidate, a large history can take as
+  long as needed without holding up signals to other candidates.
+  Lock waits remain limited to 1.5 seconds.
+- A new engine message can arrive after the last check. Its acknowledgement
+  may wait for the same instance's deletion to finish. If both dispatchers
+  are waiting, other workflows can be delayed. A late acknowledgement
+  for a finished workflow can also leave an engine execution marked
+  `Running` with no instance, history or `df` row. This does not
+  rerun the workflow's SQL. The orphan scan cannot find an
+  execution without an instance. If the root's submission record still
+  exists, it can continue to count against the retained quota.
+- For satellites, the two stores are in different databases. The worker
+  deletes engine records first; if the satellite delete fails, `df` rows
+  can remain without their engine records until a later pass succeeds.
+- Reconciliation is best-effort: the worker logs failures and retries on
+  later passes.
 - If you need to retain terminal history beyond these limits (e.g. for auditing),
   copy the rows you care about into your own table before they age out.
 
@@ -3515,7 +3536,7 @@ The main connection categories are:
 |----------|---------|-----|---------|
 | **Management pool** | Control metadata, origin lookup and registration | `pg_durable.max_management_connections` | 6 |
 | **Origin routes** | Satellite metadata connections, shared by activities and maintenance | `pg_durable.max_origin_connections` | 12 |
-| **Duroxide pool** | Orchestration history and work queues | `pg_durable.max_duroxide_connections` | 10 |
+| **Duroxide pool** | Orchestration history, work queues and history deletion | `pg_durable.max_duroxide_connections` | 10 |
 | **User-execution** | SQL steps, HTTP credential lookups and response sink writes as the submitting user | `pg_durable.max_user_connections` | 10 |
 | **New-start loopback** | Extra launch sessions in the caller's database, capped per database | `pg_durable.max_new_transaction_starts` | 2 |
 
