@@ -659,6 +659,10 @@ updates. A timeout or failed hand-off raises an SQL error.
 df.cancel('a1b2c3d4', 'Manual stop')
 ```
 
+Rolling back the calling transaction does not undo a cancellation already
+sent to the engine. It rolls back the local status change. The worker can
+repair that status during [automatic reconciliation](../USER_GUIDE.md#automatic-reconciliation).
+
 ---
 
 ### df.status(instance_id)

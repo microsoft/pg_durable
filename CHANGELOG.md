@@ -182,6 +182,9 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   Stop resending once the workflow passes the wait. Use a unique signal
   name per decision or check an identifier in the payload. Already loaded
   graphs retain their original delivery behavior.
+- **Workflow status recovery:** Reconciliation repairs a `pending` or `running`
+  instance when the engine has already finished it, including when a final
+  status write failed or the transaction calling `df.cancel()` rolled back.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

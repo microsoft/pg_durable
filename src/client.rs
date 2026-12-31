@@ -293,7 +293,7 @@ struct SignalInput {
 
 // OrchestrationStarted, then at most one activity and one timer (two
 // events each) per admission poll, absent interleaved external events.
-const GRAPH_LOAD_PREFIX: i64 =
+pub(crate) const GRAPH_LOAD_PREFIX: i64 =
     1 + 4 * execute_function_graph::GRAPH_WAIT_POLLS_PER_EXECUTION as i64;
 
 async fn loaded_signal_graph(
