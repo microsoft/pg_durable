@@ -3,9 +3,11 @@
 ## Overview
 
 Signals let an external sender notify a running workflow, for example when
-an approver makes a decision or a job finishes. A signal is **not a message
-saved for a future wait**. If the engine processes the signal before a
-matching wait has subscribed, the signal is dropped.
+an approver makes a decision or a job finishes. In a newly loaded workflow,
+signals are messages queued by name, so one can arrive before the wait that
+consumes it. A workflow loaded before the upgrade keeps the original
+behavior: if the engine processes a signal before a matching wait has
+subscribed, the signal is dropped.
 
 ## API
 
@@ -34,8 +36,8 @@ SELECT df.signal('instance_id', 'signal_name', 'approve');
 
 Send a JSON object when workflow SQL expects structured fields such as `data.approved`. Send plain text for simple opaque values such as `approve`.
 
-`OK` confirms that the engine accepted the signal for the root instance. It
-does not confirm that any wait received it. See [Error Handling](#error-handling)
+`OK` confirms that the engine accepted the signal for the workflow. It does
+not confirm that any wait received it. See [Error Handling](#error-handling)
 for late signals, parallel waits and repeated sends.
 
 ## Signal Result Format
@@ -71,10 +73,10 @@ The `df.wait_for_signal()` function returns a JSON object:
 
 ## Usage Examples
 
-The sends below assume the corresponding waits are already subscribed.
-Neither a fixed delay nor a node status of `running` guarantees this.
-See [Signal Delivery](../USER_GUIDE.md#signal-delivery) for guidance on
-timeouts and resending.
+In the multi-party example, wait until each branch is running before sending
+its signal. A signal sent before a branch starts never reaches it. See
+[Signal Delivery](../USER_GUIDE.md#signal-delivery) for how to check, and
+for guidance on timeouts and resending.
 
 ### Basic Signal Wait
 
@@ -136,9 +138,9 @@ SELECT df.signal('...', 'mgmt_approval', '{"approved": true}');
 
 ### Webhook Callback Pattern
 
-A timeout means the wait received no matching signal before its timer fired.
-An early callback can be accepted and its signal dropped before subscription.
-Record the timeout, not a job failure: the external job may have succeeded.
+An early callback stays queued for the wait. A timeout means the wait
+received no matching signal before its timer fired. Record the timeout, not
+a job failure: the external job may have succeeded.
 
 ```sql
 -- Start a job and wait for external callback
@@ -165,25 +167,34 @@ SELECT df.start(
    nonempty name and an optional positive timeout. `df.start()` persists
    the graph.
 2. The [orchestration](../src/orchestrations/execute_function_graph.rs)
-   marks the node `running` **before** `execute_signal_node()` calls
-   `ctx.schedule_wait()`. For a timed wait, `ctx.select2()` races the
-   subscription against a durable timer.
+   marks the node `running` **before** `execute_signal_node()` subscribes.
+   It calls `ctx.dequeue_event()`, or `ctx.schedule_wait()` for a graph
+   recorded before signals were queued, so that replay repeats the same
+   operation. For a timed wait, `ctx.select2()` races the subscription
+   against a durable timer.
 3. [`df.signal()`](../src/dsl.rs) checks that the caller can see the
    `df.instances` row under row-level security. It refuses a finished
    instance. Otherwise it locks the row `FOR KEY SHARE`, so retention cannot
    remove it during the send. It does not check whether the workflow has
    subscribed.
-4. [`raise_external_event()`](../src/client.rs) checks the root's current
-   engine execution and enqueues the event for the root in one transaction.
-   It sends nothing if the engine has finished the workflow or does not know
-   it. It then attempts to send a copy to each descendant it finds running.
-   These include parallel branches and non-root loops. Inspecting
-   descendants or sending a copy can fail with a warning without changing
-   the root call's `OK` result.
+4. [`raise_external_event()`](../src/client.rs) uses the recorded graph to
+   choose recipients: the root and each active descendant whose part of the
+   graph waits on the name, even if it has already passed that wait. It leaves
+   out ancestors of another recipient. Descendants include parallel branches
+   and non-root loops. It then checks the root's current
+   engine execution and enqueues every copy in one transaction. It sends
+   nothing if the engine has finished the workflow or does not know it. If
+   the graph contains the wait but no active recipient matches, it warns
+   and `df.signal()` still returns `OK`.
 
-Each orchestration matches its own copy to a pending subscription of that
-name. An unmatched event can remain in the orchestration history, but the
-engine does not buffer it for a later subscription.
+Each recipient consumes its copies in order by name. An unmatched copy waits
+for a later subscription. At a restart, each recipient keeps the oldest 100
+unmatched messages across all names. Loops restart between iterations. Any
+workflow also restarts after 64 attempts to load its graph, or about five
+minutes if the transaction that started it stays open. In a workflow loaded
+before the upgrade, a copy matches only a subscription that already exists.
+Otherwise it can remain in the orchestration history, but the engine does not
+buffer it.
 
 ## Error Handling
 
@@ -194,17 +205,19 @@ engine does not buffer it for a later subscription.
 | Engine's queue stays locked for 30 seconds | `df.signal()` raises an error and queues nothing. |
 | Completed, failed or cancelled instance | `df.signal()` raises SQLSTATE `55000`, even if the caller's snapshot still shows the instance as `running`. |
 | Instance finishes after the check | `df.signal()` returns `OK`, but the signal is not delivered. |
-| No matching subscription yet, or wrong signal name | The engine drops the signal. An untimed wait can then wait indefinitely. |
-| Child branch not found running during fan-out | The branch misses the signal. |
-| Parallel branches subscribed to the same name | One send can satisfy every matching branch. |
-| Multiple sends for one wait | One signal satisfies the wait. Extra signals are dropped unless another matching wait is subscribed when they are processed. |
+| No matching subscription yet | The signal stays queued for a later wait on that name. A workflow loaded before the upgrade drops it. |
+| Wrong signal name | No wait receives the signal. An untimed wait can then wait indefinitely. |
+| Branch not started when the signal is sent | The branch misses the signal. |
+| Parallel branches waiting on the same name | Each active branch gets its own copy. |
+| Multiple sends for one wait | One signal satisfies the wait. The others stay queued and can satisfy later waits on that name. |
 | Timer wins | The wait returns `timed_out: true` and `data: null`, not an error. |
 
 ## Tests
 
 - [DSL unit tests](../src/lib.rs) cover node construction, names and timeouts.
 - [Signal E2E tests](../tests/e2e/sql/07_signals.sql) cover delivery, timeouts
-  and payloads. The basic test resends because the first send can precede
-  subscription.
+  and payloads. The basic test resends, as callers of older workflows do.
+- [Queued signal E2E tests](../tests/e2e/sql/07_queued_signals.sql) cover early
+  signals, loop restarts, restarts before loading and parallel branches.
 - [Race E2E test](../tests/e2e/sql/23_signal_in_race.sql) exercises delivery
   to a parallel branch.

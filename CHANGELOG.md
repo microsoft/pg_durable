@@ -76,8 +76,8 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   connections for pages of successful or running workflows. It still checks
   every root after confirming an installation was removed.
 - **Signal documentation (#456):** `df.signal()` can return `OK` even
-  when a signal arrives too early and is dropped. The [guide](USER_GUIDE.md#signal-delivery)
-  explains when a single signal can satisfy several parallel waits.
+  when no wait receives the signal. The [guide](USER_GUIDE.md#signal-delivery)
+  explains when that happens and when several parallel waits each get a copy.
 - **Worker heartbeat:** A transient connection or query failure no longer causes the
   worker to rebuild a healthy runtime and risk repeating in-flight steps.
   Heartbeats now time out on lock waits and retry at the next interval.
@@ -165,6 +165,23 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   a workflow can still finish between the check and delivery. If another session
   keeps the engine's queue locked, the call fails after 30 seconds without
   sending anything.
+- **Early signals (#456):** Newly loaded graphs queue signals by name.
+  Matching parallel branches each receive a copy, but their parent does
+  not also get a copy for a later wait. All copies are enqueued atomically.
+  Children between loop iterations can receive signals. A `df.join()`,
+  `df.join3()` or `df.race()` branch, a non-root loop or the body of a
+  `continue_on_failure` loop misses signals sent before that child starts.
+  Wait until the branch is running or send again then. If the recorded
+  graph contains a matching wait but no active recipient can receive the
+  signal, `df.signal()` warns and still returns `OK`.
+  At a loop restart, each recipient keeps the oldest 100 unmatched signals
+  across all names and discards the rest, even after `OK`. The same happens
+  about every five minutes while a workflow waits to load.
+  **Upgrade:** For newly loaded workflows, retries and signals that arrive
+  after a timeout can satisfy later waits, including later loop iterations.
+  Stop resending once the workflow passes the wait. Use a unique signal
+  name per decision or check an identifier in the payload. Already loaded
+  graphs retain their original delivery behavior.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

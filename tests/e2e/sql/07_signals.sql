@@ -56,11 +56,8 @@ BEGIN
     RAISE NOTICE 'Verified workflow is waiting (status: %)', status;
 END $$;
 
--- Send the signal, retrying until the workflow consumes it. The leading
--- 'SELECT 1' activity runs before df.wait_for_signal, and duroxide drops any
--- event raised before the subscription is registered ("no pending subscription
--- slot", duroxide #154). A single fire-once signal races that registration and
--- is flaky under load, so re-raise until the instance leaves 'running'.
+-- Retry as callers of older workflows do. The single-send and FIFO cases
+-- for newly loaded graphs are covered in 07_queued_signals.sql.
 DO $$
 DECLARE
     inst_id TEXT;
@@ -281,15 +278,7 @@ INSERT INTO _test_signal_then_named SELECT df.start(
     'test-signal-then-named'
 );
 
--- Retry the signal until the workflow consumes it. This workflow runs a leading
--- INSERT activity *before* df.wait_for_signal, and duroxide only registers the
--- signal subscription a few hundred ms after that INSERT commits. An event
--- raised before the subscription exists is dropped ("no pending subscription
--- slot", duroxide #154), so a single fire-once signal (after a fixed pg_sleep
--- or even after observing the leading INSERT's row) races the subscription and
--- is flaky under CI load. Re-raising until the instance leaves 'running'
--- guarantees at least one signal lands after the subscription is registered;
--- extra events raised earlier are harmlessly dropped.
+-- Retry as in Test 1. This graph has no subsequent wait with this name.
 DO $$
 DECLARE
     inst_id TEXT;
