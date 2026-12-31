@@ -156,6 +156,11 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   when it takes longer than the satellite's maintenance slice, without keeping
   the satellite row locked or its connection open. It handles up to 1,000
   finished workflows at a time instead of one, so large backlogs clear faster.
+- **Retention limits:** The worker keeps up to 10,000 terminal instances per
+  submitting role, then the newest 100,000 survivors per database, instead of
+  the newest 10,000 across all roles. One role's completions no longer push out
+  another role's history below the database limit. The worker computes the
+  cutoffs once per scan, and removes instances only by age if ranking times out.
 - **Signals (#456):** `df.signal` now raises SQLSTATE `55000` instead of
   returning `OK` when the workflow has completed, failed or been cancelled. It
   also checks the engine, so a caller whose snapshot still shows the instance

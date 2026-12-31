@@ -79,15 +79,28 @@ $sql$);
 SELECT dblink_exec('_e88_busy', $sql$
     BEGIN;
     SET CONSTRAINTS ALL DEFERRED;
+    -- Two pages of candidates: ten completions beyond the role's limit, then
+    -- 1,001 expired ones. The oldest completion within the limit comes last
+    -- (11011 = 00002b03), so ranking again for the second page would evict it
+    -- if anything else had completed since.
     INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
         SELECT lpad(to_hex(n),8,'0'),lpad(to_hex(n),8,'0'),current_user::regrole,'completed',
-            now()+interval '1 day',now()+interval '1 day' FROM generate_series(1,10010) n;
+            now()-interval '31 days',
+            CASE WHEN n<=10 THEN now()
+                 WHEN n<=10009 THEN now()+interval '1 day'
+                 WHEN n=11011 THEN now()+interval '12 hours'
+                 ELSE now()-interval '31 days' END
+        FROM generate_series(1,11011) n;
     INSERT INTO df.instances(id,root_node,submitted_by,status,created_at,completed_at)
-        SELECT lpad(to_hex(n),8,'0'),lpad(to_hex(n),8,'0'),current_user::regrole,'completed',
-            now()-interval '31 days',now()-interval '31 days' FROM generate_series(10011,12011) n;
+        VALUES ('d0000001','d0000001','pg_monitor'::regrole,'completed',now()-interval '1 day',now()-interval '1 day'),
+               ('d0000002','d0000002',current_user::regrole,'running',now(),NULL);
     INSERT INTO df.nodes(id,instance_id,node_type,query,submitted_by,status,result)
-        SELECT id,id,'SQL','SELECT 1',current_user::regrole,'completed','{}'::jsonb FROM df.instances;
+        SELECT id,id,'SQL','SELECT 1',submitted_by,'completed','{}'::jsonb FROM df.instances;
     COMMIT;
+    -- Ranking only reads, so the scan has its cutoffs when it stops at this
+    -- lock to select its first page.
+    BEGIN;
+    LOCK TABLE df.instances IN EXCLUSIVE MODE;
 $sql$);
 SELECT dblink_exec('_e88_peer', $sql$
     BEGIN;
@@ -106,12 +119,27 @@ BEGIN
             df.duroxide_schema()) USING item.oid::bigint,item.installation;
     END LOOP;
 END $$;
+SELECT dblink_exec('_e88_busy', $sql$
+    DO $complete$
+    DECLARE waiting bool;
+    BEGIN
+        FOR attempt IN 1..10000 LOOP
+            waiting := EXISTS (SELECT FROM pg_locks WHERE relation='df.instances'::regclass
+                AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)));
+            EXIT WHEN waiting;
+            PERFORM pg_sleep(0.01);
+        END LOOP;
+        IF NOT waiting THEN RAISE EXCEPTION 'TEST FAILED: satellite retention never selected a page'; END IF;
+        UPDATE df.instances SET status='completed',completed_at=now()+interval '2 days' WHERE id='d0000002';
+    END $complete$;
+    COMMIT;
+$sql$);
 CREATE TEMP TABLE _e88_progress(first_progress timestamptz, peer_done timestamptz,
     busy_done timestamptz, first_attempt timestamptz, next_cycle_attempt timestamptz);
 INSERT INTO _e88_progress VALUES (NULL,NULL,NULL,NULL,NULL);
 DO $$
 DECLARE deadline timestamptz := clock_timestamp()+interval '120 seconds';
-    busy_count bigint; peer_count bigint; attempts bigint;
+    busy_count bigint; peer_count bigint; attempts bigint; kept text;
 BEGIN
     LOOP
         SELECT n INTO busy_count FROM dblink('_e88_busy','SELECT count(*) FROM df.instances') AS source(n bigint);
@@ -123,9 +151,15 @@ BEGIN
         IF attempts > 1 THEN
             RAISE EXCEPTION 'TEST FAILED: exhausted origin retried within the same maintenance cycle (% attempts)', attempts;
         END IF;
-        IF busy_count < 12011 THEN UPDATE _e88_progress SET first_progress=COALESCE(first_progress,clock_timestamp()); END IF;
+        IF busy_count < 11013 THEN UPDATE _e88_progress SET first_progress=COALESCE(first_progress,clock_timestamp()); END IF;
         IF peer_count = 0 THEN UPDATE _e88_progress SET peer_done=COALESCE(peer_done,clock_timestamp()); END IF;
-        IF busy_count = 10000 THEN
+        IF busy_count <= 10002 THEN
+            SELECT string_agg(id,' ' ORDER BY id) INTO kept FROM dblink('_e88_busy',
+                'SELECT id FROM df.instances WHERE id IN (''00002b03'',''d0000001'')') AS source(id text);
+            IF busy_count < 10002 OR kept IS DISTINCT FROM '00002b03 d0000001' THEN
+                RAISE EXCEPTION 'TEST FAILED: another role or a later completion displaced history: % left, kept %',
+                    busy_count, kept;
+            END IF;
             UPDATE _e88_progress SET busy_done=clock_timestamp();
             EXIT;
         END IF;
@@ -174,6 +208,15 @@ BEGIN
     END LOOP;
     RAISE NOTICE 'E88 exhaustion evidence: %', (SELECT row_to_json(p) FROM _e88_progress p);
 END $$;
+SELECT dblink_exec('_e88_busy', $sql$
+    DO $wait$ BEGIN
+        FOR attempt IN 1..300 LOOP
+            IF NOT EXISTS (SELECT FROM df.instances WHERE id='00002b03') THEN RETURN; END IF;
+            PERFORM pg_sleep(0.1);
+        END LOOP;
+        RAISE EXCEPTION 'TEST FAILED: the next scan did not count the new completion';
+    END $wait$;
+$sql$);
 DO $$
 DECLARE registered bool;
 BEGIN
