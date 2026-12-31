@@ -145,6 +145,17 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   defers only the affected workflow tree. Large histories can finish deletion
   on a provider connection without tying up a management connection or
   locking other candidates for the duration.
+- **Uncommitted starts:** Reconciliation no longer deletes the engine records
+  of a workflow while the transaction that started it is still open. If the
+  engine had already failed or cancelled the workflow and the transaction
+  outlasted `pg_durable.retention_days`, the workflow stayed `pending` after
+  the commit, with nothing left to repair it from.
+- **Satellite retention:** The worker skips locked instances before deleting
+  engine history and preserves local metadata for queued starts and cancellations.
+  It removes unused timers separately and lets a history delete finish even
+  when it takes longer than the satellite's maintenance slice, without keeping
+  the satellite row locked or its connection open. It handles up to 1,000
+  finished workflows at a time instead of one, so large backlogs clear faster.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and
