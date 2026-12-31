@@ -259,6 +259,12 @@ SELECT pg_temp.capture_ids(origin_name)
 FROM unnest(ARRAY['_e2e73_origin', '_e2e73_peer', '_e2e73_removed']) AS origins(origin_name);
 
 SELECT pg_temp.wait_subscription(engine_id, 'early') FROM _e2e73_ids WHERE scenario='completed';
+-- Give a later sender a snapshot from before completion. Reading df.instances
+-- here would hold a table lock and block the trigger changes below.
+SELECT dblink_connect('_e2e73_late', format(
+    'host=localhost port=%s dbname=_e2e73_origin user=postgres', current_setting('port')));
+SELECT dblink_exec('_e2e73_late', 'BEGIN ISOLATION LEVEL REPEATABLE READ');
+SELECT * FROM dblink('_e2e73_late', 'SELECT 1') AS snapshot(taken int);
 SELECT * FROM dblink('_e2e73_origin', $remote$
     SELECT df.signal(local_id, 'early') FROM test_state WHERE scenario='completed'
 $remote$) AS reply(result text);
@@ -466,6 +472,41 @@ BEGIN
         RAISE EXCEPTION 'TEST FAILED: satellite timer cleanup did not commit before history deletion';
     END IF;
 END $$;
+-- Once isolated, the delete has no time limit and leaves the satellite row
+-- unlocked. The engine must refuse a late signal without waiting for it.
+DO $$
+DECLARE
+    target record;
+    isolated boolean := false;
+    seen text;
+BEGIN
+    SELECT * INTO target FROM _e2e73_ids WHERE scenario = 'completed';
+    FOR attempt IN 1..600 LOOP
+        PERFORM pg_stat_clear_snapshot();
+        isolated := EXISTS (SELECT FROM pg_stat_activity
+            WHERE application_name = 'pg_durable:worker:duroxide' AND wait_event = 'PgSleep'
+                AND clock_timestamp() - query_start > interval '6 seconds');
+        EXIT WHEN isolated;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT isolated THEN RAISE EXCEPTION 'TEST FAILED: no delete outlasted a page''s time limit'; END IF;
+    SELECT status INTO seen
+        FROM dblink('_e2e73_late', format('SELECT df.status(%L)', target.local_id)) AS r(status text);
+    IF seen IS DISTINCT FROM 'running' THEN
+        RAISE EXCEPTION 'TEST SETUP ERROR: the late sender saw status %', seen;
+    END IF;
+    BEGIN
+        PERFORM FROM dblink('_e2e73_late', format('SELECT df.signal(%L, ''late'')', target.local_id)) AS reply(result text);
+        RAISE EXCEPTION 'TEST FAILED: signalled a workflow while deleting its history';
+    EXCEPTION WHEN object_not_in_prerequisite_state THEN
+        NULL;
+    END;
+    IF pg_temp.engine_status(target.engine_id) IS DISTINCT FROM 'Completed' THEN
+        RAISE EXCEPTION 'TEST FAILED: the refusal waited for the history delete';
+    END IF;
+END $$;
+SELECT dblink_exec('_e2e73_late', 'ROLLBACK');
+SELECT dblink_disconnect('_e2e73_late');
 SELECT pg_temp.wait_engine(engine_id, NULL) FROM _e2e73_ids
 WHERE origin = '_e2e73_origin' AND scenario IN ('completed', 'failed', 'cancelled');
 DROP FUNCTION public.e2e73_slow_retirement() CASCADE;

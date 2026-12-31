@@ -156,6 +156,15 @@ Pre-1.0 note: while `pg_durable` is in major version `0`, minor releases may inc
   when it takes longer than the satellite's maintenance slice, without keeping
   the satellite row locked or its connection open. It handles up to 1,000
   finished workflows at a time instead of one, so large backlogs clear faster.
+- **Signals (#456):** `df.signal` now raises SQLSTATE `55000` instead of
+  returning `OK` when the workflow has completed, failed or been cancelled. It
+  also checks the engine, so a caller whose snapshot still shows the instance
+  as `running` gets the same error. Its `FOR KEY SHARE` lock requires a
+  read-write transaction and `UPDATE` on at least one column of `df.instances`
+  (included in standard grants). The lock lasts until the transaction ends, but
+  a workflow can still finish between the check and delivery. If another session
+  keeps the engine's queue locked, the call fails after 30 seconds without
+  sending anything.
 - **Periodic metrics queries:** The background worker no longer has duroxide
   refresh its metrics gauges every minute. pg_durable never reads them, and
   each refresh counted every row of the engine's instance, execution and

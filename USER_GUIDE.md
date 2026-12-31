@@ -2022,6 +2022,31 @@ Use `df.signal()` with the ID returned by `df.start()`:
 SELECT df.signal('instance_id', 'signal_name', '{"data": "value"}');
 ```
 
+Call `df.signal()` in a read-write transaction. It locks the instance row
+`FOR KEY SHARE` until the transaction ends so retention cannot remove the
+target during the send. This requires `UPDATE` on at least one column of
+`df.instances`. `df.grant_usage()` includes it; a role with only `SELECT`
+on the table gets SQLSTATE `42501`. If `df.instances` already shows you a
+finished workflow, the call raises `55000` before any of this applies. If you
+still see it as `running`, because your snapshot is older or the status was
+reset, the lock comes first and a role with only `SELECT` gets `42501`.
+
+`df.signal()` raises SQLSTATE `55000` if the workflow has already completed,
+failed or been cancelled. It checks both `df.instances` and the engine, so you
+can get this error while your transaction still sees the instance as `running`:
+under `REPEATABLE READ`, for example, the workflow may have finished after your
+snapshot was taken. The workflow can also finish between the check and delivery,
+so `OK` does not confirm consumption. The signal is enqueued separately:
+rolling back the caller's transaction does not retract it. If another session
+has locked the engine's queue table, the call waits up to 30 seconds, then
+raises an error without queuing the signal.
+
+If one statement signals several instances, the first `55000` stops the
+statement. Earlier sends stay enqueued and later instances get nothing.
+Retrying the whole statement can send duplicates. Send each signal in its
+own transaction, or catch `object_not_in_prerequisite_state` per instance
+in PL/pgSQL.
+
 **Parameters:**
 - `instance_id` - The durable function instance ID (required)
 - `signal_name` - Name of the signal (must match what the instance is waiting for)
@@ -2034,7 +2059,7 @@ If the engine processes a signal before the workflow has subscribed to that
 name, it drops the signal. The event can remain in history, but the engine
 does not buffer it for the next wait. Even a
 [signal node marked `running`](#waiting-on-signals) may not be subscribed yet.
-You can also get `OK` for a completed, failed or cancelled instance.
+A signal is also lost if the workflow finishes before the engine delivers it.
 
 One signal can satisfy **every subscribed parallel branch** waiting for that
 name. Use different names for independent decisions. Delivery to child

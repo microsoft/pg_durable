@@ -169,13 +169,17 @@ SELECT df.start(
    `ctx.schedule_wait()`. For a timed wait, `ctx.select2()` races the
    subscription against a durable timer.
 3. [`df.signal()`](../src/dsl.rs) checks that the caller can see the
-   `df.instances` row under row-level security. It does not check whether
-   the instance is running or has subscribed.
-4. [`raise_external_event()`](../src/client.rs) enqueues the event for the
-   root through the backend client. It then attempts to send a copy to each
-   descendant it finds running. These include parallel branches and non-root
-   loops. Inspecting descendants or sending a copy can fail with a warning
-   without changing the root call's `OK` result.
+   `df.instances` row under row-level security. It refuses a finished
+   instance. Otherwise it locks the row `FOR KEY SHARE`, so retention cannot
+   remove it during the send. It does not check whether the workflow has
+   subscribed.
+4. [`raise_external_event()`](../src/client.rs) checks the root's current
+   engine execution and enqueues the event for the root in one transaction.
+   It sends nothing if the engine has finished the workflow or does not know
+   it. It then attempts to send a copy to each descendant it finds running.
+   These include parallel branches and non-root loops. Inspecting
+   descendants or sending a copy can fail with a warning without changing
+   the root call's `OK` result.
 
 Each orchestration matches its own copy to a pending subscription of that
 name. An unmatched event can remain in the orchestration history, but the
@@ -187,7 +191,9 @@ engine does not buffer it for a later subscription.
 |----------|----------|
 | Missing or inaccessible instance | `df.signal()` raises `Instance not found or access denied: <id>`. |
 | Engine rejects the send to the root | `df.signal()` raises an error. |
-| Completed, failed or cancelled instance | `df.signal()` can return `OK`; the signal does not restart the instance. |
+| Engine's queue stays locked for 30 seconds | `df.signal()` raises an error and queues nothing. |
+| Completed, failed or cancelled instance | `df.signal()` raises SQLSTATE `55000`, even if the caller's snapshot still shows the instance as `running`. |
+| Instance finishes after the check | `df.signal()` returns `OK`, but the signal is not delivered. |
 | No matching subscription yet, or wrong signal name | The engine drops the signal. An untimed wait can then wait indefinitely. |
 | Child branch not found running during fan-out | The branch misses the signal. |
 | Parallel branches subscribed to the same name | One send can satisfy every matching branch. |

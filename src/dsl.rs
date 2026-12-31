@@ -926,23 +926,41 @@ pub fn signal(instance_id: &str, signal_name: &str, signal_data: default!(&str, 
         .unwrap_or_else(|_| serde_json::Value::String(signal_data.to_string()))
         .to_string();
 
-    // Ownership check: SPI goes through RLS, so this returns false for
-    // non-owned instances (the row is invisible to the calling user).
-    let exists: bool = Spi::get_one_with_args(
-        "SELECT EXISTS(SELECT 1 FROM df.instances WHERE id OPERATOR(pg_catalog.=) $1)",
-        &[instance_id.into()],
+    let terminal_status = |lock: &str| {
+        let status = Spi::get_one_with_args::<String>(
+            &format!(
+                "SELECT (SELECT COALESCE(status, '') FROM df.instances
+                         WHERE id OPERATOR(pg_catalog.=) $1 {lock})"
+            ),
+            &[instance_id.into()],
+        )
+        .unwrap_or_else(|e| pgrx::error!("Failed to check signal target: {e}"))
+        .unwrap_or_else(|| pgrx::error!("Instance not found or access denied: {}", instance_id));
+        matches!(status.as_str(), "completed" | "failed" | "cancelled").then_some(status)
+    };
+    // Look without a lock first: retention can hold a finished row for as long
+    // as it takes to delete a large history. Otherwise keep the RLS-visible row
+    // through enqueue and fan-out. KEY SHARE excludes retention's FOR UPDATE
+    // but still allows status transitions.
+    let finished = terminal_status("").or_else(|| terminal_status("FOR KEY SHARE"));
+    let refusal = if let Some(status) = finished {
+        format!("already {status}")
+    } else {
+        // This status can be stale: the snapshot can predate completion, and
+        // the submitting role can update the column. The engine decides.
+        match raise_external_event(instance_id, signal_name, &signal_data) {
+            Ok(true) => return "OK".to_string(),
+            Ok(false) => "its workflow is no longer running".to_string(),
+            Err(e) => pgrx::error!("Failed to send signal: {}", e),
+        }
+    };
+    ErrorReport::new(
+        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        format!("Cannot signal instance {instance_id}: {refusal}"),
+        function_name!(),
     )
-    .ok()
-    .flatten()
-    .unwrap_or(false);
-    if !exists {
-        pgrx::error!("Instance not found or access denied: {}", instance_id);
-    }
-
-    match raise_external_event(instance_id, signal_name, &signal_data) {
-        Ok(_) => "OK".to_string(),
-        Err(e) => pgrx::error!("Failed to send signal: {}", e),
-    }
+    .report(PgLogLevel::ERROR);
+    unreachable!()
 }
 
 // ============================================================================

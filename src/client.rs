@@ -688,14 +688,27 @@ pub enum CancelOutcome {
     Cancelled,
 }
 
-/// How long (in milliseconds) a cancellation waits for the engine's queue
-/// before it fails without cancelling anything.
+/// How long (in milliseconds) `df.cancel()` and `df.signal()` wait for the
+/// engine's queue before they fail without queuing anything.
 ///
-/// The caller's status row stays locked meanwhile, which blocks the worker's
-/// own status write. If the session that locked the queue needs that row too,
+/// Both keep the caller's `df.instances` row locked meanwhile. If the session
+/// that locked the queue then needs that row, for example to delete it,
 /// PostgreSQL cannot see the deadlock, for the reason given at
-/// NEW_TRANSACTION_START_STATEMENT_TIMEOUT_MS.
-const CANCEL_ENQUEUE_TIMEOUT_MS: u64 = 30_000;
+/// NEW_TRANSACTION_START_STATEMENT_TIMEOUT_MS. A cancellation's row lock also
+/// blocks the worker's own status write.
+const LOCKED_ENQUEUE_TIMEOUT_MS: u64 = 30_000;
+
+/// Replaces the short limits of the check before an enqueue. The enqueue may
+/// have to wait, for example while another session builds an index on the queue.
+async fn allow_enqueue_wait(connection: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(&format!(
+        "SET LOCAL lock_timeout = {LOCKED_ENQUEUE_TIMEOUT_MS};
+         SET LOCAL statement_timeout = {LOCKED_ENQUEUE_TIMEOUT_MS}"
+    ))
+    .execute(connection)
+    .await?;
+    Ok(())
+}
 
 /// Returns the current execution's status, whether any work is queued and
 /// whether the engine has the instance. The first dispatch replaces queued work
@@ -724,14 +737,7 @@ async fn lock_engine_state(
     .bind(instance)
     .fetch_one(&mut *connection)
     .await?;
-    // The check must be quick, but the enqueue may have to wait, for example
-    // while another session reindexes the queue.
-    sqlx::raw_sql(&format!(
-        "SET LOCAL lock_timeout = {CANCEL_ENQUEUE_TIMEOUT_MS};
-         SET LOCAL statement_timeout = {CANCEL_ENQUEUE_TIMEOUT_MS}"
-    ))
-    .execute(connection)
-    .await?;
+    allow_enqueue_wait(connection).await?;
     Ok(state)
 }
 
@@ -831,35 +837,133 @@ pub fn cancel_durable_function(
     })
 }
 
-/// Raise an external event (signal) to a running orchestration.
-pub fn raise_external_event(instance_id: &str, event_name: &str, data: &str) -> Result<(), String> {
+/// Returns whether the workflow can still receive a signal. If its instance
+/// exists, protects it from deletion until the transaction ends. `KEY SHARE`
+/// lets acknowledgements proceed.
+///
+/// Finished executions are filtered out before locking because retention can
+/// hold their rows for as long as it takes to delete a large history. Leaves
+/// the enqueue's longer limits in place.
+async fn lock_unfinished_instance(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    instance: &str,
+) -> Result<bool, sqlx::Error> {
+    crate::origin::configure_metadata_transaction(connection).await?;
+    // Until its first acknowledgement, a workflow exists only as a queued start.
+    let unfinished = sqlx::query_scalar(&format!(
+        "SELECT COALESCE(
+             (SELECT true
+              FROM {schema}.instances i JOIN {schema}.executions e
+                ON e.instance_id OPERATOR(pg_catalog.=) i.instance_id
+               AND e.execution_id OPERATOR(pg_catalog.=) i.current_execution_id
+              WHERE i.instance_id OPERATOR(pg_catalog.=) $1
+                AND e.status OPERATOR(pg_catalog.<>) ALL (
+                    ARRAY['Completed', 'Failed']::pg_catalog.text[])
+              FOR KEY SHARE OF i),
+             EXISTS (SELECT FROM {schema}.orchestrator_queue q
+                     WHERE q.instance_id OPERATOR(pg_catalog.=) $1
+                       AND pg_catalog.starts_with(q.work_item, '{{\"StartOrchestration\":')))"
+    ))
+    .bind(instance)
+    .fetch_one(&mut *connection)
+    .await?;
+    allow_enqueue_wait(connection).await?;
+    Ok(unfinished)
+}
+
+/// Queue a signal for one instance, unless its workflow has finished.
+/// Returns whether it was queued.
+async fn enqueue_signal(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    instance: &str,
+    name: &str,
+    data: &str,
+) -> Result<bool, String> {
+    let work_item = serde_json::to_string(&WorkItem::ExternalRaised {
+        instance: instance.to_string(),
+        name: name.to_string(),
+        data: data.to_string(),
+    })
+    .map_err(|e| format!("Failed to serialize signal: {e}"))?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("Failed to begin signal: {e}"))?;
+    let result = async {
+        if !lock_unfinished_instance(&mut tx, schema, instance).await? {
+            return Ok(false);
+        }
+        // Same provider call as Client::raise_event, in the locking transaction.
+        sqlx::query(&format!(
+            "SELECT {schema}.enqueue_orchestrator_work(
+                 $1, $2, pg_catalog.clock_timestamp(), NULL, NULL, NULL)"
+        ))
+        .bind(instance)
+        .bind(&work_item)
+        .execute(&mut *tx)
+        .await?;
+        Ok::<_, sqlx::Error>(true)
+    }
+    .await;
+    // This backend's runtime stops polling when block_on returns. Finish now
+    // instead of leaving the instance locked until its next df call.
+    match result {
+        Ok(queued) => {
+            tx.commit()
+                .await
+                .map_err(|e| format!("Failed to commit signal: {e}"))?;
+            Ok(queued)
+        }
+        Err(error) => {
+            tx.rollback()
+                .await
+                .map_err(|e| format!("{error}; signal rollback failed: {e}"))?;
+            Err(format!("Failed to raise event: {error}"))
+        }
+    }
+}
+
+/// Raise an external event (signal) to a running orchestration. Returns false
+/// without sending anything if the engine has finished or removed it.
+pub fn raise_external_event(
+    instance_id: &str,
+    event_name: &str,
+    data: &str,
+) -> Result<bool, String> {
     let inst_id = crate::origin::backend_engine_id(instance_id)?;
-    let evt_name = event_name.to_string();
-    let evt_data = data.to_string();
 
     with_backend_client(|backend, rt| {
         rt.block_on(async {
             let client = &backend.client;
-            client
-                .raise_event(&inst_id, &evt_name, &evt_data)
-                .await
-                .map_err(|e| format!("Failed to raise event: {e:?}"))?;
+            if !enqueue_signal(
+                backend.provider.pool(),
+                backend.control.schema,
+                &inst_id,
+                event_name,
+                data,
+            )
+            .await?
+            {
+                return Ok(false);
+            }
 
             for child_instance_id in list_running_descendants(client, &inst_id).await {
                 if let Err(e) = client
-                    .raise_event(&child_instance_id, &evt_name, &evt_data)
+                    .raise_event(&child_instance_id, event_name, data)
                     .await
                 {
                     warning!(
                         "pg_durable: failed to fan out signal '{}' to child instance {}: {:?}",
-                        evt_name,
+                        event_name,
                         child_instance_id,
                         e
                     );
                 }
             }
 
-            Ok(())
+            Ok(true)
         })
     })
 }
@@ -870,6 +974,126 @@ mod tests {
     use super::*;
     use crate::types::worker_provider_config;
 
+    fn isolated_provider(schema: &str) -> (duroxide_pg::PostgresProvider, sqlx::PgConnection) {
+        let admin = Spi::get_one::<String>("SELECT current_user::text")
+            .unwrap()
+            .unwrap();
+        let database = Spi::get_one::<String>("SELECT current_database()::text")
+            .unwrap()
+            .unwrap();
+        let rt = get_client_runtime();
+        let mut url = url::Url::parse(&postgres_connection_string()).unwrap();
+        url.set_username(&admin).unwrap();
+        url.set_path(&database);
+        let provider = rt
+            .block_on(duroxide_pg::PostgresProvider::new_with_config(
+                worker_provider_config(url.as_str(), schema),
+            ))
+            .unwrap();
+        let caller = rt.block_on(crate::origin::metadata_test_connection(&admin, &database));
+        (provider, caller)
+    }
+
+    #[pg_test]
+    fn signals_reach_only_unfinished_workflows() {
+        const SCHEMA: &str = "signal_target_test";
+        let rt = get_client_runtime();
+        let (provider, mut caller) = isolated_provider(SCHEMA);
+        let pool = provider.pool();
+        PendingSubmission {
+            transaction: Some(rt.block_on(pool.begin()).unwrap()),
+            schema: SCHEMA,
+            instance_id: "Queued".into(),
+        }
+        .enqueue("signal-test", "start")
+        .unwrap();
+
+        rt.block_on(async {
+            // Every instance has restarted once, and only the current execution
+            // counts. Losing timers can outlive both a workflow and its record.
+            sqlx::raw_sql(
+                "INSERT INTO signal_target_test.instances
+                     (instance_id, orchestration_name, current_execution_id, created_at, updated_at)
+                 SELECT id, 'signal-test', 2, now(), now()
+                 FROM unnest(ARRAY['Running', 'ContinuedAsNew', 'Completed', 'Failed']) AS t(id);
+                 INSERT INTO signal_target_test.executions (instance_id, execution_id, status, started_at)
+                 SELECT instance_id, n, CASE n WHEN 1 THEN 'ContinuedAsNew' ELSE instance_id END, now()
+                 FROM signal_target_test.instances, generate_series(1, 2) AS n;
+                 INSERT INTO signal_target_test.orchestrator_queue
+                     (instance_id, work_item, visible_at, created_at)
+                 SELECT id, '{\"TimerFired\":{}}', now() + interval '1 day', now()
+                 FROM unnest(ARRAY['Completed', 'Removed']) AS t(id);",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+
+            // A deletion in progress must not make a refusal wait for its lock.
+            let mut deletion = caller.begin().await.unwrap();
+            sqlx::query("SELECT FROM signal_target_test.instances WHERE instance_id = ANY($1) FOR UPDATE")
+                .bind(&["Completed", "Failed"][..])
+                .execute(&mut *deletion)
+                .await
+                .unwrap();
+            for (instance, accepted) in [
+                ("Queued", true),
+                ("Running", true),
+                ("ContinuedAsNew", true),
+                ("Completed", false),
+                ("Failed", false),
+                ("Removed", false),
+            ] {
+                let queued = enqueue_signal(pool, SCHEMA, instance, "go", "{}").await;
+                assert_eq!(queued, Ok(accepted), "{instance}");
+            }
+            deletion.rollback().await.unwrap();
+            let signalled: Vec<String> = sqlx::query_scalar(
+                "SELECT instance_id FROM signal_target_test.orchestrator_queue
+                 WHERE work_item::jsonb ? 'ExternalRaised' ORDER BY id",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            assert_eq!(signalled, ["Queued", "Running", "ContinuedAsNew"]);
+
+            // Until the signal commits, the instance cannot be deleted but its
+            // worker can still acknowledge a turn.
+            let mut signal = pool.begin().await.unwrap();
+            assert!(lock_unfinished_instance(&mut signal, SCHEMA, "Running").await.unwrap());
+            let limits: (String, String) = sqlx::query_as(
+                "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+            )
+            .fetch_one(&mut *signal)
+            .await
+            .unwrap();
+            assert_eq!(limits, ("30s".into(), "30s".into()), "the enqueue can wait longer");
+            let deletable: Option<String> = sqlx::query_scalar(
+                "SELECT instance_id FROM signal_target_test.instances
+                 WHERE instance_id = 'Running' FOR UPDATE SKIP LOCKED",
+            )
+            .fetch_optional(&mut caller)
+            .await
+            .unwrap();
+            assert_eq!(deletable, None);
+            sqlx::raw_sql(
+                "SET lock_timeout = '1s';
+                 UPDATE signal_target_test.instances SET updated_at = now() WHERE instance_id = 'Running';
+                 RESET lock_timeout",
+            )
+            .execute(&mut caller)
+            .await
+            .unwrap();
+            signal.rollback().await.unwrap();
+
+            sqlx::query("DROP SCHEMA signal_target_test CASCADE")
+                .execute(&mut caller)
+                .await
+                .unwrap();
+            pool.close().await;
+            caller.close().await.unwrap();
+        });
+    }
+
     #[pg_test]
     fn rolled_back_submission_id_is_retried() {
         const SCHEMA: &str = "quota_reservation_test";
@@ -878,22 +1102,9 @@ mod tests {
         const AVAILABLE: &str = "c4270003";
         const LEGACY_ROOT: &str = "c4270005";
         const LEGACY_QUEUE: &str = "c4270006";
-        let admin = Spi::get_one::<String>("SELECT current_user::text")
-            .unwrap()
-            .unwrap();
-        let database = Spi::get_one::<String>("SELECT current_database()::text")
-            .unwrap()
-            .unwrap();
         let owner = unsafe { pg_sys::GetUserId().to_u32() };
         let rt = get_client_runtime();
-        let mut url = url::Url::parse(&postgres_connection_string()).unwrap();
-        url.set_username(&admin).unwrap();
-        url.set_path(&database);
-        let provider = rt
-            .block_on(duroxide_pg::PostgresProvider::new_with_config(
-                worker_provider_config(url.as_str(), SCHEMA),
-            ))
-            .unwrap();
+        let (provider, mut caller) = isolated_provider(SCHEMA);
         let pool = provider.pool();
         rt.block_on(
             sqlx::query(
@@ -903,8 +1114,6 @@ mod tests {
             .execute(pool),
         )
         .unwrap();
-        let mut caller = rt.block_on(crate::origin::metadata_test_connection(&admin, &database));
-
         let insert = "INSERT INTO df.instances (id,root_node,submitted_by)
                       VALUES ($1,$1,$2::bigint::oid::regrole)
                       ON CONFLICT (id) DO NOTHING RETURNING id";

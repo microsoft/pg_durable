@@ -321,8 +321,10 @@ The delete of a single candidate has no statement timeout, but lock waits
 remain bounded. A large history can therefore delay the next maintenance slice.
 The worker first unlocks the satellite row and closes its satellite connection,
 so a long delete neither occupies an origin connection slot that status writes
-need nor delays a conflicting `DROP`. The row still reserves its ID. After the
-engine commit, the worker reconnects and deletes the row if it has not changed.
+need nor delays a conflicting `DROP`. The row still reserves its ID, and
+`df.signal()` checks the engine, so a sender with an older view of the row cannot
+queue work for the finished workflow. After the engine commit, the worker
+reconnects and deletes the row if it has not changed.
 
 If a row has changed, or the satellite delete fails after the engine commit,
 the rows remain without engine history. A later slice or scan removes a row only
